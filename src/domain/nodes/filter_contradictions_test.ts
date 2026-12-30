@@ -141,6 +141,25 @@ describe("contradictoryGroups", () => {
 				["x", "<", 10],
 			]),
 		).toEqual([]);
+		expect(
+			contradictoryGroups([
+				["x", "in", [1, "1"]],
+				["x", "!=", 1],
+			]),
+		).toEqual([]);
+		expect(
+			contradictoryGroups([
+				["x", "in", [5, "a"]],
+				["x", "<", 3],
+			]),
+		).toEqual([]);
+		expect(
+			contradictoryGroups([
+				["x", "in", [1, "1"]],
+				["x", "!=", 1],
+				["x", "!=", "1"],
+			]).length,
+		).toBe(1);
 	});
 
 	it("marks 2D filters as contradictory only when all OR groups are contradictory", () => {

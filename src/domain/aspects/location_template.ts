@@ -82,6 +82,14 @@ export type ScalarFieldType = "string" | "number" | "boolean" | "date" | "uuid";
 const FORBIDDEN_LITERAL_CHARS = /[\\:*?"<>|\x00-\x1f\x7f]/;
 const SANITIZE_VALUE_CHARS = /[/\\:*?"<>|\x00-\x1f\x7f]/g;
 const SYSTEM_SEGMENT_PATTERN = /^--[a-z0-9-]+--$/i;
+const MIN_NODE_TITLE_LENGTH = 3;
+
+const NON_IDEMPOTENT_NODE_FIELDS: ReadonlySet<string> = new Set([
+	"title",
+	"fid",
+	"parent",
+	"modifiedTime",
+]);
 
 const NODE_SCALAR_FIELD_TYPES: Readonly<Record<string, ScalarFieldType>> = {
 	uuid: "uuid",
@@ -305,6 +313,11 @@ function parseSegment(rawSeg: string, allowParentRef: boolean): Either<string, L
 		if (text.length === 0 || text === "." || text === "..") {
 			return left(`invalid segment '${rawSeg}'`);
 		}
+		if (Array.from(text).length < MIN_NODE_TITLE_LENGTH) {
+			return left(
+				`segment '${text}' must be at least ${MIN_NODE_TITLE_LENGTH} characters long`,
+			);
+		}
 	}
 
 	return right(parts);
@@ -374,6 +387,11 @@ function parseFieldRef(rawRef: string, allowParentRef: boolean): Either<string, 
 	if (colonIdx < 0) {
 		if (rawRef.includes(".")) {
 			return left(`invalid field reference '${rawRef}'`);
+		}
+		if (NON_IDEMPOTENT_NODE_FIELDS.has(rawRef)) {
+			return left(
+				`node field '${rawRef}' cannot be used in locations because filing modifies it (use '@${rawRef}' or a related field instead)`,
+			);
 		}
 		return right({ kind: "node", field: rawRef, isParent: false });
 	}
@@ -598,12 +616,47 @@ function parseUtcDate(value: unknown): Date | undefined {
 	const trimmed = value.trim();
 	if (trimmed.length === 0) return undefined;
 
-	if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-		const date = new Date(`${trimmed}T00:00:00.000Z`);
-		return Number.isNaN(date.getTime()) ? undefined : date;
+	const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+	if (dateOnly) {
+		const year = Number(dateOnly[1]);
+		const month = Number(dateOnly[2]);
+		const day = Number(dateOnly[3]);
+		const date = new Date(Date.UTC(year, month - 1, day));
+		if (
+			Number.isNaN(date.getTime()) ||
+			date.getUTCFullYear() !== year ||
+			date.getUTCMonth() + 1 !== month ||
+			date.getUTCDate() !== day
+		) {
+			return undefined;
+		}
+		return date;
 	}
 
-	const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+	const dateTime =
+		/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/i
+			.exec(trimmed);
+	if (!dateTime) return undefined;
+
+	const year = Number(dateTime[1]);
+	const month = Number(dateTime[2]);
+	const day = Number(dateTime[3]);
+	const hour = Number(dateTime[4]);
+	const minute = Number(dateTime[5]);
+	const second = dateTime[6] !== undefined ? Number(dateTime[6]) : 0;
+	if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+	const calCheck = new Date(Date.UTC(year, month - 1, day));
+	if (
+		Number.isNaN(calCheck.getTime()) ||
+		calCheck.getUTCFullYear() !== year ||
+		calCheck.getUTCMonth() + 1 !== month ||
+		calCheck.getUTCDate() !== day
+	) {
+		return undefined;
+	}
+
+	const hasZone = dateTime[7] !== undefined;
 	const iso = hasZone ? trimmed : `${trimmed}Z`;
 	const date = new Date(iso);
 	return Number.isNaN(date.getTime()) ? undefined : date;
@@ -754,21 +807,138 @@ export function validateLocationTemplateAgainstHierarchy(
 	const errors: string[] = [];
 	const warnings: string[] = [];
 
+	const firstSegment = template.folderSegments[0] ?? template.titleSegment;
+	if (firstSegment && !firstSegment.every((p) => p.kind === "literal")) {
+		warnings.push(
+			`Location '${template.raw}': first path segment is not a literal folder name; consider prefixing with a fixed top-level folder`,
+		);
+	}
+
 	const allSegments = [
 		...template.folderSegments,
 		...(template.titleSegment ? [template.titleSegment] : []),
 	];
 
 	for (const segment of allSegments) {
+		let hasField = false;
 		for (const part of segment) {
 			if (part.kind !== "field") continue;
+			hasField = true;
 			const checked = validateFieldRefAndFormat(part.ref, part.rawRef, part.format, hierarchy);
 			errors.push(...checked.errors);
 			warnings.push(...checked.warnings);
 		}
+		if (hasField && minSegmentLength(segment, hierarchy) < MIN_NODE_TITLE_LENGTH) {
+			warnings.push(
+				`Location '${template.raw}': segment may evaluate to fewer than ${MIN_NODE_TITLE_LENGTH} characters (Node titles require at least ${MIN_NODE_TITLE_LENGTH} characters)`,
+			);
+		}
 	}
 
 	return { errors, warnings };
+}
+
+function minSegmentLength(
+	segment: readonly LocationPart[],
+	hierarchy: AspectHierarchySnapshot,
+): number {
+	let total = 0;
+	for (let i = 0; i < segment.length; i++) {
+		const part = segment[i];
+		if (part.kind === "literal") {
+			let text = part.text;
+			if (i === 0) text = text.trimStart();
+			if (i === segment.length - 1) text = text.trimEnd();
+			total += Array.from(text).length;
+			continue;
+		}
+		total += minFieldLength(part.ref, part.format, hierarchy);
+	}
+	return total;
+}
+
+function minFieldLength(
+	ref: LocationFieldRef,
+	format: LocationFormat | undefined,
+	hierarchy: AspectHierarchySnapshot,
+): number {
+	if (format?.kind === "date") {
+		let len = 0;
+		for (const t of format.tokens) {
+			if (t.kind === "literal") {
+				len += Array.from(t.text).length;
+				continue;
+			}
+			switch (t.token) {
+				case "yyyy":
+				case "MMMM":
+					len += 4;
+					break;
+				case "MMM":
+					len += 3;
+					break;
+				case "yy":
+				case "MM":
+				case "dd":
+				case "HH":
+				case "mm":
+				case "ss":
+					len += 2;
+					break;
+				default:
+					len += 1;
+					break;
+			}
+		}
+		return len;
+	}
+
+	if (format?.kind === "printf") {
+		let len = 0;
+		for (const part of format.parts) {
+			if (part.kind === "literal") {
+				len += Array.from(part.text).length;
+				continue;
+			}
+			const { width, precision, specifier } = part.spec;
+			const minVal = specifier === "f"
+				? 1 + ((precision ?? 6) > 0 ? 1 + (precision ?? 6) : 0)
+				: 1;
+			len += Math.max(width ?? 0, minVal);
+		}
+		return len;
+	}
+
+	const scalarType = resolveScalarFieldType(ref, hierarchy);
+	if (scalarType === "date") return 10;
+	if (scalarType === "uuid" || scalarType === "boolean") return 4;
+	return 1;
+}
+
+function resolveScalarFieldType(
+	ref: LocationFieldRef,
+	hierarchy: AspectHierarchySnapshot,
+): ScalarFieldType | undefined {
+	if (ref.kind === "node") {
+		return NODE_SCALAR_FIELD_TYPES[ref.field];
+	}
+	if (ref.kind === "aspect") {
+		const res = resolveAspectProperty(ref.aspectUuid, ref.propName, hierarchy);
+		if (res.kind !== "found") return undefined;
+		if (res.property.type === "array" || res.property.type === "object") return undefined;
+		return res.property.type;
+	}
+	if (ref.targetField.kind === "node") {
+		return NODE_SCALAR_FIELD_TYPES[ref.targetField.field];
+	}
+	const res = resolveAspectProperty(
+		ref.targetField.aspectUuid,
+		ref.targetField.propName,
+		hierarchy,
+	);
+	if (res.kind !== "found") return undefined;
+	if (res.property.type === "array" || res.property.type === "object") return undefined;
+	return res.property.type;
 }
 
 function validateFieldRefAndFormat(

@@ -57,6 +57,7 @@ import { filtersSatisfiedBy } from "./parent_filters.ts";
 import { calculateNodeUpdateChanges } from "./node_update_changes.ts";
 import {
 	applyUnsetReferences,
+	filterUnsetPlansForDeletedNodes,
 	type NodeUnsetPlan,
 	prepareDeleteReferences,
 } from "./node_references.ts";
@@ -66,6 +67,7 @@ import {
 	type RefileResult,
 	resolveFilingTarget,
 	resolveUniqueTitleInFolder,
+	wouldCreateFolderCycle,
 } from "./node_filing.ts";
 import { createRootFolder } from "./root_folder.ts";
 import { exportAllFiles } from "./node_export_all.ts";
@@ -198,7 +200,7 @@ export class NodeService {
 	async refileAspect(
 		ctx: AuthenticationContext,
 		aspectUuid: string,
-		dryRun = false,
+		dryRun = true,
 	): Promise<Either<AntboxError, RefileResult>> {
 		if (!ctx.principal.groups.includes(Groups.ADMINS_GROUP_UUID)) {
 			return left(new ForbiddenError("Only admins can refile aspects"));
@@ -212,26 +214,74 @@ export class NodeService {
 			aspectUuid,
 			dryRun,
 			hierarchyOrErr.value,
-			this.#filingDeps(ctx.tenant),
+			this.#filingDeps(ctx, true),
 		);
 	}
 
-	#filingDeps(tenant: string): FilingDependencies {
+	#filingDeps(ctx: AuthenticationContext, systemRead: boolean): FilingDependencies {
+		const isAnonymous = ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
+			ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID);
+
 		return {
 			repository: this.context.repository,
 			storage: this.context.storage,
 			bus: this.context.bus,
 			mutex: this.#filingMutex,
-			tenant,
+			tenant: ctx.tenant,
 			getNode: (uuid) => this.nodeLookup.get(uuid),
+			getReferencedNode: systemRead
+				? (uuid) => this.nodeLookup.get(uuid)
+				: (uuid) => this.#getReadableNode(ctx, uuid),
+			...(!systemRead && isAnonymous
+				? {
+					canWriteDestination: (folder: FolderNode) =>
+						this.authorizationService.isPrincipalAllowedTo(ctx, folder, "Write").isRight(),
+				}
+				: {}),
 			checkChildFilters: (folder, node) => this.#childFiltersSatisfiedBy(folder, node),
 			saveSearchContent: (node, body) => this.#saveSearchContent(node, body),
 		};
 	}
 
+	async #getReadableNode(
+		ctx: AuthenticationContext,
+		uuid: string,
+	): Promise<Either<AntboxError, NodeLike>> {
+		const nodeOrErr = await this.nodeLookup.get(uuid);
+		if (nodeOrErr.isLeft()) {
+			return left(nodeOrErr.value);
+		}
+		if (Nodes.isFolder(nodeOrErr.value)) {
+			const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
+				ctx,
+				nodeOrErr.value,
+				"Read",
+			);
+			if (allowedOrErr.isLeft()) {
+				return left(allowedOrErr.value);
+			}
+		}
+		if (nodeOrErr.value.uuid !== Nodes.ROOT_FOLDER_UUID) {
+			const parentOrErr = await this.nodeLookup.getFolder(nodeOrErr.value.parent);
+			if (parentOrErr.isLeft()) {
+				return left(parentOrErr.value);
+			}
+			const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
+				ctx,
+				parentOrErr.value,
+				"Read",
+			);
+			if (allowedOrErr.isLeft()) {
+				return left(allowedOrErr.value);
+			}
+		}
+		return right(nodeOrErr.value);
+	}
+
 	async #createNodeInRepository(
 		ctx: AuthenticationContext,
 		metadata: Partial<NodeMetadata>,
+		filingOriginalTitle?: string,
 	): Promise<Either<AntboxError, NodeLike>> {
 		const validationError = this.#validateMetadata(metadata);
 		if (validationError) return left(validationError);
@@ -308,7 +358,9 @@ export class NodeService {
 			if (allowedOrErr.isLeft()) {
 				return left(allowedOrErr.value);
 			}
-			if (parentFolder.locked) {
+			// When aspect locations will file the node elsewhere, do not block on parentFolder's
+			// lock (destination folder lock is checked during filing instead).
+			if (!effectiveLocations && parentFolder.locked) {
 				return left(
 					new BadRequestError("Cannot add nodes to a locked folder. Unlock the folder first."),
 				);
@@ -342,11 +394,11 @@ export class NodeService {
 		if (effectiveLocations) {
 			const resolvedOrErr = await resolveFilingTarget(
 				nodeOrErr.value,
-				nodeOrErr.value.title,
+				filingOriginalTitle ?? nodeOrErr.value.title,
 				effectiveLocations,
 				hierarchy,
 				false,
-				this.#filingDeps(ctx.tenant),
+				this.#filingDeps(ctx, false),
 			);
 			if (resolvedOrErr.isLeft()) {
 				return left(resolvedOrErr.value);
@@ -361,7 +413,7 @@ export class NodeService {
 						this.context.repository,
 						destFolder.uuid,
 						resolved.desiredTitle!,
-						Nodes.isFile(nodeOrErr.value),
+						resolved.titleExtension,
 						nodeOrErr.value.uuid,
 					);
 					const upd = nodeOrErr.value.update({
@@ -417,9 +469,17 @@ export class NodeService {
 		ctx: AuthenticationContext,
 		metadata: Partial<NodeMetadata>,
 	): Promise<Either<AntboxError, NodeMetadata>> {
+		return this.#create(ctx, metadata);
+	}
+
+	async #create(
+		ctx: AuthenticationContext,
+		metadata: Partial<NodeMetadata>,
+		filingOriginalTitle?: string,
+	): Promise<Either<AntboxError, NodeMetadata>> {
 		metadata = { ...metadata };
 		delete metadata.size;
-		const nodeOrErr = await this.#createNodeInRepository(ctx, metadata);
+		const nodeOrErr = await this.#createNodeInRepository(ctx, metadata, filingOriginalTitle);
 
 		if (nodeOrErr.isLeft()) {
 			return left(nodeOrErr.value);
@@ -455,6 +515,7 @@ export class NodeService {
 		ctx: AuthenticationContext,
 		file: File,
 		metadata: Partial<NodeMetadata>,
+		filingOriginalTitle?: string,
 	): Promise<Either<AntboxError, NodeMetadata>> {
 		const validationError = this.#validateMetadata(metadata);
 		if (validationError) return left(validationError);
@@ -482,7 +543,7 @@ export class NodeService {
 			return left(limitsOrErr.value);
 		}
 
-		const nodeOrErr = await this.#createNodeInRepository(ctx, fileMetadata);
+		const nodeOrErr = await this.#createNodeInRepository(ctx, fileMetadata, filingOriginalTitle);
 
 		if (nodeOrErr.isLeft()) {
 			return left(nodeOrErr.value);
@@ -556,8 +617,26 @@ export class NodeService {
 			return left(unsetPlanOrErr.value);
 		}
 
-		const deleteOrErr = await this.#deleteSubtree(ctx, subtree.root);
+		const deletedNodes: NodeLike[] = [];
+		const deleteOrErr = await this.#deleteSubtree(ctx, subtree.root, deletedNodes);
 		if (deleteOrErr.isLeft()) {
+			if (deletedNodes.length > 0 && unsetPlanOrErr.value.length > 0) {
+				const partialPlans = filterUnsetPlansForDeletedNodes(
+					unsetPlanOrErr.value,
+					deletedNodes,
+				);
+				if (partialPlans.length > 0) {
+					Logger.error(
+						`Subtree delete failed mid-way after deleting ${deletedNodes.length} node(s): ${deleteOrErr.value.message}; applying ${partialPlans.length} unset cleanup plan(s)`,
+					);
+					await applyUnsetReferences(
+						partialPlans,
+						this.context.repository,
+						this.context.bus,
+						ctx.tenant,
+					);
+				}
+			}
 			return left(deleteOrErr.value);
 		}
 
@@ -644,6 +723,7 @@ export class NodeService {
 	async #deleteSubtree(
 		ctx: AuthenticationContext,
 		entry: DeleteSubtreeNode,
+		deletedNodes: NodeLike[],
 	): Promise<Either<AntboxError, void>> {
 		const { node, children } = entry;
 		const uuid = node.uuid;
@@ -658,6 +738,7 @@ export class NodeService {
 		if (!Nodes.isFolder(node)) {
 			const v = await this.context.repository.delete(uuid);
 			if (v.isRight()) {
+				deletedNodes.push(node);
 				this.context.bus.publish(
 					new NodeDeletedEvent(ctx.principal.email, ctx.tenant, node.metadata),
 				);
@@ -667,7 +748,7 @@ export class NodeService {
 
 		for (const child of children) {
 			try {
-				const childDeleteOrErr = await this.#deleteSubtree(ctx, child);
+				const childDeleteOrErr = await this.#deleteSubtree(ctx, child, deletedNodes);
 				if (childDeleteOrErr.isLeft()) {
 					return left(childDeleteOrErr.value);
 				}
@@ -687,6 +768,7 @@ export class NodeService {
 
 		const v = await this.context.repository.delete(uuid);
 		if (v.isRight()) {
+			deletedNodes.push(node);
 			this.context.bus.publish(
 				new NodeDeletedEvent(ctx.principal.email, ctx.tenant, node.metadata),
 			);
@@ -731,7 +813,7 @@ export class NodeService {
 		delete (metadata as Partial<NodeMetadata>).fid;
 
 		if (!Nodes.isFileLike(node)) {
-			return this.create(ctx, metadata);
+			return this.#create(ctx, metadata, node.title);
 		}
 
 		const fileOrErr = await this.export(ctx, node.uuid);
@@ -739,7 +821,9 @@ export class NodeService {
 			return left(fileOrErr.value);
 		}
 
-		return this.createFile(ctx, fileOrErr.value, metadata);
+		return this.#withStorageLimitLock(() =>
+			this.#createFile(ctx, fileOrErr.value, metadata, node.title)
+		);
 	}
 
 	async export(
@@ -1272,6 +1356,7 @@ export class NodeService {
 		let filedByAspect = false;
 		let filedDestFolder: FolderNode | undefined;
 		let filedDesiredTitle: string | undefined;
+		let filedTitleExtension = "";
 
 		if (effectiveLocations) {
 			if (safeMetadata.parent != null && safeMetadata.parent !== currentMetadata.parent) {
@@ -1288,7 +1373,7 @@ export class NodeService {
 				effectiveLocations,
 				hierarchy,
 				false,
-				this.#filingDeps(ctx.tenant),
+				this.#filingDeps(ctx, false),
 			);
 			if (resolvedOrErr.isLeft()) {
 				return left(resolvedOrErr.value);
@@ -1298,6 +1383,7 @@ export class NodeService {
 			filedDestFolder = resolvedOrErr.value.folder!;
 			if (resolvedOrErr.value.hasComputedTitle) {
 				filedDesiredTitle = resolvedOrErr.value.desiredTitle!;
+				filedTitleExtension = resolvedOrErr.value.titleExtension;
 			} else {
 				const upd = nodeOrErr.value.update({ parent: filedDestFolder.uuid });
 				if (upd.isLeft()) return left(upd.value);
@@ -1311,7 +1397,7 @@ export class NodeService {
 					this.context.repository,
 					filedDestFolder.uuid,
 					filedDesiredTitle,
-					Nodes.isFile(nodeOrErr.value),
+					filedTitleExtension,
 					nodeOrErr.value.uuid,
 				);
 				const nextFid = FidGenerator.generate(finalTitle);
@@ -1373,18 +1459,16 @@ export class NodeService {
 				}
 
 				if (Nodes.isFolder(nodeOrErr.value)) {
-					const visited = new Set([nodeOrErr.value.uuid]);
-					let ancestor = actualParentOrErr.value;
-					while (ancestor.uuid !== Nodes.ROOT_FOLDER_UUID) {
-						if (visited.has(ancestor.uuid)) {
-							return left(
-								new BadRequestError("Cannot move a folder into itself or its descendants"),
-							);
-						}
-						visited.add(ancestor.uuid);
-						const parent = await this.nodeLookup.getFolder(ancestor.parent);
-						if (parent.isLeft()) return left(parent.value);
-						ancestor = parent.value;
+					const cycleOrErr = await wouldCreateFolderCycle(
+						nodeOrErr.value.uuid,
+						actualParentOrErr.value.uuid,
+						(u) => this.nodeLookup.get(u),
+					);
+					if (cycleOrErr.isLeft()) return left(cycleOrErr.value);
+					if (cycleOrErr.value) {
+						return left(
+							new BadRequestError("Cannot move a folder into itself or its descendants"),
+						);
 					}
 				}
 			}

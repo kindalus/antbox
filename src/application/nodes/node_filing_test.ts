@@ -7,14 +7,23 @@ import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.t
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
+import type { NodeLike } from "domain/node_like.ts";
+import type { NodeFilters } from "domain/nodes/node_filter.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
-import { BadRequestError, ForbiddenError, UnauthorizedError } from "shared/antbox_error.ts";
+import {
+	BadRequestError,
+	ForbiddenError,
+	NotFoundError,
+	UnauthorizedError,
+} from "shared/antbox_error.ts";
+import { right } from "shared/either.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { buildFolderPath } from "./node_filing.ts";
 import { NodeService } from "./node_service.ts";
+import { createRootFolder } from "./root_folder.ts";
 
 const adminCtx: AuthenticationContext = {
 	tenant: "test",
@@ -40,7 +49,17 @@ async function createHarness() {
 	const storage = new InMemoryStorageProvider();
 	const bus = new InMemoryEventBus();
 	const hierarchy = new AspectHierarchy(configRepo);
-	const aspectsService = new AspectsService(configRepo, { hierarchy });
+	const aspectsService = new AspectsService(configRepo, {
+		hierarchy,
+		findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {
+			const page = await repository.filter(filters, pageSize, pageToken);
+			return right(page.nodes as NodeLike[]);
+		},
+		getNode: (uuid: string) =>
+			uuid === Nodes.ROOT_FOLDER_UUID
+				? Promise.resolve(right(createRootFolder()))
+				: repository.getById(uuid),
+	});
 	const nodeService = new NodeService({
 		configRepo,
 		repository,
@@ -470,5 +489,497 @@ describe("Aspect locations (auto-filing and refile)", () => {
 		const noLoc = await nodeService.refileAspect(adminCtx, "customer", true);
 		expect(noLoc.isLeft()).toBe(true);
 		expect(noLoc.value).toBeInstanceOf(BadRequestError);
+
+		// Refile on unknown aspect fails with NotFoundError (404)
+		const missing = await nodeService.refileAspect(adminCtx, "does-not-exist", true);
+		expect(missing.isLeft()).toBe(true);
+		expect(missing.value).toBeInstanceOf(NotFoundError);
+	});
+
+	it("handles copy and duplicate with aspect locations preserving source extension cleanly", async () => {
+		const { aspectsService, nodeService, customer, folderPath } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Fiscal invoice",
+			extends: ["document"],
+			locationPolicy: "create-if-missing",
+			locations: [
+				"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}",
+			],
+			filters: [],
+			properties: [{ name: "customer", title: "Cliente", type: "uuid", target: "customer" }],
+		});
+
+		const orig = (await nodeService.createFile(
+			adminCtx,
+			new File(["pdf"], "X.pdf", { type: "application/pdf" }),
+			{
+				title: "X.pdf",
+				aspects: ["invoice"],
+				properties: { "document:date": "2026-08-12", "invoice:customer": customer.uuid },
+			},
+		)).right;
+		expect(orig.title).toBe("2026-08-12 - Clínica Ve.pdf");
+
+		// Duplicating preserves ".pdf" (never ".pdf 2") and applies collision suffix "(2).pdf"
+		const dup = await nodeService.duplicate(adminCtx, orig.uuid);
+		expect(dup.isRight(), dup.isLeft() ? dup.value.message : undefined).toBe(true);
+		expect(dup.right.title).toBe("2026-08-12 - Clínica Ve (2).pdf");
+		expect(dup.right.parent).toBe(orig.parent);
+
+		// Copying into another folder still auto-files to the aspect's location
+		const other = (await nodeService.create(adminCtx, {
+			title: "Other Folder",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		})).right;
+		const copied = await nodeService.copy(adminCtx, orig.uuid, other.uuid);
+		expect(copied.isRight(), copied.isLeft() ? copied.value.message : undefined).toBe(true);
+		expect(copied.right.title).toBe("2026-08-12 - Clínica Ve (3).pdf");
+		expect(await folderPath(copied.right.parent)).toBe("/Facturas/2026");
+	});
+
+	it("handles files without valid extension and computed titles with dots cleanly", async () => {
+		const { aspectsService, nodeService } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Fiscal invoice",
+			locationPolicy: "create-if-missing",
+			locations: ["/Facturas/FT {invoice:amount, %.2f}"],
+			filters: [],
+			properties: [{ name: "amount", title: "Valor", type: "number" }],
+		});
+
+		// File titled "FT 1500.50" (application/pdf) has no valid PDF extension -> ".50" is NOT appended
+		const first = await nodeService.createFile(
+			adminCtx,
+			new File(["pdf1"], "FT 1500.50", { type: "application/pdf" }),
+			{
+				title: "FT 1500.50",
+				aspects: ["invoice"],
+				properties: { "invoice:amount": 1600 },
+			},
+		);
+		expect(first.isRight(), first.isLeft() ? first.value.message : undefined).toBe(true);
+		expect(first.right.title).toBe("FT 1600.00");
+
+		// Second file with same amount collides as "FT 1600.00 (2)", NOT "FT 1600 (2).00"
+		const second = await nodeService.createFile(
+			adminCtx,
+			new File(["pdf2"], "FT 1500.50", { type: "application/pdf" }),
+			{
+				title: "FT 1500.50",
+				aspects: ["invoice"],
+				properties: { "invoice:amount": 1600 },
+			},
+		);
+		expect(second.isRight(), second.isLeft() ? second.value.message : undefined).toBe(true);
+		expect(second.right.title).toBe("FT 1600.00 (2)");
+
+		// File with valid ".pdf" extension gets ".pdf" and collides as "FT 1600.00 (2).pdf"
+		const withPdf1 = (await nodeService.createFile(
+			adminCtx,
+			new File(["pdf3"], "scan.pdf", { type: "application/pdf" }),
+			{
+				title: "scan.pdf",
+				aspects: ["invoice"],
+				properties: { "invoice:amount": 1600 },
+			},
+		)).right;
+		const withPdf2 = (await nodeService.createFile(
+			adminCtx,
+			new File(["pdf4"], "scan2.pdf", { type: "application/pdf" }),
+			{
+				title: "scan2.pdf",
+				aspects: ["invoice"],
+				properties: { "invoice:amount": 1600 },
+			},
+		)).right;
+		expect(withPdf1.title).toBe("FT 1600.00.pdf");
+		expect(withPdf2.title).toBe("FT 1600.00 (2).pdf");
+	});
+
+	it("checks Write permission on explicit parent, allows locked explicit parent, and falls back when destination is locked or rejects filters", async () => {
+		const { aspectsService, nodeService, folderPath } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "report",
+			title: "Relatório",
+			description: "Report",
+			locationPolicy: "existing",
+			locations: ["/StrictDest/", "/LockedDest/", "/FallbackDest/"],
+			filters: [],
+			properties: [],
+		});
+
+		const readOnlyParent = (await nodeService.create(adminCtx, {
+			title: "ReadOnlyParent",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write"],
+				authenticated: ["Read"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		const lockedParent = (await nodeService.create(adminCtx, {
+			title: "LockedParent",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write"],
+				authenticated: ["Read", "Write"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+		await nodeService.lock(adminCtx, lockedParent.uuid);
+
+		// StrictDest only accepts PDFs -> rejects metanode
+		await nodeService.create(adminCtx, {
+			title: "StrictDest",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			filters: [["mimetype", "==", "application/pdf"]],
+		});
+
+		const lockedDest = (await nodeService.create(adminCtx, {
+			title: "LockedDest",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		})).right;
+		await nodeService.lock(adminCtx, lockedDest.uuid);
+
+		await nodeService.create(adminCtx, {
+			title: "FallbackDest",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		});
+
+		// Explicit parent without Write -> ForbiddenError
+		const forbidden = await nodeService.create(userCtx, {
+			title: "Forbidden Doc",
+			parent: readOnlyParent.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["report"],
+		});
+		expect(forbidden.isLeft()).toBe(true);
+		expect(forbidden.value).toBeInstanceOf(ForbiddenError);
+
+		// Explicit locked parent with Write succeeds (node is not placed there);
+		// StrictDest rejects filters, LockedDest is locked -> lands in FallbackDest
+		const filed = await nodeService.create(userCtx, {
+			title: "Filed Doc",
+			parent: lockedParent.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["report"],
+		});
+		expect(filed.isRight(), filed.isLeft() ? filed.value.message : undefined).toBe(true);
+		expect(await folderPath(filed.right.parent)).toBe("/FallbackDest");
+	});
+
+	it("evaluates @title against destination folder and does not create empty folders when title fields are missing", async () => {
+		const { aspectsService, nodeService, repository, folderPath } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "memo",
+			title: "Memorando",
+			description: "Memo",
+			extends: ["document"],
+			locationPolicy: "create-if-missing",
+			locations: [
+				"/Memos/{document:date, yyyy}/{@title} - {memo:code}",
+				"/Invalidos/",
+			],
+			filters: [],
+			properties: [{ name: "code", title: "Código", type: "string" }],
+		});
+
+		// Missing memo:code must NOT leave /Memos/2026 created when falling back to /Invalidos/
+		const missingCode = await nodeService.create(adminCtx, {
+			title: "Draft Memo",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["memo"],
+			properties: { "document:date": "2026-08-12" },
+		});
+		expect(missingCode.isRight(), missingCode.isLeft() ? missingCode.value.message : undefined)
+			.toBe(true);
+		expect(await folderPath(missingCode.right.parent)).toBe("/Invalidos");
+		const memosCheck = await repository.filter([["title", "==", "Memos"]]);
+		expect(memosCheck.nodes.length).toBe(0);
+
+		// With memo:code, @title resolves to the destination folder ("2026")
+		const complete = await nodeService.create(adminCtx, {
+			title: "Draft Memo",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["memo"],
+			properties: { "document:date": "2026-08-12", "memo:code": "M01" },
+		});
+		expect(complete.isRight(), complete.isLeft() ? complete.value.message : undefined).toBe(true);
+		expect(await folderPath(complete.right.parent)).toBe("/Memos/2026");
+		expect(complete.right.title).toBe("2026 - M01");
+	});
+
+	it("enforces Read permission on {aspect:prop.field} for user writes while refile reads as system, and enforces Write for anonymous", async () => {
+		const { aspectsService, nodeService, folderPath } = await createHarness();
+
+		const secretFolder = (await nodeService.create(adminCtx, {
+			title: "SecretClients",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: [],
+				authenticated: [],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+		const secretCustomer = (await nodeService.create(adminCtx, {
+			title: "Top Secret Corp",
+			parent: secretFolder.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["customer"],
+		})).right;
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["document"],
+			locationPolicy: "create-if-missing",
+			locations: [
+				"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}",
+				"/Invalidos/",
+			],
+			filters: [],
+			properties: [{ name: "customer", title: "Cliente", type: "uuid", target: "customer" }],
+		});
+
+		// userCtx cannot read secretCustomer -> {invoice:customer.title} counts as missing -> falls back to /Invalidos/
+		const created = await nodeService.create(userCtx, {
+			title: "Invoice One",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "document:date": "2026-08-12", "invoice:customer": secretCustomer.uuid },
+		});
+		expect(created.isRight(), created.isLeft() ? created.value.message : undefined).toBe(true);
+		expect(await folderPath(created.right.parent)).toBe("/Invalidos");
+		expect(created.right.title).toBe("Invoice One");
+
+		// Admin refile reads as system -> resolves secretCustomer.title and moves into /Facturas/2026
+		const refiled = await nodeService.refileAspect(adminCtx, "invoice", false);
+		expect(refiled.isRight()).toBe(true);
+		expect(refiled.right.moved).toBe(1);
+		const afterRefile = (await nodeService.get(adminCtx, created.right.uuid)).right;
+		expect(afterRefile.title).toBe("2026-08-12 - Top Secret");
+		expect(await folderPath(afterRefile.parent)).toBe("/Facturas/2026");
+
+		// Anonymous principal with parent only uses locations where anonymous has Write
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "public-form",
+			title: "Public Form",
+			description: "Form",
+			locationPolicy: "existing",
+			locations: ["/PrivateInbox/", "/PublicInbox/"],
+			filters: [],
+			properties: [],
+		});
+		const anonUploadParent = (await nodeService.create(adminCtx, {
+			title: "AnonUpload",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write"],
+				authenticated: ["Read", "Write"],
+				anonymous: ["Read", "Write"],
+				advanced: {},
+			},
+		})).right;
+		await nodeService.create(adminCtx, {
+			title: "PrivateInbox",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write"],
+				authenticated: ["Read", "Write"],
+				anonymous: [],
+				advanced: {},
+			},
+		});
+		await nodeService.create(adminCtx, {
+			title: "PublicInbox",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write"],
+				authenticated: ["Read", "Write"],
+				anonymous: ["Read", "Write"],
+				advanced: {},
+			},
+		});
+
+		const anonCreated = await nodeService.create(anonCtx, {
+			title: "Submission 1",
+			parent: anonUploadParent.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["public-form"],
+		});
+		expect(anonCreated.isRight(), anonCreated.isLeft() ? anonCreated.value.message : undefined)
+			.toBe(true);
+		expect(await folderPath(anonCreated.right.parent)).toBe("/PublicInbox");
+	});
+
+	it("is idempotent across repeated no-op updates and reports refile errors for failed locations and folder cycles", async () => {
+		const { aspectsService, nodeService, bus, customer } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["document"],
+			locationPolicy: "create-if-missing",
+			locations: [
+				"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}",
+			],
+			filters: [],
+			properties: [{ name: "customer", title: "Cliente", type: "uuid", target: "customer" }],
+		});
+
+		const created = (await nodeService.createFile(
+			adminCtx,
+			new File(["pdf"], "scan.pdf", { type: "application/pdf" }),
+			{
+				title: "scan.pdf",
+				aspects: ["invoice"],
+				properties: { "document:date": "2026-08-12", "invoice:customer": customer.uuid },
+			},
+		)).right;
+
+		const events: NodeUpdatedEvent[] = [];
+		bus.subscribe(NodeUpdatedEvent.EVENT_ID, {
+			handle: (evt) => {
+				events.push(evt as NodeUpdatedEvent);
+			},
+		});
+
+		// Two no-op updates do not rename or append (2) and emit no events
+		expect((await nodeService.update(adminCtx, created.uuid, {})).isRight()).toBe(true);
+		expect(
+			(await nodeService.update(adminCtx, created.uuid, {
+				properties: { "document:date": "2026-08-12" },
+			})).isRight(),
+		).toBe(true);
+		expect((await nodeService.get(adminCtx, created.uuid)).right.title).toBe(
+			"2026-08-12 - Clínica Ve.pdf",
+		);
+		expect(events.length).toBe(0);
+
+		// Refile status: "error" when no location applies (aspect updated to require missing field with existing policy)
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["document"],
+			locationPolicy: "existing",
+			locations: ["/DoesNotExist/"],
+			filters: [],
+			properties: [{ name: "customer", title: "Cliente", type: "uuid", target: "customer" }],
+		});
+		const errRefile = await nodeService.refileAspect(adminCtx, "invoice", false);
+		expect(errRefile.isRight()).toBe(true);
+		expect(errRefile.right.failed).toBe(1);
+		expect(errRefile.right.items[0].status).toBe("error");
+		expect(errRefile.right.items[0].reason).toContain("No location applies");
+
+		// Refile of a folder that would move it into its own descendant fails with cycle error
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "project-folder",
+			title: "Project Folder",
+			description: "Project",
+			filters: [],
+			properties: [],
+		});
+		const projFolder = (await nodeService.create(adminCtx, {
+			title: "Alpha",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			aspects: ["project-folder"],
+		})).right;
+		await nodeService.create(adminCtx, {
+			title: "SubAlpha",
+			parent: projFolder.uuid,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		});
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "project-folder",
+			title: "Project Folder",
+			description: "Project",
+			locationPolicy: "existing",
+			locations: ["/Alpha/SubAlpha/"],
+			filters: [],
+			properties: [],
+		});
+
+		const cycleDry = await nodeService.refileAspect(adminCtx, "project-folder", true);
+		expect(cycleDry.isRight()).toBe(true);
+		expect(cycleDry.right.failed).toBe(1);
+		expect(cycleDry.right.items[0].status).toBe("error");
+		expect(cycleDry.right.items[0].reason).toContain("Cannot move a folder into itself");
+
+		const cycleLive = await nodeService.refileAspect(adminCtx, "project-folder", false);
+		expect(cycleLive.isRight()).toBe(true);
+		expect(cycleLive.right.failed).toBe(1);
+		expect((await nodeService.get(adminCtx, projFolder.uuid)).right.parent).toBe(
+			Nodes.ROOT_FOLDER_UUID,
+		);
+	});
+
+	it("rejects adding locations to an existing aspect when existing nodes already carry another location-bearing aspect", async () => {
+		const { aspectsService, nodeService } = await createHarness();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "aspect-one",
+			title: "Aspect One",
+			description: "One",
+			locationPolicy: "create-if-missing",
+			locations: ["/AreaOne/"],
+			filters: [],
+			properties: [],
+		});
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "aspect-two",
+			title: "Aspect Two",
+			description: "Two",
+			filters: [],
+			properties: [],
+		});
+
+		const dual = (await nodeService.create(adminCtx, {
+			title: "Dual Node",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["aspect-one", "aspect-two"],
+		})).right;
+
+		const conflict = await aspectsService.createAspect(adminCtx, {
+			uuid: "aspect-two",
+			title: "Aspect Two",
+			description: "Two",
+			locationPolicy: "create-if-missing",
+			locations: ["/AreaTwo/"],
+			filters: [],
+			properties: [],
+		});
+		expect(conflict.isLeft()).toBe(true);
+		if (conflict.isLeft()) {
+			expect(conflict.value.message).toContain(dual.uuid);
+			expect(conflict.value.message).toContain("both define locations");
+		}
 	});
 });

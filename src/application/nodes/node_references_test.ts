@@ -10,7 +10,8 @@ import { Nodes } from "domain/nodes/nodes.ts";
 import { NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
-import { BadRequestError } from "shared/antbox_error.ts";
+import { BadRequestError, UnknownError } from "shared/antbox_error.ts";
+import { left } from "shared/either.ts";
 import { NodeService } from "./node_service.ts";
 
 const adminCtx: AuthenticationContext = {
@@ -698,5 +699,105 @@ describe("NodeService.delete referential integrity (onDelete)", () => {
 		const msg = (del.value as BadRequestError).message;
 		expect(msg).not.toContain("Top Secret Invoice");
 		expect(msg).toContain("Cannot delete 'Shared Target': referenced by invoice:ref in 1 node");
+	});
+
+	it("applies unset plans for already-deleted nodes when subtree delete fails mid-way", async () => {
+		const { nodeService, repository, folderUuid } = await setup([
+			{
+				uuid: "link",
+				title: "Link",
+				description: "Links to deleted nodes",
+				filters: [],
+				properties: [
+					{ name: "first", title: "First", type: "uuid", onDelete: "unset" },
+					{ name: "second", title: "Second", type: "uuid", onDelete: "unset" },
+				],
+			},
+		]);
+
+		const parentFolder = (await nodeService.create(adminCtx, {
+			title: "Batch Folder",
+			parent: folderUuid,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		})).right;
+		const childA = (await nodeService.create(adminCtx, {
+			title: "Child A",
+			parent: parentFolder.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		const childB = (await nodeService.create(adminCtx, {
+			title: "Child B",
+			parent: parentFolder.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		const holder = (await nodeService.create(adminCtx, {
+			title: "Holder",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["link"],
+			properties: { "link:first": childA.uuid, "link:second": childB.uuid },
+		})).right;
+
+		// Fail repository.delete on childB after childA has already been deleted
+		const origDelete = repository.delete.bind(repository);
+		repository.delete = (uuid: string) => {
+			if (uuid === childB.uuid) {
+				return Promise.resolve(left(new UnknownError("simulated disk error")));
+			}
+			return origDelete(uuid);
+		};
+
+		const del = await nodeService.delete(adminCtx, parentFolder.uuid);
+		expect(del.isLeft()).toBe(true);
+
+		// Reference to deleted childA must be unset, while reference to surviving childB stays intact
+		const refreshed = (await nodeService.get(adminCtx, holder.uuid)).right;
+		expect(refreshed.properties?.["link:first"]).toBeUndefined();
+		expect(refreshed.properties?.["link:second"]).toBe(childB.uuid);
+	});
+
+	it("fails closed when repository.filter returns fewer referencing nodes than countMatching", async () => {
+		const { nodeService, repository, folderUuid } = await setup([
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [{ name: "ref", title: "Ref", type: "uuid", onDelete: "restrict" }],
+			},
+		]);
+
+		const target = (await nodeService.create(adminCtx, {
+			title: "Target Node",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		await nodeService.create(adminCtx, {
+			title: "Ref Node",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:ref": target.uuid },
+		});
+
+		// Simulate sqlite/postgres adapter swallowing an error in filter() and returning empty page
+		const origFilter = repository.filter.bind(repository);
+		repository.filter = async (filters, pageSize, pageToken) => {
+			const serialized = JSON.stringify(filters);
+			if (serialized.includes("invoice:ref")) {
+				return { nodes: [], pageSize: pageSize ?? 20, pageToken: pageToken ?? 1 };
+			}
+			return origFilter(filters, pageSize, pageToken);
+		};
+
+		const del = await nodeService.delete(adminCtx, target.uuid);
+		expect(del.isLeft()).toBe(true);
+		if (del.isLeft()) {
+			expect(del.value.message).toContain("Failed to load all referencing nodes");
+		}
+		// Target node must still exist
+		expect((await nodeService.get(adminCtx, target.uuid)).isRight()).toBe(true);
 	});
 });

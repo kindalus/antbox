@@ -9,7 +9,7 @@ import type { NodeRepository } from "domain/nodes/node_repository.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { type NodeUpdateChanges, NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
 import { Users } from "domain/users_groups/users.ts";
-import { type AntboxError, BadRequestError } from "shared/antbox_error.ts";
+import { type AntboxError, BadRequestError, UnknownError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import type { EventBus } from "shared/event_bus.ts";
 import { Logger } from "shared/logger.ts";
@@ -19,7 +19,11 @@ const REPOSITORY_PAGE_SIZE = 200;
 const MAX_SHOWN_REFERENCERS = 3;
 
 export type PropertyUnsetUpdate =
-	| { readonly key: string; readonly mode: "delete" }
+	| {
+		readonly key: string;
+		readonly mode: "delete";
+		readonly identifiersToRemove: ReadonlySet<string>;
+	}
 	| {
 		readonly key: string;
 		readonly mode: "remove-values";
@@ -142,7 +146,11 @@ export async function prepareDeleteReferences(
 						"property is required",
 					);
 				} else {
-					addUnsetUpdate(unsetByNodeUuid, refNode.uuid, { key: propKey, mode: "delete" });
+					addUnsetUpdate(unsetByNodeUuid, refNode.uuid, {
+						key: propKey,
+						mode: "delete",
+						identifiersToRemove: allDeletedIdentifierSet,
+					});
 				}
 				continue;
 			}
@@ -183,6 +191,48 @@ export async function prepareDeleteReferences(
 }
 
 /**
+ * Filters a prepared unset plan down to only the identifiers belonging to `deletedNodes`.
+ * Used when a subtree deletion fails part-way through so references to already-deleted nodes are
+ * still cleaned up without touching references to surviving nodes.
+ */
+export function filterUnsetPlansForDeletedNodes(
+	plans: readonly NodeUnsetPlan[],
+	deletedNodes: readonly NodeLike[],
+): NodeUnsetPlan[] {
+	if (plans.length === 0 || deletedNodes.length === 0) return [];
+	const deletedIds = new Set<string>();
+	for (const node of deletedNodes) {
+		deletedIds.add(node.uuid);
+		if (node.fid) {
+			deletedIds.add(Nodes.fidToUuid(node.fid));
+		}
+	}
+
+	const filtered: NodeUnsetPlan[] = [];
+	for (const plan of plans) {
+		if (deletedIds.has(plan.nodeUuid)) continue;
+		const updates: PropertyUnsetUpdate[] = [];
+		for (const update of plan.updates) {
+			const matching = new Set<string>();
+			for (const id of update.identifiersToRemove) {
+				if (deletedIds.has(id)) matching.add(id);
+			}
+			if (matching.size > 0) {
+				updates.push({
+					key: update.key,
+					mode: update.mode,
+					identifiersToRemove: matching,
+				});
+			}
+		}
+		if (updates.length > 0) {
+			filtered.push({ nodeUuid: plan.nodeUuid, updates });
+		}
+	}
+	return filtered;
+}
+
+/**
  * Applies `unset` cleanups as system directly against the repository by re-reading each live node
  * (preventing lost updates), skipping permissions/locks/workflows/aspect rules, and publishing one
  * NodeUpdatedEvent per cleaned node as root. Summarizes any cleanup failures via Logger.error.
@@ -213,6 +263,10 @@ export async function applyUnsetReferences(
 			if (!Object.hasOwn(nextProperties, update.key)) continue;
 
 			if (update.mode === "delete") {
+				const current = nextProperties[update.key];
+				if (typeof current !== "string" || !update.identifiersToRemove.has(current)) {
+					continue;
+				}
 				delete nextProperties[update.key];
 				changed = true;
 			} else {
@@ -300,16 +354,28 @@ async function findReferencingNodes(
 		}
 
 		// Continue until an empty page, since adapters may drop invalid rows inside a page.
+		// Track all distinct nodes returned for this chunk; if fewer than countMatching are
+		// collected (for example because filter() swallowed a DB error), fail closed.
+		const chunkSeenUuids = new Set<string>();
 		for (let pageToken = 1;; pageToken++) {
 			const page = await repository.filter(filter, REPOSITORY_PAGE_SIZE, pageToken);
 			if (page.nodes.length === 0) {
 				break;
 			}
 			for (const node of page.nodes) {
+				chunkSeenUuids.add(node.uuid);
 				if (!deletedByUuid.has(node.uuid) && !foundByUuid.has(node.uuid)) {
 					foundByUuid.set(node.uuid, node);
 				}
 			}
+		}
+
+		if (chunkSeenUuids.size < countOrErr.value) {
+			return left(
+				new UnknownError(
+					`Failed to load all referencing nodes for '${propKey}': expected ${countOrErr.value}, got ${chunkSeenUuids.size}`,
+				),
+			);
 		}
 	}
 

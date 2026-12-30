@@ -412,29 +412,40 @@ optional `locationPolicy` (`"existing"`, default, or `"create-if-missing"`):
 ```
 
 - **Folder vs title:** a template ending in `/` sets only the folder (the node keeps its title);
-  otherwise the last segment sets the node's title (preserving file extensions when not already
-  present and resolving collisions with ` (2)`, ` (3)`, … before the extension).
-- **Placeholders:** `{nodeField}`, `{aspect:prop}` (resolves inherited keys), `{aspect:prop.field}`
-  (reads a field or `otherAspect:prop` from a single `uuid` reference as system, one level only),
-  and `{@field}` / `{@aspect:prop}` (reads the destination folder, allowed only in the title
-  segment). Use `{{` and `}}` for literal braces.
+  otherwise the last segment sets the node's title (preserving a validated file extension matching
+  `/^\.[A-Za-z0-9]{1,8}$/` and coherent with the file's MIME type when not already present, and
+  resolving collisions with ` (2)`, ` (3)`, … before that extension).
+- **Minimum segment length (3 characters):** every folder and node title in Antbox requires at
+  least 3 characters. Upload rejects literal-only segments shorter than 3 characters and warns on
+  dynamic segments whose format can evaluate to fewer than 3 characters (such as `{date, MM}`).
+- **Placeholders:** `{nodeField}` (excluding `title`, `fid`, `parent`, and `modifiedTime`, which
+  change during filing and are rejected on upload to preserve idempotency), `{aspect:prop}`
+  (resolves inherited keys), `{aspect:prop.field}` (reads a field or `otherAspect:prop` from a
+  single `uuid` reference, one level only — enforced with the caller's `Read` permission on
+  user-initiated create/update so unreadable targets count as missing, and read as system only
+  during admin `refile`), and `{@field}` / `{@aspect:prop}` (reads the destination folder, allowed
+  only in the title segment). Use `{{` and `}}` for literal braces. Upload warns when the first
+  path segment is not a literal folder name.
 - **Formats:** LDML date patterns in UTC (`yyyy`, `yy`, `MM`, `M`, `MMM`, `MMMM` in Portuguese,
   `dd`, `d`, `HH`, `H`, `mm`, `ss`, `'literal'`) for date fields only; printf subset (`%s`, `%Ns`,
   `%-Ns`, `%.Ns`, `%d`, `%0Nd`, `%.Nf`, `%%`) with `%d`/`%f` for number fields only. Values have
   `/ \ : * ? " < > |` and control characters replaced by `-`, are trimmed, and NFC-normalized.
 - **Inheritance & conflicts:** a child without own `locations` inherits from its nearest ancestor
   (conflicting locations from two parents fail upload). A node carrying two declared aspects that
-  both have effective locations fails validation.
-- **Strict order & system writes:** filing runs on create, update, and copy/duplicate. On create,
+  both have effective locations fails validation; adding `locations` to an existing aspect checks
+  existing nodes (reporting up to 10 conflicts) before saving.
+- **Strict order & permissions:** filing runs on create, update, and copy/duplicate. On create,
   `parent` is optional for authenticated principals when the node's aspects have locations (if
-  provided, Write permission is checked on it before filing into the destination as system). On
-  update, changing fields used by the template moves/renames the node automatically; explicitly
-  requesting a different `parent` is rejected. Folder creation and collision suffixing are
-  serialized per path with an in-memory keyed mutex.
-- **Re-filing existing nodes:** `POST /v2/aspects/{uuid}/-/refile` (admin only, body
-  `{ "dryRun": true | false }`) evaluates all nodes carrying the aspect or its descendants and
-  returns `total`, `moved`, `unchanged`, `failed`, and per-node `items` (`from`, `to`, `status`,
-  `reason`).
+  provided, Write permission is checked on it, while lock checks apply to the destination folder).
+  Anonymous principals must supply `parent`, and a location only applies for an anonymous principal
+  when anonymous has `Write` permission on the destination folder. On update, changing fields used
+  by the template moves/renames the node automatically; explicitly requesting a different `parent`
+  is rejected with `400`. Folder creation and collision suffixing are serialized per path with an
+  in-memory keyed mutex.
+- **Re-filing existing nodes:** `POST /v2/aspects/{uuid}/-/refile` (admin only; `dryRun` defaults
+  to `true`, pass `{ "dryRun": false }` to execute moves) evaluates all nodes carrying the aspect
+  or its descendants and returns `total`, `moved`, `unchanged`, `failed`, and per-node `items`
+  (`from`, `to`, `status`, `reason`). Returns `404` when the aspect does not exist.
 
 ### Changing or Deleting an Aspect
 

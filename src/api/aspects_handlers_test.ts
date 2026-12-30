@@ -457,19 +457,18 @@ describe("aspects_handlers", () => {
 			expect(fetched.locationPolicy).toBe("create-if-missing");
 			expect(fetched.locations).toEqual(["/Facturas/", "/Invalidos/"]);
 
-			const refileRes = await refile(
+			// Empty body defaults to dryRun: true (safe simulation)
+			const emptyRefileRes = await refile(
 				new Request("http://localhost/v2/aspects/invoice/-/refile", {
 					method: "POST",
 					headers: {
 						Authorization: "ApiKey admin-secret",
-						"Content-Type": "application/json",
 						"x-params": JSON.stringify({ uuid: "invoice" }),
 					},
-					body: JSON.stringify({ dryRun: true }),
 				}),
 			);
-			expect(refileRes.status).toBe(200);
-			expect(await refileRes.json()).toEqual({
+			expect(emptyRefileRes.status).toBe(200);
+			expect(await emptyRefileRes.json()).toEqual({
 				dryRun: true,
 				total: 0,
 				moved: 0,
@@ -477,6 +476,48 @@ describe("aspects_handlers", () => {
 				failed: 0,
 				items: [],
 			});
+
+			// {} also defaults to dryRun: true
+			const emptyObjRes = await refile(
+				new Request("http://localhost/v2/aspects/invoice/-/refile", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"Content-Type": "application/json",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+					body: JSON.stringify({}),
+				}),
+			);
+			expect(emptyObjRes.status).toBe(200);
+			expect((await emptyObjRes.json() as { dryRun: boolean }).dryRun).toBe(true);
+
+			// Explicit { dryRun: false } executes live refile
+			const liveRes = await refile(
+				new Request("http://localhost/v2/aspects/invoice/-/refile", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"Content-Type": "application/json",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+					body: JSON.stringify({ dryRun: false }),
+				}),
+			);
+			expect(liveRes.status).toBe(200);
+			expect((await liveRes.json() as { dryRun: boolean }).dryRun).toBe(false);
+
+			// Unknown aspect returns 404
+			const notFoundRes = await refile(
+				new Request("http://localhost/v2/aspects/unknown-aspect/-/refile", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "unknown-aspect" }),
+					},
+				}),
+			);
+			expect(notFoundRes.status).toBe(404);
 		});
 	});
 });

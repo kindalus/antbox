@@ -16,7 +16,7 @@ import { readFormData } from "shared/multipart.ts";
 import { z } from "zod";
 
 const RefileBodySchema = z.object({
-	dryRun: z.boolean().optional().default(false),
+	dryRun: z.boolean().optional().default(true),
 });
 
 export function listHandler(tenants: AntboxTenant[]): HttpHandler {

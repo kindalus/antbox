@@ -169,15 +169,16 @@ export class AspectsService {
 			);
 		}
 
+		const currentHierarchy = new AspectHierarchySnapshot(existingAspects);
+		const allWithCandidate = [
+			...existingAspects.filter((a) => a.uuid !== candidate.uuid),
+			candidate,
+		];
+		const candidateHierarchy = new AspectHierarchySnapshot(allWithCandidate);
+
 		const extendsChanged = previous !== undefined &&
 			!sameStringSet(previous.extends ?? [], candidate.extends ?? []);
 		if (extendsChanged && this.#findNodesPage) {
-			const currentHierarchy = new AspectHierarchySnapshot(existingAspects);
-			const allWithCandidate = [
-				...existingAspects.filter((a) => a.uuid !== candidate.uuid),
-				candidate,
-			];
-			const candidateHierarchy = new AspectHierarchySnapshot(allWithCandidate);
 			const impactOrErr = await this.#validateExistingNodesForHierarchyChange(
 				candidate.uuid,
 				currentHierarchy,
@@ -185,6 +186,28 @@ export class AspectsService {
 			);
 			if (impactOrErr.isLeft()) {
 				return left(impactOrErr.value);
+			}
+		}
+
+		// When adding locations to an existing aspect (or exposing locations to descendants that
+		// previously had none), check up to 10 existing nodes for dual-location aspect conflicts.
+		if (previous !== undefined && this.#findNodesPage) {
+			const newlyLocatedAspects = candidateHierarchy
+				.selfAndDescendantsOf(candidate.uuid)
+				.filter(
+					(uuid) =>
+						currentHierarchy.effectiveLocationsOf(uuid) === undefined &&
+						candidateHierarchy.effectiveLocationsOf(uuid) !== undefined,
+				);
+			if (newlyLocatedAspects.length > 0) {
+				const locImpactOrErr = await this.#validateExistingNodesForLocationConflicts(
+					candidate.uuid,
+					newlyLocatedAspects,
+					candidateHierarchy,
+				);
+				if (locImpactOrErr.isLeft()) {
+					return left(locImpactOrErr.value);
+				}
 			}
 		}
 
@@ -303,6 +326,54 @@ export class AspectsService {
 			return left(
 				new BadRequestError(
 					`Cannot change extends of '${aspectUuid}': existing nodes fail validation: ${shown}${extra}`,
+				),
+			);
+		}
+
+		return right(undefined);
+	}
+
+	async #validateExistingNodesForLocationConflicts(
+		aspectUuid: string,
+		newlyLocatedAspects: readonly string[],
+		candidateHierarchy: AspectHierarchySnapshot,
+	): Promise<Either<AntboxError, void>> {
+		if (!this.#findNodesPage) return right(undefined);
+
+		const filter: NodeFilters = [["aspects", "contains-any", [...newlyLocatedAspects]]];
+		const conflictUuids: string[] = [];
+		let hasMore = false;
+
+		for (let pageToken = 1;; pageToken++) {
+			const pageOrErr = await this.#findNodesPage(filter, DRY_RUN_PAGE_SIZE, pageToken);
+			if (pageOrErr.isLeft()) {
+				return left(pageOrErr.value);
+			}
+			const nodes = pageOrErr.value;
+			if (nodes.length === 0) break;
+
+			for (const node of nodes) {
+				if (!Nodes.hasAspects(node) || !node.aspects?.length) continue;
+				const locOrErr = candidateHierarchy.effectiveLocationsForAspects(node.aspects);
+				if (locOrErr.isLeft()) {
+					if (conflictUuids.length < MAX_REPORTED_NODES) {
+						conflictUuids.push(`${node.uuid} (${locOrErr.value})`);
+					} else {
+						hasMore = true;
+						break;
+					}
+				}
+			}
+
+			if (hasMore) break;
+		}
+
+		if (conflictUuids.length > 0) {
+			const shown = conflictUuids.join("; ");
+			const extra = hasMore ? " (and more)" : "";
+			return left(
+				new BadRequestError(
+					`Cannot set locations on '${aspectUuid}': existing nodes also carry another aspect with locations: ${shown}${extra}`,
 				),
 			);
 		}

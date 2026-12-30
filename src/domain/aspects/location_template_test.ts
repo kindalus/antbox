@@ -57,6 +57,12 @@ describe("parseLocationTemplate", () => {
 				"/Facturas/{document:date, }",
 				"/Facturas/{document:date, ZZZ}",
 				"/Facturas/{invoice:amount, %q}",
+				"/T/",
+				"/Facturas/ab/file",
+				"/Facturas/{title}",
+				"/Facturas/{fid}",
+				"/Facturas/{parent}",
+				"/Facturas/{modifiedTime}",
 			]
 		) {
 			const res = parseLocationTemplate(bad);
@@ -86,6 +92,11 @@ describe("formatLocationValue", () => {
 		);
 		expect(formatWith("{document:date, H-m-s}", "2026-08-12T09:05:03Z")).toBe("9-5-3");
 		expect(formatWith("{document:date}", "2026-08-12")).toBe("2026-08-12");
+		expect(formatWith("{document:date, yyyy-MM-dd}", "2024-02-29")).toBe("2024-02-29");
+		// Invalid calendar dates must not roll over to March
+		expect(formatWith("{document:date, yyyy-MM-dd}", "2026-02-30")).toBeUndefined();
+		expect(formatWith("{document:date, yyyy-MM-dd}", "2026-02-29")).toBeUndefined();
+		expect(formatWith("{document:date, yyyy-MM-dd}", "2026-02-30T10:00:00Z")).toBeUndefined();
 	});
 
 	it("formats printf specifiers for text, integers, floats, and literal %%", () => {
@@ -100,13 +111,15 @@ describe("formatLocationValue", () => {
 	});
 
 	it("sanitizes forbidden characters, trims, normalizes NFC, and treats empty/missing as undefined", () => {
-		expect(formatWith("{title}", 'FT 2026/123: "A*B?" <C|D>')).toBe("FT 2026-123- -A-B-- -C-D-");
+		expect(formatWith("{description}", 'FT 2026/123: "A*B?" <C|D>')).toBe(
+			"FT 2026-123- -A-B-- -C-D-",
+		);
 		// Decomposed "Clínica" (NFD) -> NFC
 		const nfd = "Cl\u0069\u0301nica";
-		expect(formatWith("{title}", nfd)).toBe("Clínica".normalize("NFC"));
+		expect(formatWith("{description}", nfd)).toBe("Clínica".normalize("NFC"));
 
 		for (const empty of [undefined, null, "", "   ", []]) {
-			expect(formatWith("{title}", empty)).toBeUndefined();
+			expect(formatWith("{description}", empty)).toBeUndefined();
 		}
 	});
 });
@@ -158,10 +171,23 @@ describe("validateLocationTemplateAgainstHierarchy", () => {
 		}
 	});
 
-	it("emits warnings (not errors) for keys that no aspect defines", () => {
+	it("emits warnings (not errors) for unknown keys, short dynamic segments, and non-literal first segment", () => {
 		const parsed = parseLocationTemplate("/Out/{other:missing-prop}").right;
 		const res = validateLocationTemplateAgainstHierarchy(parsed, hierarchy);
 		expect(res.errors).toEqual([]);
-		expect(res.warnings.length).toBe(1);
+		expect(res.warnings.some((w) => w.includes("unknown property"))).toBe(true);
+		expect(res.warnings.some((w) => w.includes("fewer than 3 characters"))).toBe(true);
+
+		const shortMonth = parseLocationTemplate("/Facturas/{document:date, MM}/").right;
+		const shortRes = validateLocationTemplateAgainstHierarchy(shortMonth, hierarchy);
+		expect(shortRes.errors).toEqual([]);
+		expect(shortRes.warnings.some((w) => w.includes("fewer than 3 characters"))).toBe(true);
+
+		const dynamicRoot = parseLocationTemplate("/{document:date, yyyy}/").right;
+		const rootRes = validateLocationTemplateAgainstHierarchy(dynamicRoot, hierarchy);
+		expect(rootRes.errors).toEqual([]);
+		expect(rootRes.warnings.some((w) => w.includes("first path segment is not a literal"))).toBe(
+			true,
+		);
 	});
 });

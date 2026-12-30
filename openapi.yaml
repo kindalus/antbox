@@ -1024,7 +1024,7 @@ paths:
             - aspects
          summary: Re-file all nodes carrying an aspect (or its descendants)
          operationId: refileAspect
-         description: 'Evaluates the aspect''s effective `locations` for every node carrying this aspect or any of its descendants. Admin only. With `dryRun: true`, simulates moves without creating folders or modifying nodes. With `dryRun: false`, moves and renames nodes as system and emits a `NodeUpdatedEvent` per changed node.'
+         description: 'Evaluates the aspect''s effective `locations` for every node carrying this aspect or any of its descendants. Admin only. `dryRun` defaults to `true`: an empty body or `{}` simulates moves without creating folders or modifying nodes. Pass `{ "dryRun": false }` to move and rename nodes as system and emit a `NodeUpdatedEvent` per changed node.'
          parameters:
             - $ref: "#/components/parameters/UUID"
          requestBody:
@@ -1036,8 +1036,8 @@ paths:
                      properties:
                         dryRun:
                            type: boolean
-                           default: false
-                           description: When true, simulates filing without creating folders or modifying nodes
+                           default: true
+                           description: When true (default), simulates filing without creating folders or modifying nodes; pass false to apply moves
          responses:
             "200":
                description: Refile summary and per-node outcomes
@@ -1046,7 +1046,13 @@ paths:
                      schema:
                         $ref: "#/components/schemas/RefileResult"
             "400":
-               description: Aspect does not exist, defines no locations, or request body is invalid
+               description: Aspect defines no locations or request body is invalid
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
+            "404":
+               description: Aspect not found
                content:
                   application/json:
                      schema:
@@ -1806,6 +1812,12 @@ paths:
             - nodes
          summary: Create a node
          operationId: createNode
+         description: >-
+            Creates a node. When an aspect applied to the node defines `locations`, `parent` is
+            optional for authenticated principals and the node's final `parent` (and `title`, if
+            the matching template defines a title segment) is computed automatically from the
+            aspect's `locations`. Anonymous callers must still supply a `parent` and can only
+            auto-file into destination folders where anonymous has Write permission.
          requestBody:
             required: true
             content:
@@ -1819,6 +1831,14 @@ paths:
                   application/json:
                      schema:
                         $ref: "#/components/schemas/NodeMetadata"
+            "400":
+               description: >-
+                  Validation error, missing parent (when no aspect defines locations), conflicting
+                  location-bearing aspects, or no aspect location applies.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/-/find":
@@ -1900,6 +1920,11 @@ paths:
             - nodes
          summary: Create a file node
          operationId: createFileNode
+         description: >-
+            Uploads and creates a file node. When an aspect applied to the node defines
+            `locations`, `parent` is optional for authenticated principals and the file's final
+            `parent` and `title` (preserving a validated file extension coherent with its MIME
+            type) are computed from the aspect's `locations`.
          requestBody:
             required: true
             content:
@@ -1923,6 +1948,14 @@ paths:
                   application/json:
                      schema:
                         $ref: "#/components/schemas/NodeMetadata"
+            "400":
+               description: >-
+                  Validation error, missing parent (when no aspect defines locations), conflicting
+                  location-bearing aspects, or no aspect location applies.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/{uuid}":
@@ -1952,6 +1985,9 @@ paths:
             checks still apply. Owner, permissions, and descendant groups are not changed.
             Sending the current group is a no-op.
             Supplying folder permissions also requires existing Write access to that folder itself.
+            When the node carries an aspect with `locations`, its `parent` (and `title`, when the
+            matching template defines a title segment) is re-evaluated automatically; manually
+            changing `parent` is rejected with 400 (`Location of '...' is set by aspect '...'`).
          operationId: updateNode
          parameters:
             - $ref: "#/components/parameters/UUID"
@@ -1968,6 +2004,14 @@ paths:
                   application/json:
                      schema:
                         $ref: "#/components/schemas/NodeMetadata"
+            "400":
+               description: >-
+                  Validation error, locked/workflow restriction, manual move of an auto-filed node
+                  (`Location of '...' is set by aspect '...'`), or no aspect location applies.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
       delete:

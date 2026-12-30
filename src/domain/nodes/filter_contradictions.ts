@@ -166,14 +166,18 @@ function checkFieldContradiction(
 		return `contradictory range on '${field}'`;
 	}
 
-	for (const [, allowed] of allowedByType.entries()) {
-		const surviving = allowed.filter((item) => {
-			if (listContains(excluded, item)) return false;
-			if (!satisfiesNumericBounds(item, minNum, maxNum)) return false;
-			if (!satisfiesStringBounds(item, minStr, maxStr)) return false;
-			return true;
-		});
-		if (surviving.length === 0) {
+	if (allowedByType.size > 0) {
+		let totalSurviving = 0;
+		for (const [, allowed] of allowedByType.entries()) {
+			const surviving = allowed.filter((item) => {
+				if (listContains(excluded, item)) return false;
+				if (!satisfiesNumericBounds(item, minNum, maxNum)) return false;
+				if (!satisfiesStringBounds(item, minStr, maxStr)) return false;
+				return true;
+			});
+			totalSurviving += surviving.length;
+		}
+		if (totalSurviving === 0) {
 			return `contradictory equality/set conditions on '${field}'`;
 		}
 	}

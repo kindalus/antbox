@@ -6,6 +6,7 @@ import {
 	exportHandler,
 	getHandler,
 	listHandler,
+	refileHandler,
 } from "api/aspects_handlers.ts";
 import { adapt } from "./adapt.ts";
 
@@ -28,6 +29,7 @@ export default function (tenants: AntboxTenant[]) {
 	aspectsRouter.get("/:uuid", adapt(getHandler(tenants)));
 	aspectsRouter.delete("/:uuid", adapt(deleteHandler(tenants)));
 	aspectsRouter.get("/:uuid/-/export", adapt(exportHandler(tenants)));
+	aspectsRouter.post("/:uuid/-/refile", adapt(refileHandler(tenants)));
 	aspectsRouter.post("/-/upload", adapt(createOrReplaceHandler(tenants)));
 
 	return aspectsRouter;

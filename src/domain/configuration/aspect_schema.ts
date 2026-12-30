@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Aspects } from "domain/aspects/aspects.ts";
+import { parseLocationTemplate } from "domain/aspects/location_template.ts";
 import type { AspectProperty } from "domain/configuration/aspect_data.ts";
 import { areAllFilterGroupsContradictory } from "domain/nodes/filter_contradictions.ts";
 import {
@@ -382,11 +383,34 @@ export const AspectDataSchema = z.object({
 	scopeNote: NonEmptyTrimmedStringSchema.optional(),
 	extends: AspectExtendsSchema.optional(),
 	refinements: z.record(z.string(), AspectRefinementSchema).optional(),
+	locations: z.array(z.string()).min(1, "locations cannot be empty").optional(),
+	locationPolicy: z.enum(["existing", "create-if-missing"]).optional(),
 	filters: AspectFiltersSchema,
 	properties: AspectPropertiesSchema,
 	createdTime: z.string(),
 	modifiedTime: z.string(),
 }).superRefine((aspect, ctx) => {
+	if (aspect.locationPolicy !== undefined && !aspect.locations?.length) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["locationPolicy"],
+			message: "locationPolicy cannot be set without locations",
+		});
+	}
+
+	if (aspect.locations) {
+		for (const [index, template] of aspect.locations.entries()) {
+			const parsed = parseLocationTemplate(template);
+			if (parsed.isLeft()) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["locations", index],
+					message: parsed.value,
+				});
+			}
+		}
+	}
+
 	if (aspect.extends?.includes(aspect.uuid)) {
 		ctx.addIssue({
 			code: "custom",

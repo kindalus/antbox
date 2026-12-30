@@ -1018,6 +1018,41 @@ paths:
                         $ref: "#/components/schemas/Aspect"
             default:
                $ref: "#/components/responses/Error"
+   "/aspects/{uuid}/-/refile":
+      post:
+         tags:
+            - aspects
+         summary: Re-file all nodes carrying an aspect (or its descendants)
+         operationId: refileAspect
+         description: 'Evaluates the aspect''s effective `locations` for every node carrying this aspect or any of its descendants. Admin only. With `dryRun: true`, simulates moves without creating folders or modifying nodes. With `dryRun: false`, moves and renames nodes as system and emits a `NodeUpdatedEvent` per changed node.'
+         parameters:
+            - $ref: "#/components/parameters/UUID"
+         requestBody:
+            required: false
+            content:
+               application/json:
+                  schema:
+                     type: object
+                     properties:
+                        dryRun:
+                           type: boolean
+                           default: false
+                           description: When true, simulates filing without creating folders or modifying nodes
+         responses:
+            "200":
+               description: Refile summary and per-node outcomes
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/RefileResult"
+            "400":
+               description: Aspect does not exist, defines no locations, or request body is invalid
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
+            default:
+               $ref: "#/components/responses/Error"
    /articles:
       get:
          tags:
@@ -3657,6 +3692,16 @@ components:
                description: Optional tightening-only refinements for inherited properties, keyed by qualified defining key (`<ancestorUuid>:<propertyName>`)
                additionalProperties:
                   $ref: "#/components/schemas/AspectPropertyRefinement"
+            locations:
+               type: array
+               minItems: 1
+               description: 'Optional ordered filing location templates (e.g. `"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}"`, `"/Invalidos/"`). Trailing `/` sets folder only; otherwise the final segment sets the node title.'
+               items:
+                  type: string
+            locationPolicy:
+               type: string
+               enum: ["existing", "create-if-missing"]
+               description: 'Policy when intermediate folders in `locations` do not exist (defaults to `"existing"`). Only valid when `locations` is present.'
             filters:
                $ref: "#/components/schemas/NodeFilters"
                description: Filters enforced whenever a node is created or updated with this aspect
@@ -3718,6 +3763,54 @@ components:
                     description: Present only when the uploaded aspect triggered non-blocking warnings (never persisted)
                     items:
                        type: string
+      RefileItem:
+         type: object
+         required:
+            - uuid
+            - title
+            - from
+            - status
+         properties:
+            uuid:
+               type: string
+            title:
+               type: string
+            from:
+               type: string
+               description: Current folder path by titles (e.g. "/Contabilidade")
+            to:
+               type: string
+               description: Destination path by titles (present when status is "move")
+            status:
+               type: string
+               enum: ["move", "unchanged", "error"]
+            reason:
+               type: string
+               description: Failure reason when status is "error"
+      RefileResult:
+         type: object
+         required:
+            - dryRun
+            - total
+            - moved
+            - unchanged
+            - failed
+            - items
+         properties:
+            dryRun:
+               type: boolean
+            total:
+               type: integer
+            moved:
+               type: integer
+            unchanged:
+               type: integer
+            failed:
+               type: integer
+            items:
+               type: array
+               items:
+                  $ref: "#/components/schemas/RefileItem"
       CreateAspectRequest:
          type: object
          description: Multipart upload for creating an aspect. Send a JSON file in the `file` field containing the `Aspect` fields (excluding `createdTime` and `modifiedTime`). If the JSON payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`.

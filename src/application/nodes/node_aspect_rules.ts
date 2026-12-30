@@ -79,6 +79,11 @@ export class NodeAspectRules {
 			);
 		}
 
+		const locationsConflict = hierarchy.effectiveLocationsForAspects(declaredAspects);
+		if (locationsConflict.isLeft()) {
+			return left(ValidationError.from(new BadRequestError(locationsConflict.value)));
+		}
+
 		const effectiveProperties = hierarchy.effectivePropertiesForAspects(declaredAspects);
 		const currentProperties = node.metadata.properties as NodeProperties;
 		const acceptedProperties = {} as NodeProperties;

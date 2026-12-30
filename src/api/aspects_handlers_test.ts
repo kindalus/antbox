@@ -1,20 +1,30 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
+import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
+import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
+import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
+import { NodeService } from "application/nodes/node_service.ts";
 import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
 import { right } from "shared/either.ts";
 import type { AntboxTenant } from "./antbox_tenant.ts";
-import { createOrReplaceHandler, getHandler, parseAspectUpload } from "./aspects_handlers.ts";
+import {
+	createOrReplaceHandler,
+	getHandler,
+	parseAspectUpload,
+	refileHandler,
+} from "./aspects_handlers.ts";
 
-function makeTenant(aspectsService: AspectsService): AntboxTenant {
+function makeTenant(aspectsService: AspectsService, nodeService?: NodeService): AntboxTenant {
 	return {
 		name: "default",
 		rootPasswd: "root",
 		symmetricKey: "secret",
 		limits: { storage: 1, tokens: 0 },
 		configurationRepository: {} as AntboxTenant["configurationRepository"],
-		nodeService: {} as AntboxTenant["nodeService"],
+		nodeService: (nodeService ?? {}) as AntboxTenant["nodeService"],
 		aspectsService,
 		featuresService: {} as AntboxTenant["featuresService"],
 		apiKeysService: {
@@ -390,6 +400,82 @@ describe("aspects_handlers", () => {
 			expect(body.extends).toEqual(["document"]);
 			expect(body.refinements).toEqual({
 				"document:status": { validationList: ["final", "void"], required: true },
+			});
+		});
+
+		it("persists locations and locationPolicy through HTTP upload/GET and handles refile endpoint", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const hierarchy = new AspectHierarchy(configRepo);
+			const aspectsService = new AspectsService(configRepo, { hierarchy });
+			const nodeService = new NodeService({
+				configRepo,
+				repository: new InMemoryNodeRepository(),
+				storage: new InMemoryStorageProvider(),
+				bus: new InMemoryEventBus(),
+				aspectHierarchy: hierarchy,
+			});
+			const tenant = makeTenant(aspectsService, nodeService);
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+			const refile = refileHandler([tenant]);
+
+			const badPolicy = await upload(
+				uploadRequest({
+					uuid: "bad-policy",
+					title: "Bad Policy",
+					description: "Missing locations",
+					locationPolicy: "create-if-missing",
+					filters: [],
+					properties: [],
+				}),
+			);
+			expect(badPolicy.status).toBe(400);
+
+			const uploadRes = await upload(
+				uploadRequest({
+					uuid: "invoice",
+					title: "Factura",
+					description: "Invoice",
+					locationPolicy: "create-if-missing",
+					locations: ["/Facturas/", "/Invalidos/"],
+					filters: [],
+					properties: [],
+				}),
+			);
+			expect(uploadRes.status).toBe(200);
+
+			const getRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(getRes.status).toBe(200);
+			const fetched = await getRes.json() as Record<string, unknown>;
+			expect(fetched.locationPolicy).toBe("create-if-missing");
+			expect(fetched.locations).toEqual(["/Facturas/", "/Invalidos/"]);
+
+			const refileRes = await refile(
+				new Request("http://localhost/v2/aspects/invoice/-/refile", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"Content-Type": "application/json",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+					body: JSON.stringify({ dryRun: true }),
+				}),
+			);
+			expect(refileRes.status).toBe(200);
+			expect(await refileRes.json()).toEqual({
+				dryRun: true,
+				total: 0,
+				moved: 0,
+				unchanged: 0,
+				failed: 0,
+				items: [],
 			});
 		});
 	});

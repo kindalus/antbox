@@ -32,10 +32,12 @@ import {
 	BadRequestError,
 	ForbiddenError,
 	NotFoundError,
+	UnauthorizedError,
 	UnknownError,
 } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import { FidGenerator } from "shared/fid_generator.ts";
+import { KeyedMutex } from "shared/keyed_mutex.ts";
 import { UuidGenerator } from "shared/uuid_generator.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { AuthorizationService } from "../security/authorization_service.ts";
@@ -57,6 +59,14 @@ import {
 	type NodeUnsetPlan,
 	prepareDeleteReferences,
 } from "./node_references.ts";
+import {
+	type FilingDependencies,
+	refileNodesForAspect,
+	type RefileResult,
+	resolveFilingTarget,
+	resolveUniqueTitleInFolder,
+} from "./node_filing.ts";
+import { createRootFolder } from "./root_folder.ts";
 import { exportAllFiles } from "./node_export_all.ts";
 import { embeddingMarkdownBody, toEmbeddingMarkdown } from "./node_markdown.ts";
 import { Logger } from "shared/logger.ts";
@@ -107,6 +117,7 @@ export class NodeService {
 	private readonly nodeAspectRules: NodeAspectRules;
 	private readonly nodeLocking: NodeLocking;
 	private readonly nodeLookup: NodeLookup;
+	readonly #filingMutex = new KeyedMutex();
 	#storageWrites: Promise<void> = Promise.resolve();
 
 	constructor(private readonly context: NodeServiceContext) {
@@ -176,6 +187,32 @@ export class NodeService {
 		);
 	}
 
+	async refileAspect(
+		ctx: AuthenticationContext,
+		aspectUuid: string,
+		dryRun = false,
+	): Promise<Either<AntboxError, RefileResult>> {
+		if (!ctx.principal.groups.includes(Groups.ADMINS_GROUP_UUID)) {
+			return left(new ForbiddenError("Only admins can refile aspects"));
+		}
+
+		const hierarchy = await this.aspectHierarchy.get();
+		return refileNodesForAspect(aspectUuid, dryRun, hierarchy, this.#filingDeps(ctx.tenant));
+	}
+
+	#filingDeps(tenant: string): FilingDependencies {
+		return {
+			repository: this.context.repository,
+			storage: this.context.storage,
+			bus: this.context.bus,
+			mutex: this.#filingMutex,
+			tenant,
+			getNode: (uuid) => this.nodeLookup.get(uuid),
+			checkChildFilters: (folder, node) => this.#childFiltersSatisfiedBy(folder, node),
+			saveSearchContent: (node, body) => this.#saveSearchContent(node, body),
+		};
+	}
+
 	async #createNodeInRepository(
 		ctx: AuthenticationContext,
 		metadata: Partial<NodeMetadata>,
@@ -193,15 +230,38 @@ export class NodeService {
 
 		const uuid = metadata.uuid ?? UuidGenerator.generate();
 
-		if (!metadata.parent) {
-			return left(new BadRequestError("Parent is required"));
-		}
+		const hierarchy = await this.aspectHierarchy.get();
+		const declaredAspects = Array.isArray(metadata.aspects) ? metadata.aspects : [];
+		const effectiveLocationsOrErr = declaredAspects.length > 0
+			? hierarchy.effectiveLocationsForAspects(declaredAspects)
+			: right<string, undefined>(undefined);
+		const effectiveLocations = effectiveLocationsOrErr.isRight()
+			? effectiveLocationsOrErr.value
+			: undefined;
 
-		const parentOrErr = await this.nodeLookup.getFolder(
-			metadata.parent,
-		);
-		if (parentOrErr.isLeft()) {
-			return left(parentOrErr.value);
+		let parentFolder: FolderNode;
+		const parentProvided = Boolean(metadata.parent);
+
+		if (parentProvided) {
+			const parentOrErr = await this.nodeLookup.getFolder(metadata.parent!);
+			if (parentOrErr.isLeft()) {
+				return left(parentOrErr.value);
+			}
+			parentFolder = parentOrErr.value;
+		} else {
+			if (effectiveLocationsOrErr.isLeft()) {
+				return left(ValidationError.from(new BadRequestError(effectiveLocationsOrErr.value)));
+			}
+			if (!effectiveLocations) {
+				return left(new BadRequestError("Parent is required"));
+			}
+			if (
+				ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
+				ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID)
+			) {
+				return left(new UnauthorizedError());
+			}
+			parentFolder = createRootFolder();
 		}
 
 		const group = metadata.group ?? ctx.principal.groups[0];
@@ -209,28 +269,30 @@ export class NodeService {
 		const nodeOrErr = NodeFactory.from({
 			...metadata,
 			uuid,
-			parent: parentOrErr.value.uuid,
+			parent: parentFolder.uuid,
 			fid: metadata.fid ?? FidGenerator.generate(metadata.title ?? ""),
 			owner: metadata.owner ?? ctx.principal.email,
-			group: group === Groups.ANONYMOUS_GROUP_UUID ? parentOrErr.value.group : group,
+			group: group === Groups.ANONYMOUS_GROUP_UUID ? parentFolder.group : group,
 		});
 
 		if (nodeOrErr.isLeft()) {
 			return left(nodeOrErr.value);
 		}
 
-		const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
-			ctx,
-			parentOrErr.value,
-			"Write",
-		);
-		if (allowedOrErr.isLeft()) {
-			return left(allowedOrErr.value);
-		}
-		if (parentOrErr.value.locked) {
-			return left(
-				new BadRequestError("Cannot add nodes to a locked folder. Unlock the folder first."),
+		if (parentProvided) {
+			const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
+				ctx,
+				parentFolder,
+				"Write",
 			);
+			if (allowedOrErr.isLeft()) {
+				return left(allowedOrErr.value);
+			}
+			if (parentFolder.locked) {
+				return left(
+					new BadRequestError("Cannot add nodes to a locked folder. Unlock the folder first."),
+				);
+			}
 		}
 
 		if (Nodes.isFolder(nodeOrErr.value) && hasFulltextFilter(nodeOrErr.value.filters)) {
@@ -238,7 +300,7 @@ export class NodeService {
 		}
 
 		if (Nodes.isFolder(nodeOrErr.value) && !metadata.permissions) {
-			nodeOrErr.value.update({ permissions: parentOrErr.value.permissions });
+			nodeOrErr.value.update({ permissions: parentFolder.permissions });
 		}
 
 		const aspectValidation = await this.nodeAspectRules.validateAndUpdate(nodeOrErr.value);
@@ -246,19 +308,73 @@ export class NodeService {
 			return left(aspectValidation.value);
 		}
 
-		const filtersSatisfied = await this.#childFiltersSatisfiedBy(
-			parentOrErr.value,
-			nodeOrErr.value,
-		);
-		if (filtersSatisfied.isLeft()) {
-			return left(
-				new BadRequestError(`Node does not satisfy parent filters: ${filtersSatisfied.value}`),
+		if (effectiveLocations) {
+			const resolvedOrErr = await resolveFilingTarget(
+				nodeOrErr.value,
+				nodeOrErr.value.title,
+				effectiveLocations,
+				hierarchy,
+				false,
+				this.#filingDeps(ctx.tenant),
 			);
-		}
+			if (resolvedOrErr.isLeft()) {
+				return left(resolvedOrErr.value);
+			}
 
-		const voidOrErr = await this.context.repository.add(nodeOrErr.value);
-		if (voidOrErr.isLeft()) {
-			return left(voidOrErr.value);
+			const resolved = resolvedOrErr.value;
+			const destFolder = resolved.folder!;
+
+			const persistFiled = async (): Promise<Either<AntboxError, void>> => {
+				if (resolved.hasComputedTitle) {
+					const finalTitle = await resolveUniqueTitleInFolder(
+						this.context.repository,
+						destFolder.uuid,
+						resolved.desiredTitle!,
+						Nodes.isFile(nodeOrErr.value),
+						nodeOrErr.value.uuid,
+					);
+					const upd = nodeOrErr.value.update({
+						parent: destFolder.uuid,
+						title: finalTitle,
+						fid: FidGenerator.generate(finalTitle),
+					});
+					if (upd.isLeft()) return left(upd.value);
+				} else {
+					const upd = nodeOrErr.value.update({ parent: destFolder.uuid });
+					if (upd.isLeft()) return left(upd.value);
+				}
+
+				if (Nodes.isFolder(nodeOrErr.value) && !metadata.permissions) {
+					nodeOrErr.value.update({ permissions: destFolder.permissions });
+				}
+
+				return this.context.repository.add(nodeOrErr.value);
+			};
+
+			const addOrErr = resolved.hasComputedTitle
+				? await this.#filingMutex.run(`${ctx.tenant}:title:${destFolder.uuid}`, persistFiled)
+				: await persistFiled();
+
+			if (addOrErr.isLeft()) {
+				return left(addOrErr.value);
+			}
+		} else {
+			const filtersSatisfied = await this.#childFiltersSatisfiedBy(
+				parentFolder,
+				nodeOrErr.value,
+			);
+			if (filtersSatisfied.isLeft()) {
+				return left(
+					new BadRequestError(
+						`Node does not satisfy parent filters: ${filtersSatisfied.value}`,
+					),
+				);
+			}
+
+			const voidOrErr = await this.context.repository.add(nodeOrErr.value);
+			if (voidOrErr.isLeft()) {
+				return left(voidOrErr.value);
+			}
 		}
 
 		await this.#saveSearchContent(nodeOrErr.value, "");
@@ -1095,127 +1211,205 @@ export class NodeService {
 			return left(aspectValidation.value);
 		}
 
-		// Compare persisted values after aspect normalization, not transient null tombstones.
-		const changesOrErr = calculateNodeUpdateChanges(
-			currentMetadata,
-			safeMetadata,
-			nodeOrErr.value.metadata,
-		);
-		if (changesOrErr.isLeft()) {
-			return left(changesOrErr.value);
-		}
-		const updateChanges = changesOrErr.value;
-		const hasChangedValues = Object.keys(updateChanges.changed.newValues).length > 0;
-		if (!hasChangedValues && !options.forceEvent) {
-			return right(undefined);
-		}
-		const eventValues = hasChangedValues ? updateChanges.changed : updateChanges.requested;
+		const hierarchy = await this.aspectHierarchy.get();
+		const nextAspects = Nodes.hasAspects(nodeOrErr.value) ? (nodeOrErr.value.aspects ?? []) : [];
+		const effectiveLocationsOrErr = nextAspects.length > 0
+			? hierarchy.effectiveLocationsForAspects(nextAspects)
+			: right(undefined);
+		const effectiveLocations = effectiveLocationsOrErr.isRight()
+			? effectiveLocationsOrErr.value
+			: undefined;
 
-		// Get the actual parent (which might be different if parent was updated)
-		const actualParentOrErr = await this.nodeLookup.getFolder(
-			nodeOrErr.value.parent,
-		);
-		if (actualParentOrErr.isLeft()) {
-			return left(
-				new BadRequestError(`Parent folder not found: ${nodeOrErr.value.parent}`),
-			);
-		}
+		let filedByAspect = false;
+		let filedDestFolder: FolderNode | undefined;
+		let filedDesiredTitle: string | undefined;
 
-		if (actualParentOrErr.value.uuid !== currentParentOrErr.value.uuid) {
-			const moveAllowed = this.authorizationService.isPrincipalAllowedTo(
-				ctx,
-				actualParentOrErr.value,
-				"Write",
-			);
-			if (moveAllowed.isLeft()) return left(moveAllowed.value);
-			if (actualParentOrErr.value.locked) {
+		if (effectiveLocations) {
+			if (safeMetadata.parent != null && safeMetadata.parent !== currentMetadata.parent) {
 				return left(
 					new BadRequestError(
-						"Cannot move nodes into a locked folder. Unlock the folder first.",
+						`Location of '${currentMetadata.title}' is set by aspect '${effectiveLocations.aspectUuid}'`,
 					),
 				);
 			}
 
-			if (Nodes.isFolder(nodeOrErr.value)) {
-				const visited = new Set([nodeOrErr.value.uuid]);
-				let ancestor = actualParentOrErr.value;
-				while (ancestor.uuid !== Nodes.ROOT_FOLDER_UUID) {
-					if (visited.has(ancestor.uuid)) {
+			const resolvedOrErr = await resolveFilingTarget(
+				nodeOrErr.value,
+				nodeOrErr.value.title,
+				effectiveLocations,
+				hierarchy,
+				false,
+				this.#filingDeps(ctx.tenant),
+			);
+			if (resolvedOrErr.isLeft()) {
+				return left(resolvedOrErr.value);
+			}
+
+			filedByAspect = true;
+			filedDestFolder = resolvedOrErr.value.folder!;
+			if (resolvedOrErr.value.hasComputedTitle) {
+				filedDesiredTitle = resolvedOrErr.value.desiredTitle!;
+			} else {
+				const upd = nodeOrErr.value.update({ parent: filedDestFolder.uuid });
+				if (upd.isLeft()) return left(upd.value);
+				safeMetadata = { ...safeMetadata, parent: filedDestFolder.uuid };
+			}
+		}
+
+		const finishUpdate = async (): Promise<Either<NodeNotFoundError, void>> => {
+			if (filedByAspect && filedDestFolder && filedDesiredTitle !== undefined) {
+				const finalTitle = await resolveUniqueTitleInFolder(
+					this.context.repository,
+					filedDestFolder.uuid,
+					filedDesiredTitle,
+					Nodes.isFile(nodeOrErr.value),
+					nodeOrErr.value.uuid,
+				);
+				const nextFid = FidGenerator.generate(finalTitle);
+				const upd = nodeOrErr.value.update({
+					parent: filedDestFolder.uuid,
+					title: finalTitle,
+					fid: nextFid,
+				});
+				if (upd.isLeft()) return left(upd.value);
+				safeMetadata = {
+					...safeMetadata,
+					parent: filedDestFolder.uuid,
+					title: finalTitle,
+					fid: nextFid,
+				};
+			}
+
+			// Compare persisted values after aspect normalization, not transient null tombstones.
+			const changesOrErr = calculateNodeUpdateChanges(
+				currentMetadata,
+				safeMetadata,
+				nodeOrErr.value.metadata,
+			);
+			if (changesOrErr.isLeft()) {
+				return left(changesOrErr.value);
+			}
+			const updateChanges = changesOrErr.value;
+			const hasChangedValues = Object.keys(updateChanges.changed.newValues).length > 0;
+			if (!hasChangedValues && !options.forceEvent) {
+				return right(undefined);
+			}
+			const eventValues = hasChangedValues ? updateChanges.changed : updateChanges.requested;
+
+			// Get the actual parent (which might be different if parent was updated)
+			const actualParentOrErr = await this.nodeLookup.getFolder(
+				nodeOrErr.value.parent,
+			);
+			if (actualParentOrErr.isLeft()) {
+				return left(
+					new BadRequestError(`Parent folder not found: ${nodeOrErr.value.parent}`),
+				);
+			}
+
+			if (actualParentOrErr.value.uuid !== currentParentOrErr.value.uuid) {
+				if (!filedByAspect) {
+					const moveAllowed = this.authorizationService.isPrincipalAllowedTo(
+						ctx,
+						actualParentOrErr.value,
+						"Write",
+					);
+					if (moveAllowed.isLeft()) return left(moveAllowed.value);
+					if (actualParentOrErr.value.locked) {
 						return left(
-							new BadRequestError("Cannot move a folder into itself or its descendants"),
+							new BadRequestError(
+								"Cannot move nodes into a locked folder. Unlock the folder first.",
+							),
 						);
 					}
-					visited.add(ancestor.uuid);
-					const parent = await this.nodeLookup.getFolder(ancestor.parent);
-					if (parent.isLeft()) return left(parent.value);
-					ancestor = parent.value;
+				}
+
+				if (Nodes.isFolder(nodeOrErr.value)) {
+					const visited = new Set([nodeOrErr.value.uuid]);
+					let ancestor = actualParentOrErr.value;
+					while (ancestor.uuid !== Nodes.ROOT_FOLDER_UUID) {
+						if (visited.has(ancestor.uuid)) {
+							return left(
+								new BadRequestError("Cannot move a folder into itself or its descendants"),
+							);
+						}
+						visited.add(ancestor.uuid);
+						const parent = await this.nodeLookup.getFolder(ancestor.parent);
+						if (parent.isLeft()) return left(parent.value);
+						ancestor = parent.value;
+					}
 				}
 			}
-		}
 
-		const filtersSatisfied = (await this.#childFiltersSatisfiedBy(
-			actualParentOrErr.value,
-			nodeOrErr.value,
-		)).isRight();
-		if (!filtersSatisfied) {
-			return left(new BadRequestError("Node does not satisfy parent filters"));
-		}
-
-		// If updating a folder's filters, validate all existing children against new filters
-		if (Nodes.isFolder(nodeOrErr.value) && metadata.filters !== undefined) {
-			// Folder filters are checked against each child in memory, where fulltext is unavailable.
-			if (hasFulltextFilter(nodeOrErr.value.filters)) {
-				return left(new BadRequestError(FULLTEXT_FILTER_ERROR));
-			}
-			const folder = nodeOrErr.value;
-			const children = await this.nodeLookup.listChildren(folder.uuid);
-
-			for (const child of children) {
-				const childFiltersSatisfied = (await this.#childFiltersSatisfiedBy(folder, child))
-					.isRight();
-				if (!childFiltersSatisfied) {
-					return left(
-						new BadRequestError(
-							"Updated filters would make existing child node invalid",
-						),
-					);
+			if (!filedByAspect) {
+				const filtersSatisfied = (await this.#childFiltersSatisfiedBy(
+					actualParentOrErr.value,
+					nodeOrErr.value,
+				)).isRight();
+				if (!filtersSatisfied) {
+					return left(new BadRequestError("Node does not satisfy parent filters"));
 				}
 			}
-		}
 
-		if (file) {
-			const writeOrErr = await this.context.storage.write(nodeOrErr.value.uuid, file, {
-				title: nodeOrErr.value.title,
-				parent: nodeOrErr.value.parent,
-				mimetype: nodeOrErr.value.mimetype,
-			});
-			if (writeOrErr.isLeft()) return left(writeOrErr.value);
-		}
+			// If updating a folder's filters, validate all existing children against new filters
+			if (Nodes.isFolder(nodeOrErr.value) && metadata.filters !== undefined) {
+				// Folder filters are checked against each child in memory, where fulltext is unavailable.
+				if (hasFulltextFilter(nodeOrErr.value.filters)) {
+					return left(new BadRequestError(FULLTEXT_FILTER_ERROR));
+				}
+				const folder = nodeOrErr.value;
+				const children = await this.nodeLookup.listChildren(folder.uuid);
 
-		const updateResult = await this.context.repository.update(nodeOrErr.value);
+				for (const child of children) {
+					const childFiltersSatisfied = (await this.#childFiltersSatisfiedBy(folder, child))
+						.isRight();
+					if (!childFiltersSatisfied) {
+						return left(
+							new BadRequestError(
+								"Updated filters would make existing child node invalid",
+							),
+						);
+					}
+				}
+			}
 
-		if (updateResult.isRight()) {
-			// The stored body belongs to the old file; text extraction stores the new one.
-			await this.#saveSearchContent(nodeOrErr.value, file ? "" : undefined);
+			if (file) {
+				const writeOrErr = await this.context.storage.write(nodeOrErr.value.uuid, file, {
+					title: nodeOrErr.value.title,
+					parent: nodeOrErr.value.parent,
+					mimetype: nodeOrErr.value.mimetype,
+				});
+				if (writeOrErr.isLeft()) return left(writeOrErr.value);
+			}
 
-			// Create NodeUpdateChanges with old and new values
-			const changes: NodeUpdateChanges = {
-				uuid: nodeOrErr.value.uuid,
-				mimetype: nodeOrErr.value.mimetype,
-				oldValues: eventValues.oldValues,
-				newValues: eventValues.newValues,
-			};
+			const updateResult = await this.context.repository.update(nodeOrErr.value);
 
-			// Publish NodeUpdatedEvent
-			const evt = new NodeUpdatedEvent(
-				ctx.principal.email,
-				ctx.tenant,
-				changes,
-			);
-			this.context.bus.publish(evt);
-		}
+			if (updateResult.isRight()) {
+				// The stored body belongs to the old file; text extraction stores the new one.
+				await this.#saveSearchContent(nodeOrErr.value, file ? "" : undefined);
 
-		return updateResult;
+				// Create NodeUpdateChanges with old and new values
+				const changes: NodeUpdateChanges = {
+					uuid: nodeOrErr.value.uuid,
+					mimetype: nodeOrErr.value.mimetype,
+					oldValues: eventValues.oldValues,
+					newValues: eventValues.newValues,
+				};
+
+				// Publish NodeUpdatedEvent
+				const evt = new NodeUpdatedEvent(
+					ctx.principal.email,
+					ctx.tenant,
+					changes,
+				);
+				this.context.bus.publish(evt);
+			}
+
+			return updateResult;
+		};
+
+		return filedByAspect && filedDestFolder && filedDesiredTitle !== undefined
+			? this.#filingMutex.run(`${ctx.tenant}:title:${filedDestFolder.uuid}`, finishUpdate)
+			: finishUpdate();
 	}
 
 	async updateFile(

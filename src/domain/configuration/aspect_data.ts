@@ -5,6 +5,7 @@ import type { NodeFilters } from "domain/nodes/node_filter.ts";
  */
 export type AspectValidationListValue = string | number;
 export type AspectOnDeletePolicy = "restrict" | "unset";
+export type AspectLocationPolicy = "existing" | "create-if-missing";
 
 export interface AspectProperty {
 	/**
@@ -56,6 +57,8 @@ export interface AspectData {
 	readonly scopeNote?: string;
 	readonly extends?: string[];
 	readonly refinements?: Record<string, AspectPropertyRefinement>;
+	readonly locations?: string[];
+	readonly locationPolicy?: AspectLocationPolicy;
 	readonly filters: NodeFilters;
 	readonly properties: AspectProperty[];
 	readonly createdTime: string;

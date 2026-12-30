@@ -1,0 +1,935 @@
+import type { AspectProperty } from "domain/configuration/aspect_data.ts";
+import { type Either, left, right } from "shared/either.ts";
+import type { AspectHierarchySnapshot } from "./aspect_hierarchy.ts";
+
+export type LocationFieldRef =
+	| { readonly kind: "node"; readonly field: string; readonly isParent: boolean }
+	| {
+		readonly kind: "aspect";
+		readonly aspectUuid: string;
+		readonly propName: string;
+		readonly isParent: boolean;
+	}
+	| {
+		readonly kind: "related";
+		readonly aspectUuid: string;
+		readonly propName: string;
+		readonly targetField:
+			| { readonly kind: "node"; readonly field: string }
+			| { readonly kind: "aspect"; readonly aspectUuid: string; readonly propName: string };
+	};
+
+export type DateToken =
+	| { readonly kind: "literal"; readonly text: string }
+	| {
+		readonly kind: "token";
+		readonly token:
+			| "yyyy"
+			| "yy"
+			| "MMMM"
+			| "MMM"
+			| "MM"
+			| "M"
+			| "dd"
+			| "d"
+			| "HH"
+			| "H"
+			| "mm"
+			| "m"
+			| "ss"
+			| "s";
+	};
+
+export interface PrintfSpecifier {
+	readonly leftAlign: boolean;
+	readonly zeroPad: boolean;
+	readonly width?: number;
+	readonly precision?: number;
+	readonly specifier: "s" | "d" | "f";
+}
+
+export type PrintfPart =
+	| { readonly kind: "literal"; readonly text: string }
+	| { readonly kind: "spec"; readonly spec: PrintfSpecifier };
+
+export type LocationFormat =
+	| { readonly kind: "date"; readonly raw: string; readonly tokens: DateToken[] }
+	| {
+		readonly kind: "printf";
+		readonly raw: string;
+		readonly parts: PrintfPart[];
+		readonly valueSpecifier?: "s" | "d" | "f";
+	};
+
+export type LocationPart =
+	| { readonly kind: "literal"; readonly text: string }
+	| {
+		readonly kind: "field";
+		readonly rawRef: string;
+		readonly ref: LocationFieldRef;
+		readonly format?: LocationFormat;
+	};
+
+export interface ParsedLocationTemplate {
+	readonly raw: string;
+	readonly folderOnly: boolean;
+	readonly folderSegments: LocationPart[][];
+	readonly titleSegment?: LocationPart[];
+}
+
+export type ScalarFieldType = "string" | "number" | "boolean" | "date" | "uuid";
+
+const FORBIDDEN_LITERAL_CHARS = /[\\:*?"<>|\x00-\x1f\x7f]/;
+const SANITIZE_VALUE_CHARS = /[/\\:*?"<>|\x00-\x1f\x7f]/g;
+const SYSTEM_SEGMENT_PATTERN = /^--[a-z0-9-]+--$/i;
+
+const NODE_SCALAR_FIELD_TYPES: Readonly<Record<string, ScalarFieldType>> = {
+	uuid: "uuid",
+	fid: "string",
+	title: "string",
+	description: "string",
+	mimetype: "string",
+	parent: "uuid",
+	createdTime: "date",
+	modifiedTime: "date",
+	owner: "string",
+	locked: "boolean",
+	lockedBy: "string",
+	workflowInstanceUuid: "uuid",
+	workflowState: "string",
+	size: "number",
+	cdnUrl: "string",
+	group: "string",
+	articleAuthor: "string",
+	articleBodyContentType: "string",
+};
+
+const NODE_NON_SCALAR_FIELDS: ReadonlySet<string> = new Set([
+	"tags",
+	"aspects",
+	"related",
+	"properties",
+	"unlockAuthorizedGroups",
+	"permissions",
+	"onCreate",
+	"onUpdate",
+	"onDelete",
+	"onEmbeddingsCreated",
+	"onEmbeddingsUpdated",
+	"filters",
+	"articleProperties",
+]);
+
+const PT_MONTH_LONG = new Intl.DateTimeFormat("pt-PT", { month: "long", timeZone: "UTC" });
+const PT_MONTH_SHORT = new Intl.DateTimeFormat("pt-PT", { month: "short", timeZone: "UTC" });
+
+const LDML_TOKENS = [
+	"yyyy",
+	"yy",
+	"MMMM",
+	"MMM",
+	"MM",
+	"M",
+	"dd",
+	"d",
+	"HH",
+	"H",
+	"mm",
+	"m",
+	"ss",
+	"s",
+] as const;
+
+/**
+ * Parses a location template string into validated folder segments and an optional title segment.
+ */
+export function parseLocationTemplate(raw: string): Either<string, ParsedLocationTemplate> {
+	if (typeof raw !== "string" || raw.length === 0) {
+		return left("Location template cannot be empty");
+	}
+
+	if (!raw.startsWith("/")) {
+		return left(`Location '${raw}' must start with '/'`);
+	}
+
+	const folderOnly = raw.endsWith("/");
+	const inner = folderOnly ? raw.slice(1, -1) : raw.slice(1);
+	if (inner.length === 0) {
+		return left(`Location '${raw}' must contain at least one path segment`);
+	}
+
+	const rawSegments = splitTemplateSegments(inner);
+	if (rawSegments.isLeft()) {
+		return left(`Location '${raw}': ${rawSegments.value}`);
+	}
+
+	const parsedSegments: LocationPart[][] = [];
+	for (const [index, rawSeg] of rawSegments.value.entries()) {
+		if (rawSeg.length === 0) {
+			return left(`Location '${raw}' contains an empty path segment`);
+		}
+		const isTitleSegment = !folderOnly && index === rawSegments.value.length - 1;
+		const segOrErr = parseSegment(rawSeg, isTitleSegment);
+		if (segOrErr.isLeft()) {
+			return left(`Location '${raw}': ${segOrErr.value}`);
+		}
+		parsedSegments.push(segOrErr.value);
+	}
+
+	const folderSegments = folderOnly ? parsedSegments : parsedSegments.slice(0, -1);
+	const titleSegment = folderOnly ? undefined : parsedSegments[parsedSegments.length - 1];
+
+	// Reject paths inside system folders such as /--root--/...
+	if (
+		folderSegments.length > 0 && folderSegments[0].length === 1 &&
+		folderSegments[0][0].kind === "literal"
+	) {
+		const first = folderSegments[0][0].text.trim();
+		if (SYSTEM_SEGMENT_PATTERN.test(first)) {
+			return left(`Location '${raw}' cannot target system folder '${first}'`);
+		}
+	}
+
+	return right({
+		raw,
+		folderOnly,
+		folderSegments,
+		titleSegment,
+	});
+}
+
+function splitTemplateSegments(inner: string): Either<string, string[]> {
+	const segments: string[] = [];
+	let current = "";
+	let inField = false;
+
+	for (let i = 0; i < inner.length; i++) {
+		const ch = inner[i];
+		if (!inField) {
+			if (ch === "{") {
+				if (inner[i + 1] === "{") {
+					current += "{{";
+					i++;
+				} else {
+					inField = true;
+					current += ch;
+				}
+			} else if (ch === "}") {
+				if (inner[i + 1] === "}") {
+					current += "}}";
+					i++;
+				} else {
+					return left("unmatched '}'");
+				}
+			} else if (ch === "/") {
+				segments.push(current);
+				current = "";
+			} else {
+				current += ch;
+			}
+		} else {
+			if (ch === "}") {
+				inField = false;
+				current += ch;
+			} else if (ch === "{") {
+				return left("nested '{' inside placeholder");
+			} else {
+				current += ch;
+			}
+		}
+	}
+
+	if (inField) {
+		return left("unclosed '{'");
+	}
+
+	segments.push(current);
+	return right(segments);
+}
+
+function parseSegment(rawSeg: string, allowParentRef: boolean): Either<string, LocationPart[]> {
+	const parts: LocationPart[] = [];
+	let literal = "";
+
+	const flushLiteral = (): Either<string, void> => {
+		if (literal.length === 0) return right(undefined);
+		if (FORBIDDEN_LITERAL_CHARS.test(literal)) {
+			return left(`literal '${literal}' contains forbidden path characters`);
+		}
+		parts.push({ kind: "literal", text: literal });
+		literal = "";
+		return right(undefined);
+	};
+
+	for (let i = 0; i < rawSeg.length; i++) {
+		const ch = rawSeg[i];
+		if (ch === "{") {
+			if (rawSeg[i + 1] === "{") {
+				literal += "{";
+				i++;
+				continue;
+			}
+
+			const flushed = flushLiteral();
+			if (flushed.isLeft()) return left(flushed.value);
+
+			const closeIdx = rawSeg.indexOf("}", i + 1);
+			if (closeIdx < 0) return left("unclosed '{'");
+
+			const body = rawSeg.slice(i + 1, closeIdx);
+			const fieldOrErr = parseFieldPlaceholder(body, allowParentRef);
+			if (fieldOrErr.isLeft()) return left(fieldOrErr.value);
+			parts.push(fieldOrErr.value);
+			i = closeIdx;
+		} else if (ch === "}") {
+			if (rawSeg[i + 1] === "}") {
+				literal += "}";
+				i++;
+				continue;
+			}
+			return left("unmatched '}'");
+		} else {
+			literal += ch;
+		}
+	}
+
+	const flushed = flushLiteral();
+	if (flushed.isLeft()) return left(flushed.value);
+
+	if (parts.length === 0) {
+		return left("empty segment");
+	}
+
+	if (parts.every((p) => p.kind === "literal")) {
+		const text = parts.map((p) => p.text).join("").trim();
+		if (text.length === 0 || text === "." || text === "..") {
+			return left(`invalid segment '${rawSeg}'`);
+		}
+	}
+
+	return right(parts);
+}
+
+function parseFieldPlaceholder(
+	body: string,
+	allowParentRef: boolean,
+): Either<string, Extract<LocationPart, { kind: "field" }>> {
+	const commaIdx = body.indexOf(",");
+	const rawRef = (commaIdx >= 0 ? body.slice(0, commaIdx) : body).trim();
+	const rawFormat = commaIdx >= 0 ? body.slice(commaIdx + 1).trim() : undefined;
+
+	if (rawRef.length === 0) {
+		return left("empty field reference in '{}'");
+	}
+	if (commaIdx >= 0 && (!rawFormat || rawFormat.length === 0)) {
+		return left(`empty format for field '${rawRef}'`);
+	}
+
+	const refOrErr = parseFieldRef(rawRef, allowParentRef);
+	if (refOrErr.isLeft()) return left(refOrErr.value);
+
+	let format: LocationFormat | undefined;
+	if (rawFormat !== undefined) {
+		const fmtOrErr = parseFormat(rawFormat);
+		if (fmtOrErr.isLeft()) {
+			return left(`invalid format '${rawFormat}' for field '${rawRef}': ${fmtOrErr.value}`);
+		}
+		format = fmtOrErr.value;
+	}
+
+	return right({
+		kind: "field",
+		rawRef,
+		ref: refOrErr.value,
+		...(format ? { format } : {}),
+	});
+}
+
+function parseFieldRef(rawRef: string, allowParentRef: boolean): Either<string, LocationFieldRef> {
+	if (/\s/.test(rawRef)) {
+		return left(`invalid field reference '${rawRef}'`);
+	}
+
+	if (rawRef.startsWith("@")) {
+		if (!allowParentRef) {
+			return left(`'@${rawRef.slice(1)}' is only allowed in the title segment`);
+		}
+		const rest = rawRef.slice(1);
+		if (rest.length === 0 || rest.includes(".")) {
+			return left(`invalid parent field reference '${rawRef}'`);
+		}
+		const colonIdx = rest.indexOf(":");
+		if (colonIdx >= 0) {
+			const aspectUuid = rest.slice(0, colonIdx);
+			const propName = rest.slice(colonIdx + 1);
+			if (!aspectUuid || !propName || propName.includes(":")) {
+				return left(`invalid parent aspect property reference '${rawRef}'`);
+			}
+			return right({ kind: "aspect", aspectUuid, propName, isParent: true });
+		}
+		return right({ kind: "node", field: rest, isParent: true });
+	}
+
+	const colonIdx = rawRef.indexOf(":");
+	if (colonIdx < 0) {
+		if (rawRef.includes(".")) {
+			return left(`invalid field reference '${rawRef}'`);
+		}
+		return right({ kind: "node", field: rawRef, isParent: false });
+	}
+
+	const aspectUuid = rawRef.slice(0, colonIdx);
+	const afterColon = rawRef.slice(colonIdx + 1);
+	if (!aspectUuid || !afterColon) {
+		return left(`invalid aspect property reference '${rawRef}'`);
+	}
+
+	const dotIdx = afterColon.indexOf(".");
+	if (dotIdx < 0) {
+		if (afterColon.includes(":")) {
+			return left(`invalid aspect property reference '${rawRef}'`);
+		}
+		return right({ kind: "aspect", aspectUuid, propName: afterColon, isParent: false });
+	}
+
+	const propName = afterColon.slice(0, dotIdx);
+	const targetRest = afterColon.slice(dotIdx + 1);
+	if (!propName || !targetRest || targetRest.includes(".")) {
+		return left(`invalid related field reference '${rawRef}' (only one level is supported)`);
+	}
+
+	const targetColonIdx = targetRest.indexOf(":");
+	if (targetColonIdx >= 0) {
+		const targetAspect = targetRest.slice(0, targetColonIdx);
+		const targetProp = targetRest.slice(targetColonIdx + 1);
+		if (!targetAspect || !targetProp || targetProp.includes(":")) {
+			return left(`invalid related property reference '${rawRef}'`);
+		}
+		return right({
+			kind: "related",
+			aspectUuid,
+			propName,
+			targetField: { kind: "aspect", aspectUuid: targetAspect, propName: targetProp },
+		});
+	}
+
+	return right({
+		kind: "related",
+		aspectUuid,
+		propName,
+		targetField: { kind: "node", field: targetRest },
+	});
+}
+
+function parseFormat(raw: string): Either<string, LocationFormat> {
+	if (raw.includes("%")) {
+		return parsePrintfFormat(raw);
+	}
+	return parseDateFormat(raw);
+}
+
+function parsePrintfFormat(raw: string): Either<string, LocationFormat> {
+	const parts: PrintfPart[] = [];
+	let valueSpecifier: "s" | "d" | "f" | undefined;
+	let i = 0;
+	let literal = "";
+
+	const flush = () => {
+		if (literal.length > 0) {
+			parts.push({ kind: "literal", text: literal });
+			literal = "";
+		}
+	};
+
+	while (i < raw.length) {
+		if (raw[i] !== "%") {
+			literal += raw[i];
+			i++;
+			continue;
+		}
+
+		if (raw[i + 1] === "%") {
+			literal += "%";
+			i += 2;
+			continue;
+		}
+
+		const slice = raw.slice(i);
+		const match = /^%(-)?(0)?(\d+)?(?:\.(\d+))?([sdf])/.exec(slice);
+		if (!match) {
+			return left(`unsupported printf specifier at '${slice}'`);
+		}
+
+		if (valueSpecifier !== undefined) {
+			return left("at most one printf value specifier is allowed");
+		}
+
+		flush();
+		const spec = match[5] as "s" | "d" | "f";
+		valueSpecifier = spec;
+		parts.push({
+			kind: "spec",
+			spec: {
+				leftAlign: match[1] === "-",
+				zeroPad: match[2] === "0",
+				width: match[3] !== undefined ? Number(match[3]) : undefined,
+				precision: match[4] !== undefined ? Number(match[4]) : undefined,
+				specifier: spec,
+			},
+		});
+		i += match[0].length;
+	}
+
+	flush();
+	return right({ kind: "printf", raw, parts, valueSpecifier });
+}
+
+function parseDateFormat(raw: string): Either<string, LocationFormat> {
+	const tokens: DateToken[] = [];
+	let hasToken = false;
+	let i = 0;
+
+	while (i < raw.length) {
+		const ch = raw[i];
+		if (ch === "'") {
+			let text = "";
+			i++;
+			let closed = false;
+			while (i < raw.length) {
+				if (raw[i] === "'") {
+					if (raw[i + 1] === "'") {
+						text += "'";
+						i += 2;
+					} else {
+						closed = true;
+						i++;
+						break;
+					}
+				} else {
+					text += raw[i];
+					i++;
+				}
+			}
+			if (!closed) {
+				return left("unclosed single quote in date format");
+			}
+			if (text.length > 0) {
+				tokens.push({ kind: "literal", text });
+			}
+			continue;
+		}
+
+		if (/[A-Za-z]/.test(ch)) {
+			let end = i + 1;
+			while (end < raw.length && raw[end] === ch) {
+				end++;
+			}
+			const run = raw.slice(i, end);
+			if ((LDML_TOKENS as readonly string[]).includes(run)) {
+				tokens.push({ kind: "token", token: run as (typeof LDML_TOKENS)[number] });
+				hasToken = true;
+				i = end;
+			} else {
+				return left(`unsupported date token '${run}'`);
+			}
+			continue;
+		}
+
+		let literal = ch;
+		i++;
+		while (i < raw.length && raw[i] !== "'" && !/[A-Za-z]/.test(raw[i])) {
+			literal += raw[i];
+			i++;
+		}
+		tokens.push({ kind: "literal", text: literal });
+	}
+
+	if (!hasToken) {
+		return left("date format must contain at least one date token (e.g. yyyy, MM, dd)");
+	}
+
+	return right({ kind: "date", raw, tokens });
+}
+
+/**
+ * Formats and sanitizes a resolved field value according to `format`.
+ * Returns `undefined` when the value is absent, incompatible, or sanitizes to empty.
+ */
+export function formatLocationValue(
+	value: unknown,
+	format?: LocationFormat,
+): string | undefined {
+	if (
+		value === undefined || value === null || value === "" ||
+		(Array.isArray(value) && value.length === 0)
+	) {
+		return undefined;
+	}
+
+	let formatted: string | undefined;
+	if (!format) {
+		if (typeof value === "object") return undefined;
+		formatted = String(value);
+	} else if (format.kind === "date") {
+		formatted = formatDateUtc(value, format.tokens);
+	} else {
+		formatted = formatPrintf(value, format.parts);
+	}
+
+	if (formatted === undefined) return undefined;
+	const sanitized = sanitizeLocationValue(formatted);
+	return sanitized.length === 0 ? undefined : sanitized;
+}
+
+export function sanitizeLocationValue(text: string): string {
+	return text.replace(SANITIZE_VALUE_CHARS, "-").trim().normalize("NFC");
+}
+
+export function sanitizeSegment(text: string): string | undefined {
+	const normalized = text.trim().normalize("NFC");
+	if (normalized.length === 0 || normalized === "." || normalized === "..") {
+		return undefined;
+	}
+	return normalized;
+}
+
+function parseUtcDate(value: unknown): Date | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (trimmed.length === 0) return undefined;
+
+	if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+		const date = new Date(`${trimmed}T00:00:00.000Z`);
+		return Number.isNaN(date.getTime()) ? undefined : date;
+	}
+
+	const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+	const iso = hasZone ? trimmed : `${trimmed}Z`;
+	const date = new Date(iso);
+	return Number.isNaN(date.getTime()) ? undefined : date;
+}
+
+function formatDateUtc(value: unknown, tokens: readonly DateToken[]): string | undefined {
+	const date = parseUtcDate(value);
+	if (!date) return undefined;
+
+	const year = date.getUTCFullYear();
+	const month = date.getUTCMonth() + 1;
+	const day = date.getUTCDate();
+	const hours = date.getUTCHours();
+	const minutes = date.getUTCMinutes();
+	const seconds = date.getUTCSeconds();
+
+	let out = "";
+	for (const part of tokens) {
+		if (part.kind === "literal") {
+			out += part.text;
+			continue;
+		}
+		switch (part.token) {
+			case "yyyy":
+				out += String(year).padStart(4, "0");
+				break;
+			case "yy":
+				out += String(year % 100).padStart(2, "0");
+				break;
+			case "MMMM":
+				out += PT_MONTH_LONG.format(date).toLowerCase();
+				break;
+			case "MMM":
+				out += PT_MONTH_SHORT.format(date).replace(/\.$/, "").toLowerCase();
+				break;
+			case "MM":
+				out += String(month).padStart(2, "0");
+				break;
+			case "M":
+				out += String(month);
+				break;
+			case "dd":
+				out += String(day).padStart(2, "0");
+				break;
+			case "d":
+				out += String(day);
+				break;
+			case "HH":
+				out += String(hours).padStart(2, "0");
+				break;
+			case "H":
+				out += String(hours);
+				break;
+			case "mm":
+				out += String(minutes).padStart(2, "0");
+				break;
+			case "m":
+				out += String(minutes);
+				break;
+			case "ss":
+				out += String(seconds).padStart(2, "0");
+				break;
+			case "s":
+				out += String(seconds);
+				break;
+		}
+	}
+
+	return out;
+}
+
+function formatPrintf(value: unknown, parts: readonly PrintfPart[]): string | undefined {
+	let out = "";
+
+	for (const part of parts) {
+		if (part.kind === "literal") {
+			out += part.text;
+			continue;
+		}
+
+		const { leftAlign, zeroPad, width, precision, specifier } = part.spec;
+		let rendered: string;
+
+		if (specifier === "s") {
+			if (typeof value === "object") return undefined;
+			let str = String(value);
+			if (precision !== undefined) {
+				str = Array.from(str).slice(0, precision).join("");
+			}
+			rendered = padString(str, width, leftAlign, " ");
+		} else if (specifier === "d") {
+			if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+			const intVal = Math.trunc(value);
+			const negative = intVal < 0;
+			const digits = String(Math.abs(intVal));
+			rendered = padNumber(negative, digits, width, leftAlign, zeroPad);
+		} else {
+			if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+			const fixed = Math.abs(value).toFixed(precision ?? 6);
+			const negative = value < 0;
+			rendered = padNumber(negative, fixed, width, leftAlign, zeroPad);
+		}
+
+		out += rendered;
+	}
+
+	return out;
+}
+
+function padString(
+	str: string,
+	width: number | undefined,
+	leftAlign: boolean,
+	fill: string,
+): string {
+	if (width === undefined) return str;
+	const len = Array.from(str).length;
+	if (len >= width) return str;
+	const pad = fill.repeat(width - len);
+	return leftAlign ? `${str}${pad}` : `${pad}${str}`;
+}
+
+function padNumber(
+	negative: boolean,
+	digits: string,
+	width: number | undefined,
+	leftAlign: boolean,
+	zeroPad: boolean,
+): string {
+	const sign = negative ? "-" : "";
+	if (width === undefined) return `${sign}${digits}`;
+	const totalLen = sign.length + digits.length;
+	if (totalLen >= width) return `${sign}${digits}`;
+	const padLen = width - totalLen;
+	if (leftAlign) return `${sign}${digits}${" ".repeat(padLen)}`;
+	if (zeroPad) return `${sign}${"0".repeat(padLen)}${digits}`;
+	return `${" ".repeat(padLen)}${sign}${digits}`;
+}
+
+/**
+ * Validates all field references and format compatibility of a parsed location template against
+ * `hierarchy`. Returns blocking upload `errors` and non-blocking `warnings`.
+ */
+export function validateLocationTemplateAgainstHierarchy(
+	template: ParsedLocationTemplate,
+	hierarchy: AspectHierarchySnapshot,
+): { errors: string[]; warnings: string[] } {
+	const errors: string[] = [];
+	const warnings: string[] = [];
+
+	const allSegments = [
+		...template.folderSegments,
+		...(template.titleSegment ? [template.titleSegment] : []),
+	];
+
+	for (const segment of allSegments) {
+		for (const part of segment) {
+			if (part.kind !== "field") continue;
+			const checked = validateFieldRefAndFormat(part.ref, part.rawRef, part.format, hierarchy);
+			errors.push(...checked.errors);
+			warnings.push(...checked.warnings);
+		}
+	}
+
+	return { errors, warnings };
+}
+
+function validateFieldRefAndFormat(
+	ref: LocationFieldRef,
+	rawRef: string,
+	format: LocationFormat | undefined,
+	hierarchy: AspectHierarchySnapshot,
+): { errors: string[]; warnings: string[] } {
+	const errors: string[] = [];
+	const warnings: string[] = [];
+
+	if (ref.kind === "node") {
+		if (NODE_NON_SCALAR_FIELDS.has(ref.field)) {
+			errors.push(`Location field '${rawRef}' cannot use an array or object field`);
+			return { errors, warnings };
+		}
+		const scalarType = NODE_SCALAR_FIELD_TYPES[ref.field];
+		if (!scalarType) {
+			warnings.push(`Location field '${rawRef}' references unknown field '${ref.field}'`);
+			return { errors, warnings };
+		}
+		checkFormatForType(rawRef, scalarType, format, errors);
+		return { errors, warnings };
+	}
+
+	if (ref.kind === "aspect") {
+		const resolved = resolveAspectProperty(ref.aspectUuid, ref.propName, hierarchy);
+		if (resolved.kind === "ambiguous") {
+			errors.push(
+				`Ambiguous location field '${rawRef}': use ${resolved.candidates.join(" or ")}`,
+			);
+			return { errors, warnings };
+		}
+		if (resolved.kind === "unknown") {
+			warnings.push(
+				`Location field '${rawRef}' references unknown property '${ref.aspectUuid}:${ref.propName}'`,
+			);
+			return { errors, warnings };
+		}
+		if (resolved.property.type === "array" || resolved.property.type === "object") {
+			errors.push(
+				`Location field '${rawRef}' cannot use ${resolved.property.type} property '${resolved.key}'`,
+			);
+			return { errors, warnings };
+		}
+		checkFormatForType(rawRef, resolved.property.type, format, errors);
+		return { errors, warnings };
+	}
+
+	const resolvedBase = resolveAspectProperty(ref.aspectUuid, ref.propName, hierarchy);
+	if (resolvedBase.kind === "ambiguous") {
+		errors.push(
+			`Ambiguous location field '${rawRef}': use ${resolvedBase.candidates.join(" or ")}`,
+		);
+		return { errors, warnings };
+	}
+	if (resolvedBase.kind === "unknown") {
+		warnings.push(
+			`Location field '${rawRef}' references unknown property '${ref.aspectUuid}:${ref.propName}'`,
+		);
+		return { errors, warnings };
+	}
+	if (resolvedBase.property.type !== "uuid") {
+		errors.push(
+			`Location field '${rawRef}': '.${
+				ref.targetField.kind === "node"
+					? ref.targetField.field
+					: `${ref.targetField.aspectUuid}:${ref.targetField.propName}`
+			}' is only allowed on single uuid properties (got '${resolvedBase.property.type}')`,
+		);
+		return { errors, warnings };
+	}
+
+	if (ref.targetField.kind === "node") {
+		if (NODE_NON_SCALAR_FIELDS.has(ref.targetField.field)) {
+			errors.push(`Location field '${rawRef}' cannot use an array or object field`);
+			return { errors, warnings };
+		}
+		const targetType = NODE_SCALAR_FIELD_TYPES[ref.targetField.field];
+		if (!targetType) {
+			warnings.push(
+				`Location field '${rawRef}' references unknown field '${ref.targetField.field}'`,
+			);
+			return { errors, warnings };
+		}
+		checkFormatForType(rawRef, targetType, format, errors);
+		return { errors, warnings };
+	}
+
+	const resolvedTarget = resolveAspectProperty(
+		ref.targetField.aspectUuid,
+		ref.targetField.propName,
+		hierarchy,
+	);
+	if (resolvedTarget.kind === "ambiguous") {
+		errors.push(
+			`Ambiguous location field '${rawRef}': use ${resolvedTarget.candidates.join(" or ")}`,
+		);
+		return { errors, warnings };
+	}
+	if (resolvedTarget.kind === "unknown") {
+		warnings.push(
+			`Location field '${rawRef}' references unknown property '${ref.targetField.aspectUuid}:${ref.targetField.propName}'`,
+		);
+		return { errors, warnings };
+	}
+	if (resolvedTarget.property.type === "array" || resolvedTarget.property.type === "object") {
+		errors.push(
+			`Location field '${rawRef}' cannot use ${resolvedTarget.property.type} property '${resolvedTarget.key}'`,
+		);
+		return { errors, warnings };
+	}
+	checkFormatForType(rawRef, resolvedTarget.property.type, format, errors);
+	return { errors, warnings };
+}
+
+type ResolvedProp =
+	| { readonly kind: "found"; readonly key: string; readonly property: AspectProperty }
+	| { readonly kind: "ambiguous"; readonly candidates: string[] }
+	| { readonly kind: "unknown" };
+
+function resolveAspectProperty(
+	aspectUuid: string,
+	propName: string,
+	hierarchy: AspectHierarchySnapshot,
+): ResolvedProp {
+	const resolution = hierarchy.resolvePropertyKey(aspectUuid, propName);
+	if (resolution.status === "own" || resolution.status === "inherited") {
+		const entry = hierarchy.effectivePropertyOf(aspectUuid, resolution.key);
+		if (entry) {
+			return { kind: "found", key: resolution.key, property: entry.property };
+		}
+	}
+	if (resolution.status === "ambiguous") {
+		return { kind: "ambiguous", candidates: resolution.candidates };
+	}
+	return { kind: "unknown" };
+}
+
+function checkFormatForType(
+	rawRef: string,
+	fieldType: ScalarFieldType,
+	format: LocationFormat | undefined,
+	errors: string[],
+): void {
+	if (!format) return;
+
+	if (format.kind === "date") {
+		if (fieldType !== "date") {
+			errors.push(
+				`Location field '${rawRef}': date format '${format.raw}' is only allowed on date fields (got '${fieldType}')`,
+			);
+		}
+		return;
+	}
+
+	if (format.valueSpecifier === "d" || format.valueSpecifier === "f") {
+		if (fieldType !== "number") {
+			errors.push(
+				`Location field '${rawRef}': numeric format '${format.raw}' is only allowed on number fields (got '${fieldType}')`,
+			);
+		}
+	}
+}

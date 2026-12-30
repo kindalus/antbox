@@ -13,6 +13,11 @@ import { type Either, left, right } from "shared/either.ts";
 import { fileMimetype } from "shared/mimetype.ts";
 import { fileResponse } from "shared/file_response.ts";
 import { readFormData } from "shared/multipart.ts";
+import { z } from "zod";
+
+const RefileBodySchema = z.object({
+	dryRun: z.boolean().optional().default(false),
+});
 
 export function listHandler(tenants: AntboxTenant[]): HttpHandler {
 	return defaultMiddlewareChain(
@@ -127,6 +132,10 @@ export async function parseAspectUpload(
 			...(rawPayload.scopeNote !== undefined ? { scopeNote: rawPayload.scopeNote } : {}),
 			...(rawPayload.extends !== undefined ? { extends: rawPayload.extends } : {}),
 			...(rawPayload.refinements !== undefined ? { refinements: rawPayload.refinements } : {}),
+			...(rawPayload.locations !== undefined ? { locations: rawPayload.locations } : {}),
+			...(rawPayload.locationPolicy !== undefined
+				? { locationPolicy: rawPayload.locationPolicy }
+				: {}),
 			filters: rawPayload.filters ?? [],
 			properties: rawPayload.properties ?? [],
 		});
@@ -147,6 +156,39 @@ export function createOrReplaceHandler(tenants: AntboxTenant[]): HttpHandler {
 
 			return service
 				.createAspect(getAuthenticationContext(req), metadataOrErr.value)
+				.then(processServiceResult)
+				.catch(processError);
+		},
+	);
+}
+
+export function refileHandler(tenants: AntboxTenant[]): HttpHandler {
+	return defaultMiddlewareChain(
+		tenants,
+		async (req: Request): Promise<Response> => {
+			const params = getParams(req);
+			if (!params.uuid) {
+				return new Response("{ uuid } not given", { status: 400 });
+			}
+
+			let rawBody: unknown = {};
+			const text = (await req.text()).trim();
+			if (text.length > 0) {
+				try {
+					rawBody = JSON.parse(text);
+				} catch {
+					return processError(new BadRequestError("Invalid JSON body"));
+				}
+			}
+
+			const parsed = RefileBodySchema.safeParse(rawBody);
+			if (!parsed.success) {
+				return processError(new BadRequestError("dryRun must be a boolean"));
+			}
+
+			const service = getTenant(req, tenants).nodeService;
+			return service
+				.refileAspect(getAuthenticationContext(req), params.uuid, parsed.data.dryRun)
 				.then(processServiceResult)
 				.catch(processError);
 		},

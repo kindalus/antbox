@@ -1,6 +1,10 @@
 import type { AspectData } from "domain/configuration/aspect_data.ts";
 import { findUnknownFilterFields } from "./aspect_filters.ts";
 import { AspectHierarchySnapshot, defaultValueViolatesRefinement } from "./aspect_hierarchy.ts";
+import {
+	parseLocationTemplate,
+	validateLocationTemplateAgainstHierarchy,
+} from "./location_template.ts";
 
 /**
  * Computes non-blocking warnings for an uploaded aspect.
@@ -93,6 +97,15 @@ export function aspectWarnings(aspect: AspectData, all: readonly AspectData[]): 
 					`Refinement '${key}' on '${aspect.uuid}' validationFilters reference unknown field '${field}'`,
 				);
 			}
+		}
+	}
+
+	if (aspect.locations?.length) {
+		for (const rawTemplate of aspect.locations) {
+			const parsed = parseLocationTemplate(rawTemplate);
+			if (parsed.isLeft()) continue;
+			const checked = validateLocationTemplateAgainstHierarchy(parsed.value, hierarchy);
+			warnings.push(...checked.warnings);
 		}
 	}
 

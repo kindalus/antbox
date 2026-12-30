@@ -214,6 +214,12 @@ Critical rules:
   `aspects` filters and `target` automatically match descendants, `invoice:date` resolves in
   filters and `${invoice:date}` (never on write), and searches reject unknown or ambiguous filter
   fields with 400
+- aspect locations (`locations`, `locationPolicy`): ordered filing templates tried on create,
+  update, and copy; trailing `/` sets folder only, otherwise the last segment sets the node title
+  (preserving file extensions and suffixing collisions with ` (2)`). `parent` is optional on create
+  for authenticated users when aspects define locations; manual parent changes on update are
+  rejected. `POST /v2/aspects/{uuid}/-/refile` (admin, `{ "dryRun": true | false }`) re-files
+  existing nodes
 - uuid/uuid[] aspect properties are existence-validated against nodes, enforce `target` aspects
   (including descendants) when set, and enforce `onDelete` (`"restrict"` by default, or `"unset"`
   which clears references as system unless `required` or below `minItems`) when a referenced node

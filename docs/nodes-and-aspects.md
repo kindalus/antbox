@@ -166,6 +166,7 @@ applied to nodes. They have no node mimetype and are not returned by node search
 | `POST /v2/aspects/-/upload`       | admin  | Create or replace an aspect from a JSON file      |
 | `DELETE /v2/aspects/{uuid}`       | admin  | Delete an aspect                                  |
 | `GET /v2/aspects/{uuid}/-/export` | all    | Download the aspect as `<uuid>.json`              |
+| `POST /v2/aspects/{uuid}/-/refile`| admin  | Re-file (or dry-run) all nodes with this aspect   |
 
 There is no update endpoint. Upload the full aspect again with the same `uuid` to change it: the
 upload replaces the stored aspect (no merge) and resets both `createdTime` and `modifiedTime`.
@@ -197,6 +198,8 @@ interface AspectData {
 	scopeNote?: string; // trimmed, non-empty; clarifies what the aspect includes/excludes
 	extends?: string[]; // existing parent aspect UUIDs (multiple inheritance allowed; no cycles)
 	refinements?: Record<string, AspectPropertyRefinement>; // tightening-only rules on inherited keys
+	locations?: string[]; // ordered auto-filing path templates (non-empty when present)
+	locationPolicy?: "existing" | "create-if-missing"; // defaults to "existing"; requires locations
 	filters: NodeFilters; // required; [] when omitted on upload
 	properties: AspectProperty[]; // [] when omitted on upload
 	createdTime: string;
@@ -381,6 +384,48 @@ and diamond hierarchies are supported; direct or indirect cycles are rejected on
   validation against the candidate hierarchy (reporting up to 10 node UUIDs).
 - **Deleting an extended aspect** is rejected with `400` while any aspect lists it in `extends`.
 - Defining an own property with the same `name` as an inherited property is allowed with a warning.
+
+### Aspect Locations (Auto-Filing)
+
+An aspect can declare `locations` (a non-empty list of path templates tried in strict order) and
+optional `locationPolicy` (`"existing"`, default, or `"create-if-missing"`):
+
+```json
+{
+	"uuid": "invoice",
+	"title": "Factura",
+	"locationPolicy": "create-if-missing",
+	"locations": [
+		"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}",
+		"/Invalidos/"
+	]
+}
+```
+
+- **Folder vs title:** a template ending in `/` sets only the folder (the node keeps its title);
+  otherwise the last segment sets the node's title (preserving file extensions when not already
+  present and resolving collisions with ` (2)`, ` (3)`, … before the extension).
+- **Placeholders:** `{nodeField}`, `{aspect:prop}` (resolves inherited keys), `{aspect:prop.field}`
+  (reads a field or `otherAspect:prop` from a single `uuid` reference as system, one level only),
+  and `{@field}` / `{@aspect:prop}` (reads the destination folder, allowed only in the title
+  segment). Use `{{` and `}}` for literal braces.
+- **Formats:** LDML date patterns in UTC (`yyyy`, `yy`, `MM`, `M`, `MMM`, `MMMM` in Portuguese,
+  `dd`, `d`, `HH`, `H`, `mm`, `ss`, `'literal'`) for date fields only; printf subset (`%s`, `%Ns`,
+  `%-Ns`, `%.Ns`, `%d`, `%0Nd`, `%.Nf`, `%%`) with `%d`/`%f` for number fields only. Values have
+  `/ \ : * ? " < > |` and control characters replaced by `-`, are trimmed, and NFC-normalized.
+- **Inheritance & conflicts:** a child without own `locations` inherits from its nearest ancestor
+  (conflicting locations from two parents fail upload). A node carrying two declared aspects that
+  both have effective locations fails validation.
+- **Strict order & system writes:** filing runs on create, update, and copy/duplicate. On create,
+  `parent` is optional for authenticated principals when the node's aspects have locations (if
+  provided, Write permission is checked on it before filing into the destination as system). On
+  update, changing fields used by the template moves/renames the node automatically; explicitly
+  requesting a different `parent` is rejected. Folder creation and collision suffixing are
+  serialized per path with an in-memory keyed mutex.
+- **Re-filing existing nodes:** `POST /v2/aspects/{uuid}/-/refile` (admin only, body
+  `{ "dryRun": true | false }`) evaluates all nodes carrying the aspect or its descendants and
+  returns `total`, `moved`, `unchanged`, `failed`, and per-node `items` (`from`, `to`, `status`,
+  `reason`).
 
 ### Changing or Deleting an Aspect
 

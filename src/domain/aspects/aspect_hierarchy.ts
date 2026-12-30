@@ -1,5 +1,6 @@
 import type {
 	AspectData,
+	AspectLocationPolicy,
 	AspectProperty,
 	AspectPropertyRefinement,
 	AspectValidationListValue,
@@ -11,6 +12,18 @@ import {
 	type NodeFilters1D,
 	type NodeFilters2D,
 } from "domain/nodes/node_filter.ts";
+import { type Either, left, right } from "shared/either.ts";
+import {
+	parseLocationTemplate,
+	validateLocationTemplateAgainstHierarchy,
+} from "./location_template.ts";
+
+export interface EffectiveAspectLocations {
+	/** Aspect UUID that defines these locations (either the aspect itself or its nearest ancestor). */
+	readonly definedBy: string;
+	readonly locations: readonly string[];
+	readonly locationPolicy: AspectLocationPolicy;
+}
 
 export interface EffectiveAspectProperty {
 	/** Qualified key: "<definingAspectUuid>:<property.name>" */
@@ -60,6 +73,8 @@ export class AspectHierarchySnapshot {
 	readonly #descendants = new Map<string, string[]>();
 	readonly #effectiveProperties = new Map<string, EffectiveAspectProperty[]>();
 	readonly #effectivePropertyMaps = new Map<string, Map<string, EffectiveAspectProperty>>();
+	readonly #effectiveLocations = new Map<string, EffectiveAspectLocations | undefined>();
+	readonly #locationConflicts = new Map<string, string[]>();
 
 	constructor(aspects: readonly AspectData[]) {
 		for (const aspect of aspects) {
@@ -86,6 +101,10 @@ export class AspectHierarchySnapshot {
 				aspect.uuid,
 				new Map(effective.map((entry) => [entry.key, entry])),
 			);
+		}
+
+		for (const aspect of aspects) {
+			this.#computeEffectiveLocations(aspect.uuid, new Set());
 		}
 	}
 
@@ -127,6 +146,47 @@ export class AspectHierarchySnapshot {
 
 	effectivePropertyOf(uuid: string, qualifiedKey: string): EffectiveAspectProperty | undefined {
 		return this.#effectivePropertyMaps.get(uuid)?.get(qualifiedKey);
+	}
+
+	effectiveLocationsOf(uuid: string): EffectiveAspectLocations | undefined {
+		return this.#effectiveLocations.get(uuid);
+	}
+
+	locationConflictOf(uuid: string): string[] | undefined {
+		return this.#locationConflicts.get(uuid);
+	}
+
+	/**
+	 * Resolves effective locations across all aspects declared on a node.
+	 * Returns `left` if two or more declared aspects define effective locations.
+	 */
+	effectiveLocationsForAspects(
+		aspectUuids: readonly string[],
+	): Either<string, (EffectiveAspectLocations & { readonly aspectUuid: string }) | undefined> {
+		const withLocations: Array<{ aspectUuid: string; locations: EffectiveAspectLocations }> = [];
+		for (const uuid of aspectUuids) {
+			const loc = this.#effectiveLocations.get(uuid);
+			if (loc) {
+				withLocations.push({ aspectUuid: uuid, locations: loc });
+			}
+		}
+
+		if (withLocations.length === 0) {
+			return right(undefined);
+		}
+
+		if (withLocations.length > 1) {
+			return left(
+				`Aspects '${withLocations[0].aspectUuid}' and '${
+					withLocations[1].aspectUuid
+				}' both define locations`,
+			);
+		}
+
+		return right({
+			aspectUuid: withLocations[0].aspectUuid,
+			...withLocations[0].locations,
+		});
 	}
 
 	/**
@@ -326,6 +386,71 @@ export class AspectHierarchySnapshot {
 
 		return [...result.values()];
 	}
+
+	#computeEffectiveLocations(
+		uuid: string,
+		visiting: Set<string>,
+	): EffectiveAspectLocations | undefined {
+		if (this.#effectiveLocations.has(uuid)) {
+			return this.#effectiveLocations.get(uuid);
+		}
+		if (visiting.has(uuid)) {
+			return undefined;
+		}
+
+		const aspect = this.#byUuid.get(uuid);
+		if (!aspect) return undefined;
+
+		if (aspect.locations?.length) {
+			const own: EffectiveAspectLocations = {
+				definedBy: aspect.uuid,
+				locations: aspect.locations,
+				locationPolicy: aspect.locationPolicy ?? "existing",
+			};
+			this.#effectiveLocations.set(uuid, own);
+			return own;
+		}
+
+		visiting.add(uuid);
+		const inherited: EffectiveAspectLocations[] = [];
+		for (const parentUuid of aspect.extends ?? []) {
+			const parentLoc = this.#computeEffectiveLocations(parentUuid, visiting);
+			if (parentLoc) {
+				inherited.push(parentLoc);
+			}
+		}
+		visiting.delete(uuid);
+
+		if (inherited.length === 0) {
+			this.#effectiveLocations.set(uuid, undefined);
+			return undefined;
+		}
+
+		const first = inherited[0];
+		const distinctSources = new Set<string>([first.definedBy]);
+		let conflict = false;
+		for (const other of inherited.slice(1)) {
+			distinctSources.add(other.definedBy);
+			if (!sameLocations(first, other)) {
+				conflict = true;
+			}
+		}
+
+		if (conflict) {
+			this.#locationConflicts.set(uuid, [...distinctSources]);
+			this.#effectiveLocations.set(uuid, undefined);
+			return undefined;
+		}
+
+		this.#effectiveLocations.set(uuid, first);
+		return first;
+	}
+}
+
+function sameLocations(a: EffectiveAspectLocations, b: EffectiveAspectLocations): boolean {
+	if (a.locationPolicy !== b.locationPolicy) return false;
+	if (a.locations.length !== b.locations.length) return false;
+	return a.locations.every((loc, i) => loc === b.locations[i]);
 }
 
 function applyRefinement(
@@ -670,6 +795,30 @@ export function validateAspectInHierarchy(
 						contradiction.reasons.join("; ")
 					}`,
 				);
+			}
+		}
+
+		// Conflicting inherited locations from multiple parents when child has no own locations
+		const locationConflict = snapshot.locationConflictOf(affectedUuid);
+		if (locationConflict) {
+			errors.push(
+				`Aspect '${affectedUuid}' inherits conflicting locations from ${
+					locationConflict.join(" and ")
+				}; define own locations`,
+			);
+		}
+
+		// Semantic validation of locations templates on affectedUuid
+		const affectedAspect = snapshot.get(affectedUuid);
+		if (affectedAspect?.locations?.length) {
+			for (const rawTemplate of affectedAspect.locations) {
+				const parsed = parseLocationTemplate(rawTemplate);
+				if (parsed.isLeft()) {
+					errors.push(parsed.value);
+					continue;
+				}
+				const checked = validateLocationTemplateAgainstHierarchy(parsed.value, snapshot);
+				errors.push(...checked.errors);
 			}
 		}
 	}

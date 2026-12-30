@@ -145,10 +145,13 @@ automatically:
   and `${invoice:date}` references. If two ancestors define the same property name, searches reject
   the ambiguous key with `400` and ask for the defining key (e.g. `document:date` or
   `archived:date`).
-- **Unknown filter fields.** Searches (`find`, `find_documents`, and smart folder evaluation) reject
-  unknown node fields and unknown `aspect:property` keys with `400` (`Unknown filter field '…'`).
-  Stored filters on aspects, folders, features, and workflows do not throw; unknown keys in aspect
-  `filters`, `validationFilters`, and `refinements` emit upload warnings.
+- **Unknown filter fields.** Direct searches (`find`, `find_documents`) and smart folder creation
+  and updates reject unknown node fields and unknown `aspect:property` keys with `400`
+  (`Unknown filter field '…'`). Evaluating an already-stored smart folder whose filter references an
+  unknown or ambiguous field (for example after an aspect was deleted or edited) degrades leniently:
+  that condition matches nothing and a server warning is logged. Stored filters on aspects, folders,
+  features, and workflows do not throw; unknown keys in aspect `filters`, `validationFilters`, and
+  `refinements` emit upload warnings.
 
 ### Parent-folder filters (`@field`)
 

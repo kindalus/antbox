@@ -41,8 +41,11 @@ export class NodeAspectRules {
 			return right(undefined);
 		}
 
-		const hierarchy = await this.#hierarchy.get();
-		return this.validateWithHierarchy(node, hierarchy);
+		const hierarchyOrErr = await this.#hierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(ValidationError.from(hierarchyOrErr.value));
+		}
+		return this.validateWithHierarchy(node, hierarchyOrErr.value);
 	}
 
 	/**
@@ -142,7 +145,12 @@ export class NodeAspectRules {
 			return metadata;
 		}
 
-		const hierarchy = await this.#hierarchy.get();
+		const hierarchyOrErr = await this.#hierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			Logger.error("Failed to load aspect hierarchy for readonly check:", hierarchyOrErr.value);
+			return metadata;
+		}
+		const hierarchy = hierarchyOrErr.value;
 		if (node.aspects.some((aspectUuid) => !hierarchy.has(aspectUuid))) {
 			return metadata;
 		}
@@ -171,7 +179,15 @@ export class NodeAspectRules {
 			return [];
 		}
 
-		const hierarchy = await this.#hierarchy.get();
+		const hierarchyOrErr = await this.#hierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			Logger.error(
+				"Failed to load aspect hierarchy for searchable values:",
+				hierarchyOrErr.value,
+			);
+			return [];
+		}
+		const hierarchy = hierarchyOrErr.value;
 		const effective = hierarchy.effectivePropertiesForAspects(
 			node.aspects.filter((aspectUuid) => hierarchy.has(aspectUuid)),
 		);

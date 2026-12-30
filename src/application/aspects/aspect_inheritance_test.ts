@@ -12,6 +12,7 @@ import type { AuthenticationContext } from "application/security/authentication_
 import type { NodeLike } from "domain/node_like.ts";
 import type { NodeFilters } from "domain/nodes/node_filter.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
+import { SmartFolderNode } from "domain/nodes/smart_folder_node.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { BadRequestError } from "shared/antbox_error.ts";
 import { right } from "shared/either.ts";
@@ -40,8 +41,8 @@ async function makeFixture() {
 
 	const aspectsService = new AspectsService(configRepo, {
 		hierarchy,
-		findNodes: async (filters: NodeFilters) => {
-			const page = await repository.filter(filters, 1000, 1);
+		findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {
+			const page = await repository.filter(filters, pageSize, pageToken);
 			return right(page.nodes as NodeLike[]);
 		},
 		getNode: (uuid: string) =>
@@ -68,7 +69,7 @@ async function makeFixture() {
 
 describe("Aspect inheritance end-to-end", () => {
 	it("supports FTM document -> invoice / receipt: write, refinements, queries, smart folders, target, onDelete", async () => {
-		const { aspectsService, nodeService, folderUuid } = await makeFixture();
+		const { aspectsService, nodeService, repository, folderUuid } = await makeFixture();
 
 		expect(
 			(await aspectsService.createAspect(admin, {
@@ -257,15 +258,41 @@ describe("Aspect inheritance end-to-end", () => {
 			[inv.value.uuid, rec.value.uuid].sort(),
 		);
 
-		const badSf = (await nodeService.create(admin, {
+		// Creating or updating a smart folder with an unknown field is rejected strictly with 400
+		const badSfCreate = await nodeService.create(admin, {
 			title: "Bad Smart Folder",
 			parent: folderUuid,
 			mimetype: Nodes.SMART_FOLDER_MIMETYPE,
 			filters: [["invoice:dat", "==", "2026-08-12"]],
-		})).right;
-		const badEval = await nodeService.evaluate(admin, badSf.uuid);
-		expect(badEval.isLeft()).toBe(true);
-		expect(badEval.value).toBeInstanceOf(BadRequestError);
+		});
+		expect(badSfCreate.isLeft()).toBe(true);
+		if (badSfCreate.isLeft()) {
+			expect(badSfCreate.value).toBeInstanceOf(BadRequestError);
+			expect(badSfCreate.value.message).toBe("Unknown filter field 'invoice:dat'");
+		}
+
+		const badSfUpdate = await nodeService.update(admin, sf.uuid, {
+			filters: [["invoice:dat", "==", "2026-08-12"]],
+		});
+		expect(badSfUpdate.isLeft()).toBe(true);
+		if (badSfUpdate.isLeft()) {
+			expect(badSfUpdate.value).toBeInstanceOf(BadRequestError);
+		}
+
+		// Evaluating a pre-stored legacy smart folder with an unknown field degrades leniently (200, [])
+		const legacySf = SmartFolderNode.create({
+			uuid: "legacy-sf-uuid",
+			title: "Legacy Smart Folder",
+			parent: folderUuid,
+			owner: admin.principal.email,
+			filters: [["invoice:dat", "==", "2026-08-12"]],
+		}).right;
+		await repository.add(legacySf);
+		const legacyEval = await nodeService.evaluate(admin, legacySf.uuid);
+		expect(legacyEval.isRight()).toBe(true);
+		if (legacyEval.isRight()) {
+			expect(legacyEval.value).toEqual([]);
+		}
 
 		// target: "document" accepts invoice, ${invoice:date} in validationFilters reads document:date,
 		// and onDelete: "restrict" protects the invoice
@@ -491,5 +518,180 @@ describe("Aspect inheritance end-to-end", () => {
 				),
 			).toBe(true);
 		}
+	});
+
+	it("warns when updating a parent aspect breaks a descendant refinement", async () => {
+		const { aspectsService } = await makeFixture();
+
+		await aspectsService.createAspect(admin, {
+			uuid: "document",
+			title: "Documento",
+			description: "Doc",
+			filters: [],
+			properties: [
+				{
+					name: "status",
+					title: "Estado",
+					type: "string",
+					validationList: ["draft", "final"],
+				},
+			],
+		});
+		await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["document"],
+			refinements: { "document:status": { validationList: ["final"] } },
+			filters: [],
+			properties: [],
+		});
+
+		const updated = await aspectsService.createAspect(admin, {
+			uuid: "document",
+			title: "Documento",
+			description: "Doc",
+			filters: [],
+			properties: [],
+		});
+		expect(updated.isRight(), updated.isLeft() ? updated.value.message : undefined).toBe(true);
+		if (updated.isRight()) {
+			expect(
+				updated.value.warnings?.some((w) =>
+					w.includes("invoice") && w.includes("document:status")
+				),
+			).toBe(true);
+		}
+	});
+
+	it("does not block extends change for nodes that already fail under the current hierarchy", async () => {
+		const { aspectsService, nodeService, repository, folderUuid } = await makeFixture();
+
+		await aspectsService.createAspect(admin, {
+			uuid: "base-doc",
+			title: "Base",
+			description: "Base",
+			filters: [],
+			properties: [{ name: "note", title: "Note", type: "string" }],
+		});
+		await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			filters: [],
+			properties: [{ name: "amount", title: "Amount", type: "number", required: true }],
+		});
+
+		// Create a valid invoice, then corrupt it directly in repository so it already fails current hierarchy
+		const inv = (await nodeService.create(admin, {
+			title: "Legacy Invalid",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:amount": 100 },
+		})).right;
+		const stored = (await repository.getById(inv.uuid)).right;
+		stored.update({ properties: {} });
+		await repository.update(stored);
+
+		// Adding extends: ["base-doc"] with no new required properties should succeed
+		const ok = await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["base-doc"],
+			filters: [],
+			properties: [{ name: "amount", title: "Amount", type: "number", required: true }],
+		});
+		expect(ok.isRight(), ok.isLeft() ? ok.value.message : undefined).toBe(true);
+	});
+
+	it("caps extends dry-run conflict reporting at 10 nodes and stops paging early", async () => {
+		const { configRepo, repository, hierarchy, nodeService, folderUuid } = await makeFixture();
+
+		let pageCalls = 0;
+		const aspectsService = new AspectsService(configRepo, {
+			hierarchy,
+			findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {
+				pageCalls += 1;
+				// Simulate small pages of 5 to verify early exit once > 10 conflicts are found
+				const page = await repository.filter(filters, Math.min(pageSize, 5), pageToken);
+				return right(page.nodes as NodeLike[]);
+			},
+			getNode: (uuid: string) =>
+				uuid === Nodes.ROOT_FOLDER_UUID
+					? Promise.resolve(right(createRootFolder()))
+					: repository.getById(uuid),
+		});
+
+		await aspectsService.createAspect(admin, {
+			uuid: "archived",
+			title: "Archived",
+			description: "Archived",
+			filters: [],
+			properties: [{ name: "box", title: "Box", type: "string", required: true }],
+		});
+		await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Invoice",
+			description: "Invoice",
+			filters: [],
+			properties: [{ name: "amount", title: "Amount", type: "number" }],
+		});
+
+		const uuids: string[] = [];
+		for (let i = 1; i <= 11; i++) {
+			const created = (await nodeService.create(admin, {
+				title: `Inv ${i}`,
+				parent: folderUuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["invoice", "archived"],
+				properties: { "invoice:amount": i, "archived:box": `B${i}` },
+			})).right;
+			uuids.push(created.uuid);
+		}
+
+		// 11 same-branch conflicts -> reports at most 10 UUIDs + "(and more)"
+		pageCalls = 0;
+		const branchFail = await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Invoice",
+			description: "Invoice",
+			extends: ["archived"],
+			filters: [],
+			properties: [{ name: "amount", title: "Amount", type: "number" }],
+		});
+		expect(branchFail.isLeft()).toBe(true);
+		if (branchFail.isLeft()) {
+			expect(branchFail.value.message).toContain("(and more)");
+			const mentioned = uuids.filter((u) => branchFail.value.message.includes(u));
+			expect(mentioned.length).toBe(10);
+		}
+		expect(pageCalls).toBe(3);
+
+		// Remove archived from all 11 nodes so they trigger 11 dry-run regression failures instead
+		for (const u of uuids) {
+			await nodeService.update(admin, u, {
+				aspects: ["invoice"],
+				properties: { "invoice:amount": 1 },
+			});
+		}
+
+		pageCalls = 0;
+		const dryRunFail = await aspectsService.createAspect(admin, {
+			uuid: "invoice",
+			title: "Invoice",
+			description: "Invoice",
+			extends: ["archived"],
+			filters: [],
+			properties: [{ name: "amount", title: "Amount", type: "number" }],
+		});
+		expect(dryRunFail.isLeft()).toBe(true);
+		if (dryRunFail.isLeft()) {
+			expect(dryRunFail.value.message).toContain("(and more)");
+			const mentioned = uuids.filter((u) => dryRunFail.value.message.includes(u));
+			expect(mentioned.length).toBe(10);
+		}
+		expect(pageCalls).toBe(3);
 	});
 });

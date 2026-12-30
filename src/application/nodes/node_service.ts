@@ -2,13 +2,14 @@ import { fileMimetype } from "shared/mimetype.ts";
 import { NodeFactory } from "domain/node_factory.ts";
 import { toPropertyError } from "domain/validation_schemas.ts";
 import type { AspectableNode, NodeLike } from "domain/node_like.ts";
-import { FolderNotFoundError } from "domain/nodes/folder_not_found_error.ts";
 
 import { NodeCreatedEvent } from "domain/nodes/node_created_event.ts";
 import { NodeDeletedEvent } from "domain/nodes/node_deleted_event.ts";
+import { rewriteSearchFilters } from "domain/aspects/aspect_filters.ts";
 import {
 	FULLTEXT_FILTER_ERROR,
 	hasFulltextFilter,
+	isNodeFilters2D,
 	type NodeFilters,
 } from "domain/nodes/node_filter.ts";
 import { NodeUpdateChanges, NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
@@ -165,18 +166,25 @@ export class NodeService {
 		filters: NodeFilters,
 		node: NodeLike | NodeMetadata,
 	): Promise<ValidationResult> {
-		const hierarchy = await this.aspectHierarchy.get();
+		const hierarchyOrErr = await this.aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(ValidationError.from(hierarchyOrErr.value));
+		}
 		return filtersSatisfiedBy(
 			filters,
 			node as NodeLike,
 			(uuid) => this.nodeLookup.get(uuid),
-			hierarchy,
+			hierarchyOrErr.value,
 		);
 	}
 
 	/** Child filters of a folder, whose `@` conditions read that same folder. */
 	async #childFiltersSatisfiedBy(folder: FolderNode, node: NodeLike): Promise<ValidationResult> {
-		const hierarchy = await this.aspectHierarchy.get();
+		const hierarchyOrErr = await this.aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(ValidationError.from(hierarchyOrErr.value));
+		}
+		const hierarchy = hierarchyOrErr.value;
 		// The child is the node being written, so ${field} values read the child itself.
 		return filtersSatisfiedBy(
 			resolveSelfReferences(folder.filters, node, hierarchy),
@@ -196,8 +204,16 @@ export class NodeService {
 			return left(new ForbiddenError("Only admins can refile aspects"));
 		}
 
-		const hierarchy = await this.aspectHierarchy.get();
-		return refileNodesForAspect(aspectUuid, dryRun, hierarchy, this.#filingDeps(ctx.tenant));
+		const hierarchyOrErr = await this.aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
+		}
+		return refileNodesForAspect(
+			aspectUuid,
+			dryRun,
+			hierarchyOrErr.value,
+			this.#filingDeps(ctx.tenant),
+		);
 	}
 
 	#filingDeps(tenant: string): FilingDependencies {
@@ -230,7 +246,11 @@ export class NodeService {
 
 		const uuid = metadata.uuid ?? UuidGenerator.generate();
 
-		const hierarchy = await this.aspectHierarchy.get();
+		const hierarchyOrErr = await this.aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
+		}
+		const hierarchy = hierarchyOrErr.value;
 		const declaredAspects = Array.isArray(metadata.aspects) ? metadata.aspects : [];
 		const effectiveLocationsOrErr = declaredAspects.length > 0
 			? hierarchy.effectiveLocationsForAspects(declaredAspects)
@@ -297,6 +317,17 @@ export class NodeService {
 
 		if (Nodes.isFolder(nodeOrErr.value) && hasFulltextFilter(nodeOrErr.value.filters)) {
 			return left(new BadRequestError(FULLTEXT_FILTER_ERROR));
+		}
+
+		if (Nodes.isSmartFolder(nodeOrErr.value)) {
+			const sfFilters = nodeOrErr.value.filters;
+			const checked = rewriteSearchFilters(
+				isNodeFilters2D(sfFilters) ? sfFilters : [sfFilters],
+				hierarchy,
+			);
+			if (checked.isLeft()) {
+				return left(new BadRequestError(checked.value));
+			}
 		}
 
 		if (Nodes.isFolder(nodeOrErr.value) && !metadata.permissions) {
@@ -830,10 +861,12 @@ export class NodeService {
 		}
 
 		const node: SmartFolderNode = nodeOrErr.value;
-		const evaluationOrErr = await this.find(
+		const evaluationOrErr = await this.findService.find(
 			ctx,
 			node.filters,
 			Number.MAX_SAFE_INTEGER,
+			1,
+			{ lenient: true },
 		);
 		if (evaluationOrErr.isLeft()) {
 			if (evaluationOrErr.value instanceof BadRequestError) {
@@ -966,7 +999,7 @@ export class NodeService {
 	async list(
 		ctx: AuthenticationContext,
 		parent = Nodes.ROOT_FOLDER_UUID,
-	): Promise<Either<FolderNotFoundError | ForbiddenError, NodeMetadata[]>> {
+	): Promise<Either<AntboxError, NodeMetadata[]>> {
 		const [parentOrErr, nodeOrErr] = await Promise.all([
 			this.nodeLookup.getFolder(parent),
 			this.nodeLookup.getStored(parent),
@@ -1211,7 +1244,23 @@ export class NodeService {
 			return left(aspectValidation.value);
 		}
 
-		const hierarchy = await this.aspectHierarchy.get();
+		const hierarchyOrErr = await this.aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
+		}
+		const hierarchy = hierarchyOrErr.value;
+
+		if (Nodes.isSmartFolder(nodeOrErr.value) && metadata.filters !== undefined) {
+			const sfFilters = nodeOrErr.value.filters;
+			const checked = rewriteSearchFilters(
+				isNodeFilters2D(sfFilters) ? sfFilters : [sfFilters],
+				hierarchy,
+			);
+			if (checked.isLeft()) {
+				return left(new BadRequestError(checked.value));
+			}
+		}
+
 		const nextAspects = Nodes.hasAspects(nodeOrErr.value) ? (nodeOrErr.value.aspects ?? []) : [];
 		const effectiveLocationsOrErr = nextAspects.length > 0
 			? hierarchy.effectiveLocationsForAspects(nextAspects)

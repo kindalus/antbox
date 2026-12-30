@@ -655,7 +655,8 @@ export function validateAspectInHierarchy(
 			if (refinement.validationList !== undefined) {
 				const supportsList = baseProperty.type === "string" ||
 					baseProperty.type === "number" ||
-					(baseProperty.type === "array" && baseProperty.arrayType === "string");
+					(baseProperty.type === "array" &&
+						(baseProperty.arrayType === "string" || baseProperty.arrayType === "number"));
 				if (!supportsList) {
 					errors.push(
 						`refinements.${key}.validationList: validationList is not supported on ${baseProperty.type} properties`,
@@ -939,5 +940,138 @@ export function defaultValueViolatesRefinement(
 		}
 	}
 
+	if (Array.isArray(value)) {
+		if (entry.property.minItems !== undefined && value.length < entry.property.minItems) {
+			return `has ${value.length} items, fewer than minItems (${entry.property.minItems})`;
+		}
+		if (entry.property.maxItems !== undefined && value.length > entry.property.maxItems) {
+			return `has ${value.length} items, more than maxItems (${entry.property.maxItems})`;
+		}
+	}
+
 	return undefined;
+}
+
+/**
+ * Checks every descendant of `aspectUuid` for refinements that no longer target a valid inherited
+ * property or no longer satisfy tightening/type rules after `aspectUuid` was updated.
+ */
+export function findBrokenDescendantRefinements(
+	aspectUuid: string,
+	snapshot: AspectHierarchySnapshot,
+): string[] {
+	const warnings: string[] = [];
+
+	for (const descUuid of snapshot.descendantsOf(aspectUuid)) {
+		const desc = snapshot.get(descUuid);
+		if (!desc?.refinements) continue;
+
+		const ancestors = new Set(snapshot.ancestorsOf(descUuid));
+		const parentEffectiveByKey = new Map<string, EffectiveAspectProperty[]>();
+		for (const parentUuid of desc.extends ?? []) {
+			for (const entry of snapshot.effectivePropertiesOf(parentUuid)) {
+				const list = parentEffectiveByKey.get(entry.key) ?? [];
+				list.push(entry);
+				parentEffectiveByKey.set(entry.key, list);
+			}
+		}
+
+		for (const [key, refinement] of Object.entries(desc.refinements)) {
+			const parentEntries = parentEffectiveByKey.get(key);
+			const [ownerUuid] = key.split(":");
+			if (!parentEntries?.length || !ancestors.has(ownerUuid)) {
+				warnings.push(
+					`Descendant aspect '${descUuid}' refinement '${key}' no longer targets an inherited property`,
+				);
+				continue;
+			}
+
+			const baseProperty = parentEntries[0].property;
+
+			if (refinement.validationList !== undefined) {
+				const supportsList = baseProperty.type === "string" ||
+					baseProperty.type === "number" ||
+					(baseProperty.type === "array" &&
+						(baseProperty.arrayType === "string" || baseProperty.arrayType === "number"));
+				if (!supportsList) {
+					warnings.push(
+						`Descendant aspect '${descUuid}' refinement '${key}' has validationList incompatible with type '${baseProperty.type}'`,
+					);
+				} else {
+					for (const parentEntry of parentEntries) {
+						if (parentEntry.property.validationList !== undefined) {
+							const invalid = refinement.validationList.filter(
+								(v) => !parentEntry.property.validationList!.includes(v),
+							);
+							if (invalid.length > 0) {
+								warnings.push(
+									`Descendant aspect '${descUuid}' refinement '${key}' validationList values [${
+										invalid.join(", ")
+									}] are no longer allowed by parent`,
+								);
+							}
+						}
+					}
+				}
+			}
+
+			if (
+				refinement.validationRegex !== undefined &&
+				!(baseProperty.type === "string" ||
+					(baseProperty.type === "array" && baseProperty.arrayType === "string"))
+			) {
+				warnings.push(
+					`Descendant aspect '${descUuid}' refinement '${key}' has validationRegex incompatible with type '${baseProperty.type}'`,
+				);
+			}
+
+			if (
+				refinement.validationFilters !== undefined &&
+				!(baseProperty.type === "uuid" ||
+					(baseProperty.type === "array" && baseProperty.arrayType === "uuid"))
+			) {
+				warnings.push(
+					`Descendant aspect '${descUuid}' refinement '${key}' has validationFilters incompatible with type '${baseProperty.type}'`,
+				);
+			}
+
+			if (refinement.minItems !== undefined) {
+				if (baseProperty.type !== "array") {
+					warnings.push(
+						`Descendant aspect '${descUuid}' refinement '${key}' has minItems incompatible with type '${baseProperty.type}'`,
+					);
+				} else if (
+					parentEntries.some(
+						(p) =>
+							p.property.minItems !== undefined &&
+							refinement.minItems! < p.property.minItems,
+					)
+				) {
+					warnings.push(
+						`Descendant aspect '${descUuid}' refinement '${key}' minItems (${refinement.minItems}) loosens parent minItems`,
+					);
+				}
+			}
+
+			if (refinement.maxItems !== undefined) {
+				if (baseProperty.type !== "array") {
+					warnings.push(
+						`Descendant aspect '${descUuid}' refinement '${key}' has maxItems incompatible with type '${baseProperty.type}'`,
+					);
+				} else if (
+					parentEntries.some(
+						(p) =>
+							p.property.maxItems !== undefined &&
+							refinement.maxItems! > p.property.maxItems,
+					)
+				) {
+					warnings.push(
+						`Descendant aspect '${descUuid}' refinement '${key}' maxItems (${refinement.maxItems}) loosens parent maxItems`,
+					);
+				}
+			}
+		}
+	}
+
+	return warnings;
 }

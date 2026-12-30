@@ -63,7 +63,24 @@ export function rewriteSearchFilters(
 	filters: NodeFilters2D,
 	hierarchy: AspectHierarchySnapshot,
 ): Either<string, NodeFilters2D> {
-	return transformFilters(filters, hierarchy, true);
+	return transformFilters(filters, hierarchy, "strict");
+}
+
+/**
+ * Lenient search rewrite for already-stored smart folders: expands `aspects`/`@aspects` and
+ * resolves inherited keys, turning unknown or ambiguous fields into unsatisfiable conditions
+ * instead of failing, and returning warnings for logging.
+ */
+export function rewriteStoredSearchFilters(
+	filters: NodeFilters2D,
+	hierarchy: AspectHierarchySnapshot,
+): { readonly filters: NodeFilters2D; readonly warnings: string[] } {
+	const warnings: string[] = [];
+	const rewritten = transformFilters(filters, hierarchy, "lenient-search", warnings);
+	return {
+		filters: rewritten.isRight() ? rewritten.value : filters,
+		warnings,
+	};
 }
 
 /**
@@ -78,7 +95,7 @@ export function expandAspectHierarchy(
 	if (filters.length === 0) return filters;
 	const is2D = isNodeFilters2D(filters);
 	const groups: NodeFilters2D = is2D ? filters : [filters as NodeFilters1D];
-	const transformed = transformFilters(groups, hierarchy, false);
+	const transformed = transformFilters(groups, hierarchy, "lenient-memory");
 	if (transformed.isLeft()) return filters;
 	return is2D ? transformed.value : (transformed.value[0] ?? []);
 }
@@ -124,10 +141,13 @@ function isUnknownOrAmbiguousField(
 		resolution.status === "ambiguous";
 }
 
+type TransformMode = "strict" | "lenient-search" | "lenient-memory";
+
 function transformFilters(
 	groups: NodeFilters2D,
 	hierarchy: AspectHierarchySnapshot,
-	strict: boolean,
+	mode: TransformMode,
+	warnings?: string[],
 ): Either<string, NodeFilters2D> {
 	const rewrittenGroups: NodeFilters2D = [];
 
@@ -139,8 +159,16 @@ function transformFilters(
 			const parsed = parseFilterField(rawField);
 
 			if (parsed.kind === "node") {
-				if (strict && !KNOWN_NODE_FIELDS.has(parsed.rootField)) {
-					return left(`Unknown filter field '${rawField}'`);
+				if (!KNOWN_NODE_FIELDS.has(parsed.rootField)) {
+					const message = `Unknown filter field '${rawField}'`;
+					if (mode === "strict") {
+						return left(message);
+					}
+					if (mode === "lenient-search") {
+						warnings?.push(message);
+						nextGroup.push(UNSATISFIABLE_FILTER);
+						continue;
+					}
 				}
 
 				if (parsed.bareField === "aspects") {
@@ -170,20 +198,28 @@ function transformFilters(
 					break;
 				}
 				case "ambiguous": {
-					if (strict) {
-						return left(
-							`Ambiguous field '${parsed.aspectUuid}:${parsed.propName}': use ${
-								resolution.candidates.join(" or ")
-							}`,
-						);
+					const message = `Ambiguous field '${parsed.aspectUuid}:${parsed.propName}': use ${
+						resolution.candidates.join(" or ")
+					}`;
+					if (mode === "strict") {
+						return left(message);
+					}
+					if (mode === "lenient-search") {
+						warnings?.push(message);
 					}
 					nextGroup.push(UNSATISFIABLE_FILTER);
 					break;
 				}
 				case "unknown-aspect":
 				case "unknown-property": {
-					if (strict) {
-						return left(`Unknown filter field '${rawField}'`);
+					const message = `Unknown filter field '${rawField}'`;
+					if (mode === "strict") {
+						return left(message);
+					}
+					if (mode === "lenient-search") {
+						warnings?.push(message);
+						nextGroup.push(UNSATISFIABLE_FILTER);
+						break;
 					}
 					nextGroup.push(filter);
 					break;

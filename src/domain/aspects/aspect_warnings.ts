@@ -1,6 +1,10 @@
 import type { AspectData } from "domain/configuration/aspect_data.ts";
 import { findUnknownFilterFields } from "./aspect_filters.ts";
-import { AspectHierarchySnapshot, defaultValueViolatesRefinement } from "./aspect_hierarchy.ts";
+import {
+	AspectHierarchySnapshot,
+	defaultValueViolatesRefinement,
+	findBrokenDescendantRefinements,
+} from "./aspect_hierarchy.ts";
 import {
 	parseLocationTemplate,
 	validateLocationTemplateAgainstHierarchy,
@@ -108,6 +112,8 @@ export function aspectWarnings(aspect: AspectData, all: readonly AspectData[]): 
 			warnings.push(...checked.warnings);
 		}
 	}
+
+	warnings.push(...findBrokenDescendantRefinements(aspect.uuid, hierarchy));
 
 	return warnings;
 }

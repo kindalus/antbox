@@ -28,11 +28,16 @@ export type AspectUploadResult = AspectData & { warnings?: string[] };
 
 export interface AspectsServiceOptions {
 	readonly hierarchy?: AspectHierarchy;
-	readonly findNodes?: (filters: NodeFilters) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly findNodesPage?: (
+		filters: NodeFilters,
+		pageSize: number,
+		pageToken: number,
+	) => Promise<Either<AntboxError, NodeLike[]>>;
 	readonly getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
 }
 
 const MAX_REPORTED_NODES = 10;
+const DRY_RUN_PAGE_SIZE = 200;
 
 /**
  * AspectsService - Manages aspects in the configuration repository
@@ -42,7 +47,11 @@ const MAX_REPORTED_NODES = 10;
  */
 export class AspectsService {
 	readonly #hierarchy: AspectHierarchy;
-	readonly #findNodes?: (filters: NodeFilters) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly #findNodesPage?: (
+		filters: NodeFilters,
+		pageSize: number,
+		pageToken: number,
+	) => Promise<Either<AntboxError, NodeLike[]>>;
 	readonly #getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
 
 	constructor(
@@ -50,7 +59,7 @@ export class AspectsService {
 		options: AspectsServiceOptions = {},
 	) {
 		this.#hierarchy = options.hierarchy ?? new AspectHierarchy(configRepo, { cache: false });
-		this.#findNodes = options.findNodes;
+		this.#findNodesPage = options.findNodesPage;
 		this.#getNode = options.getNode;
 	}
 
@@ -162,7 +171,8 @@ export class AspectsService {
 
 		const extendsChanged = previous !== undefined &&
 			!sameStringSet(previous.extends ?? [], candidate.extends ?? []);
-		if (extendsChanged && this.#findNodes) {
+		if (extendsChanged && this.#findNodesPage) {
+			const currentHierarchy = new AspectHierarchySnapshot(existingAspects);
 			const allWithCandidate = [
 				...existingAspects.filter((a) => a.uuid !== candidate.uuid),
 				candidate,
@@ -170,6 +180,7 @@ export class AspectsService {
 			const candidateHierarchy = new AspectHierarchySnapshot(allWithCandidate);
 			const impactOrErr = await this.#validateExistingNodesForHierarchyChange(
 				candidate.uuid,
+				currentHierarchy,
 				candidateHierarchy,
 			);
 			if (impactOrErr.isLeft()) {
@@ -203,32 +214,82 @@ export class AspectsService {
 
 	async #validateExistingNodesForHierarchyChange(
 		aspectUuid: string,
+		currentHierarchy: AspectHierarchySnapshot,
 		candidateHierarchy: AspectHierarchySnapshot,
 	): Promise<Either<AntboxError, void>> {
-		if (!this.#findNodes) return right(undefined);
+		if (!this.#findNodesPage) return right(undefined);
 
 		const affectedAspects = candidateHierarchy.selfAndDescendantsOf(aspectUuid);
-		const nodesOrErr = await this.#findNodes([["aspects", "contains-any", affectedAspects]]);
-		if (nodesOrErr.isLeft()) {
-			return left(nodesOrErr.value);
-		}
+		const filter: NodeFilters = [["aspects", "contains-any", affectedAspects]];
 
-		const nodes = nodesOrErr.value;
-		if (nodes.length === 0) return right(undefined);
+		const getNode = this.#getNode ??
+			((uuid: string) => Promise.resolve(left(new NodeNotFoundError(uuid))));
+		const rules = new NodeAspectRules(this.configRepo, getNode);
 
-		// 1. Check same-branch conflicts
 		const conflictUuids: string[] = [];
-		for (const node of nodes) {
-			if (!Nodes.hasAspects(node) || !node.aspects?.length) continue;
-			if (candidateHierarchy.findSameBranchConflict(node.aspects)) {
-				conflictUuids.push(node.uuid);
+		const failures: string[] = [];
+		let hasMoreConflicts = false;
+		let hasMoreFailures = false;
+
+		for (let pageToken = 1;; pageToken++) {
+			const pageOrErr = await this.#findNodesPage(filter, DRY_RUN_PAGE_SIZE, pageToken);
+			if (pageOrErr.isLeft()) {
+				return left(pageOrErr.value);
+			}
+			const nodes = pageOrErr.value;
+			if (nodes.length === 0) break;
+
+			for (const node of nodes) {
+				if (!Nodes.hasAspects(node) || !node.aspects?.length) continue;
+
+				if (candidateHierarchy.findSameBranchConflict(node.aspects)) {
+					if (conflictUuids.length < MAX_REPORTED_NODES) {
+						conflictUuids.push(node.uuid);
+					} else {
+						hasMoreConflicts = true;
+						break;
+					}
+					continue;
+				}
+
+				// If we already found a branch conflict, keep scanning only for more conflicts
+				if (conflictUuids.length > 0) continue;
+
+				// Only count regressions: skip nodes that already fail under the current hierarchy
+				const currentCloneOrErr = NodeFactory.from<NodeLike>(structuredClone(node.metadata));
+				if (currentCloneOrErr.isLeft()) continue;
+				const currentValid = await rules.validateWithHierarchy(
+					currentCloneOrErr.value,
+					currentHierarchy,
+				);
+				if (currentValid.isLeft()) continue;
+
+				const candidateCloneOrErr = NodeFactory.from<NodeLike>(structuredClone(node.metadata));
+				if (candidateCloneOrErr.isLeft()) continue;
+				const candidateValid = await rules.validateWithHierarchy(
+					candidateCloneOrErr.value,
+					candidateHierarchy,
+				);
+				if (candidateValid.isLeft()) {
+					if (failures.length < MAX_REPORTED_NODES) {
+						const firstReason = candidateValid.value.errors[0]?.message ??
+							candidateValid.value.message;
+						failures.push(`${node.uuid}: ${firstReason}`);
+					} else {
+						hasMoreFailures = true;
+						break;
+					}
+				}
+			}
+
+			if (hasMoreConflicts || (conflictUuids.length === 0 && hasMoreFailures)) {
+				break;
 			}
 		}
+
 		if (conflictUuids.length > 0) {
-			const shown = conflictUuids.slice(0, MAX_REPORTED_NODES).join(", ");
-			const extra = conflictUuids.length > MAX_REPORTED_NODES
-				? ` (and ${conflictUuids.length - MAX_REPORTED_NODES} more)`
-				: "";
+			const shown = conflictUuids.join(", ");
+			const extra = hasMoreConflicts ? " (and more)" : "";
 			return left(
 				new BadRequestError(
 					`Cannot change extends of '${aspectUuid}': nodes would have an aspect and its ancestor: ${shown}${extra}`,
@@ -236,27 +297,9 @@ export class AspectsService {
 			);
 		}
 
-		// 2. Dry-run validation against candidate hierarchy
-		const getNode = this.#getNode ??
-			((uuid: string) => Promise.resolve(left(new NodeNotFoundError(uuid))));
-		const rules = new NodeAspectRules(this.configRepo, getNode);
-		const failures: string[] = [];
-
-		for (const node of nodes) {
-			const cloneOrErr = NodeFactory.from<NodeLike>(structuredClone(node.metadata));
-			if (cloneOrErr.isLeft()) continue;
-			const result = await rules.validateWithHierarchy(cloneOrErr.value, candidateHierarchy);
-			if (result.isLeft()) {
-				const firstReason = result.value.errors[0]?.message ?? result.value.message;
-				failures.push(`${node.uuid}: ${firstReason}`);
-			}
-		}
-
 		if (failures.length > 0) {
-			const shown = failures.slice(0, MAX_REPORTED_NODES).join("; ");
-			const extra = failures.length > MAX_REPORTED_NODES
-				? ` (and ${failures.length - MAX_REPORTED_NODES} more)`
-				: "";
+			const shown = failures.join("; ");
+			const extra = hasMoreFailures ? " (and more)" : "";
 			return left(
 				new BadRequestError(
 					`Cannot change extends of '${aspectUuid}': existing nodes fail validation: ${shown}${extra}`,
@@ -281,8 +324,11 @@ export class AspectsService {
 			return left(new BadRequestError("Cannot delete builtin aspects"));
 		}
 
-		const hierarchy = await this.#hierarchy.get();
-		const children = hierarchy.directChildrenOf(uuid);
+		const hierarchyOrErr = await this.#hierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
+		}
+		const children = hierarchyOrErr.value.directChildrenOf(uuid);
 		if (children.length > 0) {
 			return left(
 				new BadRequestError(`Aspect '${uuid}' is extended by: ${children.join(", ")}`),

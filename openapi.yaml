@@ -1882,6 +1882,16 @@ paths:
                   application/json:
                      schema:
                         $ref: "#/components/schemas/NodeFindResult"
+            "400":
+               description: >-
+                  Invalid pagination or filters, including "Unknown filter field" (unknown node
+                  field or aspect property), "Ambiguous field" (inherited property defined by
+                  multiple ancestors), invalid filter syntax, or inconsistent fulltext filters
+                  across OR groups.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/-/upload":
@@ -2045,6 +2055,14 @@ paths:
             - nodes
          summary: Evaluate a smart folder
          operationId: evaluateNode
+         description: >-
+            Evaluates a smart folder's filters, expanding aspect subtypes and resolving inherited
+            property keys. Stored smart folders containing unknown or ambiguous aspect fields
+            (for example after an aspect is edited or removed) evaluate leniently (those
+            conditions match nothing and a server warning is logged). Smart folder creation and
+            updates validate filter fields strictly and reject unknown or ambiguous fields with
+            400. Filter evaluation errors such as invalid filter syntax or inconsistent fulltext
+            filters return 400 (previously 500).
          parameters:
             - $ref: "#/components/parameters/UUID"
          responses:
@@ -2056,6 +2074,15 @@ paths:
                         type: array
                         items:
                            $ref: "#/components/schemas/NodeMetadata"
+            "400":
+               description: >-
+                  Invalid smart folder filters (returns 400 instead of 500), such as malformed
+                  filters, inconsistent fulltext filters across OR groups, or "Unknown filter
+                  field" / "Ambiguous field" errors.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/-/embeddings/reindex":

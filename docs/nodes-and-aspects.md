@@ -87,7 +87,10 @@ including for administrators.
 
 ### Smart Folder Fields
 
-- `filters` (required)
+- `filters` (required). Validated strictly on create and update (unknown or ambiguous filter fields
+  are rejected with `400`). Already-stored smart folders whose referenced aspect or property was
+  later removed or renamed still open cleanly: those conditions match nothing and a warning is
+  logged.
 
 ### Article Fields
 
@@ -380,9 +383,15 @@ and diamond hierarchies are supported; direct or indirect cycles are rejected on
   `validationList` intersection or `minItems > maxItems`) are rejected on upload; an inherited
   `defaultValue` that fails a refinement emits a warning.
 - **Changing `extends` on an aspect in use** checks existing nodes carrying the aspect or its
-  descendants: upload fails if any node would carry an aspect and an ancestor, or fails dry-run
-  validation against the candidate hierarchy (reporting up to 10 node UUIDs).
+  descendants: upload fails if any node would carry an aspect and an ancestor, or would regress from
+  valid under the current hierarchy to invalid under the candidate hierarchy (reporting up to 10
+  node UUIDs).
+- **Updating an aspect with descendants** re-checks descendant `refinements` and emits upload
+  warnings if any descendant refinement now points to a removed, renamed, or incompatible property.
 - **Deleting an extended aspect** is rejected with `400` while any aspect lists it in `extends`.
+- **Hierarchy cache.** Each tenant's aspect hierarchy snapshot is cached per process and invalidated
+  on aspect create/replace and delete. In multi-replica deployments, updating or deleting an aspect
+  on one replica does not invalidate the in-memory hierarchy cache on other replicas.
 - Defining an own property with the same `name` as an inherited property is allowed with a warning.
 
 ### Aspect Locations (Auto-Filing)

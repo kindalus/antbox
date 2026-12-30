@@ -1,5 +1,5 @@
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
-import { rewriteSearchFilters } from "domain/aspects/aspect_filters.ts";
+import { rewriteSearchFilters, rewriteStoredSearchFilters } from "domain/aspects/aspect_filters.ts";
 import { EmbeddingsGeneratedEvent } from "domain/ai/embeddings_generated_event.ts";
 import type { NodeFilters, NodeFilters1D, NodeFilters2D } from "domain/nodes/node_filter.ts";
 import {
@@ -56,6 +56,7 @@ export class FindService {
 		filters: NodeFilters | string,
 		pageSize = 20,
 		pageToken = 1,
+		options: { lenient?: boolean } = {},
 	): Promise<
 		Either<
 			AntboxError,
@@ -83,11 +84,11 @@ export class FindService {
 			const filtersOrErr = NodesFilters.parse(filters);
 
 			if (filtersOrErr.isRight()) {
-				return this.find(ctx, filtersOrErr.value, pageSize, pageToken);
+				return this.find(ctx, filtersOrErr.value, pageSize, pageToken, options);
 			}
 
 			Logger.debug("defaulting to fulltext search");
-			return this.find(ctx, [["fulltext", "match", filters]], pageSize, pageToken);
+			return this.find(ctx, [["fulltext", "match", filters]], pageSize, pageToken, options);
 		}
 
 		const parsed = NodeFiltersSchema.safeParse(filters);
@@ -99,16 +100,28 @@ export class FindService {
 			return left(new BadRequestError(SELF_REFERENCE_FILTER_ERROR));
 		}
 
-		const hierarchy = await this.#aspectHierarchy.get();
-		const rewrittenOrErr = rewriteSearchFilters(
-			isNodeFilters2D(parsed.data) ? parsed.data : [parsed.data],
-			hierarchy,
-		);
-		if (rewrittenOrErr.isLeft()) {
-			return left(new BadRequestError(rewrittenOrErr.value));
+		const hierarchyOrErr = await this.#aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
 		}
 
-		const processedFilters = await this.#resolveFilters(ctx, rewrittenOrErr.value);
+		const groups = isNodeFilters2D(parsed.data) ? parsed.data : [parsed.data];
+		let rewrittenGroups: NodeFilters2D;
+		if (options.lenient) {
+			const lenient = rewriteStoredSearchFilters(groups, hierarchyOrErr.value);
+			for (const warning of lenient.warnings) {
+				Logger.warn(`Smart folder filter warning: ${warning}`);
+			}
+			rewrittenGroups = lenient.filters;
+		} else {
+			const rewrittenOrErr = rewriteSearchFilters(groups, hierarchyOrErr.value);
+			if (rewrittenOrErr.isLeft()) {
+				return left(new BadRequestError(rewrittenOrErr.value));
+			}
+			rewrittenGroups = rewrittenOrErr.value;
+		}
+
+		const processedFilters = await this.#resolveFilters(ctx, rewrittenGroups);
 
 		const searchOrErr = extractFulltext(processedFilters);
 		if (searchOrErr.isLeft()) return left(searchOrErr.value);
@@ -195,8 +208,11 @@ export class FindService {
 		);
 		let effectiveFilters: NodeFilters2D = [[]];
 		if (hasFilters) {
-			const hierarchy = await this.#aspectHierarchy.get();
-			const rewrittenOrErr = rewriteSearchFilters(filters, hierarchy);
+			const hierarchyOrErr = await this.#aspectHierarchy.get();
+			if (hierarchyOrErr.isLeft()) {
+				return left(hierarchyOrErr.value);
+			}
+			const rewrittenOrErr = rewriteSearchFilters(filters, hierarchyOrErr.value);
 			if (rewrittenOrErr.isLeft()) {
 				return left(new BadRequestError(rewrittenOrErr.value));
 			}

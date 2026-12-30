@@ -229,16 +229,9 @@ async function setupTenant(
 	const externalLoginService = new ExternalLoginService(usersService, externalJwks);
 	const aspectsService = new AspectsService(configRepo, {
 		hierarchy: aspectHierarchy,
-		findNodes: async (filters: NodeFilters) => {
-			const pageSize = 200;
-			const nodes: NodeLike[] = [];
-			for (let pageToken = 1;; pageToken++) {
-				const page = await nodeRepository.filter(filters, pageSize, pageToken);
-				nodes.push(...page.nodes);
-				if (page.nodes.length < pageSize) {
-					return right(nodes);
-				}
-			}
+		findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {
+			const page = await nodeRepository.filter(filters, pageSize, pageToken);
+			return right(page.nodes as NodeLike[]);
 		},
 		getNode: (uuid: string) =>
 			uuid === Nodes.ROOT_FOLDER_UUID

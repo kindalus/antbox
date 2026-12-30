@@ -4,6 +4,7 @@ import type { AspectData } from "domain/configuration/aspect_data.ts";
 import {
 	AspectHierarchySnapshot,
 	defaultValueViolatesRefinement,
+	findBrokenDescendantRefinements,
 	validateAspectInHierarchy,
 } from "./aspect_hierarchy.ts";
 
@@ -155,10 +156,46 @@ describe("AspectHierarchySnapshot", () => {
 		});
 	});
 
-	it("flags inherited defaultValue that violates a refinement", () => {
+	it("flags inherited defaultValue that violates a refinement (including minItems/maxItems)", () => {
 		const statusEntry = snapshot.effectivePropertyOf("invoice", "document:status")!;
 		expect(statusEntry.refined).toBe(true);
 		expect(defaultValueViolatesRefinement(statusEntry)).toContain("not in validationList");
+
+		const arrayWithMinViolation = defaultValueViolatesRefinement({
+			key: "doc:codes",
+			definedBy: "doc",
+			inherited: true,
+			refined: true,
+			property: {
+				name: "codes",
+				title: "Codes",
+				type: "array",
+				arrayType: "string",
+				minItems: 2,
+				defaultValue: ["only-one"] as unknown as string,
+			},
+			extraValidationRegexes: [],
+			extraValidationFilters: [],
+		});
+		expect(arrayWithMinViolation).toContain("fewer than minItems");
+
+		const arrayWithMaxViolation = defaultValueViolatesRefinement({
+			key: "doc:codes",
+			definedBy: "doc",
+			inherited: true,
+			refined: true,
+			property: {
+				name: "codes",
+				title: "Codes",
+				type: "array",
+				arrayType: "string",
+				maxItems: 2,
+				defaultValue: ["a", "b", "c"] as unknown as string,
+			},
+			extraValidationRegexes: [],
+			extraValidationFilters: [],
+		});
+		expect(arrayWithMaxViolation).toContain("more than maxItems");
 	});
 });
 
@@ -255,5 +292,68 @@ describe("validateAspectInHierarchy", () => {
 			[doc],
 		);
 		expect(badFilterChild.some((e) => e.includes("incompatible with its ancestors"))).toBe(true);
+	});
+
+	it("accepts validationList refinement on array<number> properties", () => {
+		const numParent = makeAspect({
+			uuid: "rated-doc",
+			properties: [
+				{
+					name: "scores",
+					title: "Scores",
+					type: "array",
+					arrayType: "number",
+					validationList: [1, 2, 3, 4, 5],
+				},
+			],
+		});
+		const numChild = makeAspect({
+			uuid: "high-rated-doc",
+			extends: ["rated-doc"],
+			refinements: {
+				"rated-doc:scores": { validationList: [4, 5] },
+			},
+		});
+		const errors = validateAspectInHierarchy(numChild, [numParent]);
+		expect(errors).toEqual([]);
+
+		const invalidChild = makeAspect({
+			uuid: "bad-rated-doc",
+			extends: ["rated-doc"],
+			refinements: {
+				"rated-doc:scores": { validationList: [6] },
+			},
+		});
+		const badErrors = validateAspectInHierarchy(invalidChild, [numParent]);
+		expect(badErrors.some((e) => e.includes("not allowed by parent validationList"))).toBe(true);
+	});
+
+	it("detects descendant refinements broken by a parent update", () => {
+		const updatedParent = makeAspect({
+			uuid: "document",
+			properties: [
+				{ name: "date", title: "Data", type: "date" },
+				// status removed, tags changed from array<string> to string
+				{ name: "tags", title: "Tags", type: "string" },
+			],
+		});
+		const child = makeAspect({
+			uuid: "invoice",
+			extends: ["document"],
+			refinements: {
+				"document:status": { required: true },
+				"document:tags": { minItems: 2 },
+			},
+		});
+		const warnings = findBrokenDescendantRefinements(
+			"document",
+			new AspectHierarchySnapshot([updatedParent, child]),
+		);
+		expect(
+			warnings.some((w) => w.includes("invoice") && w.includes("document:status")),
+		).toBe(true);
+		expect(
+			warnings.some((w) => w.includes("invoice") && w.includes("document:tags")),
+		).toBe(true);
 	});
 });

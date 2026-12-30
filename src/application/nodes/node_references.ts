@@ -18,13 +18,16 @@ const UUID_QUERY_CHUNK_SIZE = 100;
 const REPOSITORY_PAGE_SIZE = 200;
 const MAX_SHOWN_REFERENCERS = 3;
 
-export interface PropertyUnsetUpdate {
-	readonly key: string;
-	readonly nextValue: unknown;
-}
+export type PropertyUnsetUpdate =
+	| { readonly key: string; readonly mode: "delete" }
+	| {
+		readonly key: string;
+		readonly mode: "remove-values";
+		readonly identifiersToRemove: ReadonlySet<string>;
+	};
 
 export interface NodeUnsetPlan {
-	readonly node: NodeLike;
+	readonly nodeUuid: string;
 	readonly updates: PropertyUnsetUpdate[];
 }
 
@@ -37,17 +40,17 @@ interface BlockingGroup {
 }
 
 /**
- * Checks every uuid/uuid[] property across all aspects before deleting `rootNode` (and, when it is
- * a folder, all of its descendants). Rejects with BadRequestError if any external node references
- * a deleted node through a `restrict` property or through an `unset` property that would become
- * invalid (`required` or below `minItems`). Otherwise returns the `unset` cleanups to apply after
- * deletion succeeds.
+ * Checks every uuid/uuid[] property across all aspects before deleting `nodesToDelete`.
+ * Never filters by `target` (a referenced node may have lost its aspect after being referenced),
+ * checks both UUID and `--fid--<fid>` reference forms, fails closed on repository errors, hides
+ * unreadable referencing node titles in error messages, and returns lightweight unset plans that
+ * re-read live nodes after deletion.
  */
 export async function prepareDeleteReferences(
-	rootNode: NodeLike,
+	nodesToDelete: readonly NodeLike[],
 	configRepo: ConfigurationRepository,
 	repository: NodeRepository,
-	listChildren: (folderUuid: string) => Promise<NodeLike[]>,
+	canRead: (node: NodeLike) => Promise<boolean>,
 ): Promise<Either<AntboxError, NodeUnsetPlan[]>> {
 	const aspectsOrErr = await configRepo.list("aspects");
 	if (aspectsOrErr.isLeft()) {
@@ -68,52 +71,57 @@ export async function prepareDeleteReferences(
 		}
 	}
 
-	if (uuidProperties.length === 0) {
+	if (uuidProperties.length === 0 || nodesToDelete.length === 0) {
 		return right([]);
 	}
 
-	const nodesToDelete = await collectSubtree(rootNode, listChildren);
-	const deletedByUuid = new Map(nodesToDelete.map((node) => [node.uuid, node]));
+	const deletedByUuid = new Map<string, NodeLike>();
+	const deletedByIdentifier = new Map<string, NodeLike>();
+	for (const node of nodesToDelete) {
+		deletedByUuid.set(node.uuid, node);
+		deletedByIdentifier.set(node.uuid, node);
+		if (node.fid) {
+			deletedByIdentifier.set(Nodes.fidToUuid(node.fid), node);
+		}
+	}
+	const allDeletedIdentifiers = [...deletedByIdentifier.keys()];
+	const allDeletedIdentifierSet = new Set(allDeletedIdentifiers);
 
 	const blockingGroups = new Map<string, BlockingGroup>();
 	const unsetByNodeUuid = new Map<string, NodeUnsetPlan>();
 
 	for (const { aspectUuid, property } of uuidProperties) {
-		const candidateNodes = filterCandidatesByTarget(nodesToDelete, property, hierarchy);
-		if (candidateNodes.length === 0) {
-			continue;
-		}
-
 		const propKey = `${aspectUuid}:${property.name}`;
-		const candidateUuids = candidateNodes.map((n) => n.uuid);
-		const candidateUuidSet = new Set(candidateUuids);
 
-		const referencingNodes = await findReferencingNodes(
+		const referencingOrErr = await findReferencingNodes(
 			repository,
 			propKey,
 			property.type === "array",
-			candidateUuids,
+			allDeletedIdentifiers,
 			deletedByUuid,
 		);
+		if (referencingOrErr.isLeft()) {
+			return left(referencingOrErr.value);
+		}
 
 		const policy = property.onDelete ?? "restrict";
 
-		for (const refNode of referencingNodes) {
+		for (const refNode of referencingOrErr.value) {
 			if (!Nodes.hasAspects(refNode)) continue;
 			const rawValue = refNode.properties[propKey];
 
-			const referencedUuids = matchedDeletedUuids(
+			const referencedIds = matchedDeletedIdentifiers(
 				rawValue,
 				property.type === "array",
-				candidateUuidSet,
+				allDeletedIdentifierSet,
 			);
-			if (referencedUuids.length === 0) continue;
+			if (referencedIds.length === 0) continue;
 
 			if (policy === "restrict") {
-				for (const targetUuid of referencedUuids) {
+				for (const targetId of referencedIds) {
 					addBlocking(
 						blockingGroups,
-						deletedByUuid.get(targetUuid)!,
+						deletedByIdentifier.get(targetId)!,
 						propKey,
 						refNode,
 						undefined,
@@ -128,13 +136,13 @@ export async function prepareDeleteReferences(
 				if (effectiveProperty.required) {
 					addBlocking(
 						blockingGroups,
-						deletedByUuid.get(referencedUuids[0])!,
+						deletedByIdentifier.get(referencedIds[0])!,
 						propKey,
 						refNode,
 						"property is required",
 					);
 				} else {
-					addUnsetUpdate(unsetByNodeUuid, refNode, { key: propKey, nextValue: undefined });
+					addUnsetUpdate(unsetByNodeUuid, refNode.uuid, { key: propKey, mode: "delete" });
 				}
 				continue;
 			}
@@ -142,39 +150,42 @@ export async function prepareDeleteReferences(
 			// property.type === "array" && property.arrayType === "uuid"
 			const currentArray = Array.isArray(rawValue) ? rawValue : [];
 			const remaining = currentArray.filter(
-				(item) => !(typeof item === "string" && deletedByUuid.has(item)),
+				(item) => !(typeof item === "string" && allDeletedIdentifierSet.has(item)),
 			);
 
 			const blockReason = arrayUnsetBlockReason(effectiveProperty, remaining.length);
 			if (blockReason) {
-				for (const targetUuid of referencedUuids) {
+				for (const targetId of referencedIds) {
 					addBlocking(
 						blockingGroups,
-						deletedByUuid.get(targetUuid)!,
+						deletedByIdentifier.get(targetId)!,
 						propKey,
 						refNode,
 						blockReason,
 					);
 				}
 			} else {
-				addUnsetUpdate(unsetByNodeUuid, refNode, {
+				addUnsetUpdate(unsetByNodeUuid, refNode.uuid, {
 					key: propKey,
-					nextValue: remaining.length === 0 ? undefined : remaining,
+					mode: "remove-values",
+					identifiersToRemove: allDeletedIdentifierSet,
 				});
 			}
 		}
 	}
 
 	if (blockingGroups.size > 0) {
-		return left(new BadRequestError(formatBlockingError(blockingGroups.values())));
+		const message = await formatBlockingError(blockingGroups.values(), canRead);
+		return left(new BadRequestError(message));
 	}
 
 	return right([...unsetByNodeUuid.values()]);
 }
 
 /**
- * Applies `unset` cleanups as system directly against the repository (skipping permissions, locks,
- * workflows, and aspect rules) and publishes one NodeUpdatedEvent per cleaned node as root.
+ * Applies `unset` cleanups as system directly against the repository by re-reading each live node
+ * (preventing lost updates), skipping permissions/locks/workflows/aspect rules, and publishing one
+ * NodeUpdatedEvent per cleaned node as root. Summarizes any cleanup failures via Logger.error.
  */
 export async function applyUnsetReferences(
 	plans: readonly NodeUnsetPlan[],
@@ -182,31 +193,55 @@ export async function applyUnsetReferences(
 	bus: EventBus,
 	tenant: string,
 ): Promise<void> {
-	for (const { node, updates } of plans) {
+	const failures: string[] = [];
+
+	for (const { nodeUuid, updates } of plans) {
+		const freshOrErr = await repository.getById(nodeUuid);
+		if (freshOrErr.isLeft()) {
+			failures.push(`${nodeUuid}: ${freshOrErr.value.message}`);
+			continue;
+		}
+
+		const node = freshOrErr.value;
+		if (!Nodes.hasAspects(node)) continue;
+
 		const oldProperties = structuredClone(node.metadata.properties ?? {}) as NodeProperties;
 		const nextProperties: NodeProperties = { ...oldProperties };
+		let changed = false;
 
-		for (const { key, nextValue } of updates) {
-			if (nextValue === undefined) {
-				delete nextProperties[key];
+		for (const update of updates) {
+			if (!Object.hasOwn(nextProperties, update.key)) continue;
+
+			if (update.mode === "delete") {
+				delete nextProperties[update.key];
+				changed = true;
 			} else {
-				nextProperties[key] = nextValue;
+				const current = nextProperties[update.key];
+				if (!Array.isArray(current)) continue;
+				const remaining = current.filter(
+					(item) => !(typeof item === "string" && update.identifiersToRemove.has(item)),
+				);
+				if (remaining.length === current.length) continue;
+				if (remaining.length === 0) {
+					delete nextProperties[update.key];
+				} else {
+					nextProperties[update.key] = remaining;
+				}
+				changed = true;
 			}
 		}
 
+		if (!changed) continue;
+
 		const updateOrErr = node.update({ properties: nextProperties });
 		if (updateOrErr.isLeft()) {
-			Logger.warn(
-				`Failed to unset references on node '${node.uuid}': ${updateOrErr.value.message}`,
-			);
+			failures.push(`${nodeUuid}: ${updateOrErr.value.message}`);
 			continue;
 		}
 
 		const saveOrErr = await repository.update(node);
 		if (saveOrErr.isLeft()) {
-			Logger.warn(
-				`Failed to persist unset references on node '${node.uuid}': ${saveOrErr.value.message}`,
-			);
+			failures.push(`${nodeUuid}: ${saveOrErr.value.message}`);
 			continue;
 		}
 
@@ -218,47 +253,12 @@ export async function applyUnsetReferences(
 		};
 		bus.publish(new NodeUpdatedEvent(Users.ROOT_USER_EMAIL, tenant, changes));
 	}
-}
 
-async function collectSubtree(
-	root: NodeLike,
-	listChildren: (folderUuid: string) => Promise<NodeLike[]>,
-): Promise<NodeLike[]> {
-	const collected: NodeLike[] = [root];
-	const queue: NodeLike[] = Nodes.isFolder(root) ? [root] : [];
-
-	while (queue.length > 0) {
-		const folder = queue.shift()!;
-		const children = await listChildren(folder.uuid);
-		for (const child of children) {
-			collected.push(child);
-			if (Nodes.isFolder(child)) {
-				queue.push(child);
-			}
-		}
+	if (failures.length > 0) {
+		Logger.error(
+			`Failed to clean up ${failures.length} reference(s) after delete: ${failures.join("; ")}`,
+		);
 	}
-
-	return collected;
-}
-
-function filterCandidatesByTarget(
-	nodes: readonly NodeLike[],
-	property: AspectProperty,
-	hierarchy: AspectHierarchySnapshot,
-): NodeLike[] {
-	if (property.target === undefined) {
-		return [...nodes];
-	}
-
-	const targets = Array.isArray(property.target) ? property.target : [property.target];
-	const allowedAspects = new Set(
-		targets.flatMap((targetAspect) => hierarchy.selfAndDescendantsOf(targetAspect)),
-	);
-	return nodes.filter((node) => {
-		if (!Nodes.hasAspects(node)) return false;
-		const nodeAspects = node.aspects ?? [];
-		return nodeAspects.some((aspectUuid) => allowedAspects.has(aspectUuid));
-	});
 }
 
 function effectivePropertyForNode(
@@ -280,45 +280,55 @@ async function findReferencingNodes(
 	repository: NodeRepository,
 	propKey: string,
 	isArray: boolean,
-	candidateUuids: readonly string[],
+	identifiers: readonly string[],
 	deletedByUuid: ReadonlyMap<string, NodeLike>,
-): Promise<NodeLike[]> {
+): Promise<Either<AntboxError, NodeLike[]>> {
 	const operator = isArray ? "contains-any" : "in";
 	const foundByUuid = new Map<string, NodeLike>();
 
-	for (let i = 0; i < candidateUuids.length; i += UUID_QUERY_CHUNK_SIZE) {
-		const chunk = candidateUuids.slice(i, i + UUID_QUERY_CHUNK_SIZE);
+	for (let i = 0; i < identifiers.length; i += UUID_QUERY_CHUNK_SIZE) {
+		const chunk = identifiers.slice(i, i + UUID_QUERY_CHUNK_SIZE);
 		const filter: NodeFilter[] = [[propKey, operator, chunk]];
 
+		// Fail closed: countMatching returns Either so repository errors block deletion.
+		const countOrErr = await repository.countMatching(filter);
+		if (countOrErr.isLeft()) {
+			return left(countOrErr.value);
+		}
+		if (countOrErr.value === 0) {
+			continue;
+		}
+
+		// Continue until an empty page, since adapters may drop invalid rows inside a page.
 		for (let pageToken = 1;; pageToken++) {
 			const page = await repository.filter(filter, REPOSITORY_PAGE_SIZE, pageToken);
+			if (page.nodes.length === 0) {
+				break;
+			}
 			for (const node of page.nodes) {
 				if (!deletedByUuid.has(node.uuid) && !foundByUuid.has(node.uuid)) {
 					foundByUuid.set(node.uuid, node);
 				}
 			}
-			if (page.nodes.length < REPOSITORY_PAGE_SIZE) {
-				break;
-			}
 		}
 	}
 
-	return [...foundByUuid.values()];
+	return right([...foundByUuid.values()]);
 }
 
-function matchedDeletedUuids(
+function matchedDeletedIdentifiers(
 	rawValue: unknown,
 	isArray: boolean,
-	candidateUuidSet: ReadonlySet<string>,
+	deletedIdentifierSet: ReadonlySet<string>,
 ): string[] {
 	if (!isArray) {
-		return typeof rawValue === "string" && candidateUuidSet.has(rawValue) ? [rawValue] : [];
+		return typeof rawValue === "string" && deletedIdentifierSet.has(rawValue) ? [rawValue] : [];
 	}
 
 	if (!Array.isArray(rawValue)) return [];
 	const seen = new Set<string>();
 	for (const item of rawValue) {
-		if (typeof item === "string" && candidateUuidSet.has(item)) {
+		if (typeof item === "string" && deletedIdentifierSet.has(item)) {
 			seen.add(item);
 		}
 	}
@@ -376,29 +386,48 @@ function addBlocking(
 
 function addUnsetUpdate(
 	plans: Map<string, NodeUnsetPlan>,
-	refNode: NodeLike,
+	nodeUuid: string,
 	update: PropertyUnsetUpdate,
 ): void {
-	let plan = plans.get(refNode.uuid);
+	let plan = plans.get(nodeUuid);
 	if (!plan) {
-		plan = { node: refNode, updates: [] };
-		plans.set(refNode.uuid, plan);
+		plan = { nodeUuid, updates: [] };
+		plans.set(nodeUuid, plan);
 	}
 	plan.updates.push(update);
 }
 
-function formatBlockingError(groups: Iterable<BlockingGroup>): string {
+async function formatBlockingError(
+	groups: Iterable<BlockingGroup>,
+	canRead: (node: NodeLike) => Promise<boolean>,
+): Promise<string> {
 	const [first] = groups;
 	if (!first) return "Cannot delete node: referenced by other nodes";
 
-	const shown = first.referencers
-		.slice(0, MAX_SHOWN_REFERENCERS)
-		.map((node) => `'${node.title}'`)
-		.join(", ");
-	const extra = first.referencers.length > MAX_SHOWN_REFERENCERS
-		? ` (and ${first.referencers.length - MAX_SHOWN_REFERENCERS} more)`
-		: "";
+	const readable: NodeLike[] = [];
+	let hiddenCount = 0;
+
+	for (const refNode of first.referencers) {
+		if (await canRead(refNode)) {
+			readable.push(refNode);
+		} else {
+			hiddenCount += 1;
+		}
+	}
+
 	const suffix = first.reason ? ` (${first.reason})` : "";
+
+	if (readable.length === 0) {
+		const total = first.referencers.length;
+		return `Cannot delete '${first.targetTitle}': referenced by ${first.propKey} in ${total} ${
+			total === 1 ? "node" : "nodes"
+		}${suffix}`;
+	}
+
+	const shownList = readable.slice(0, MAX_SHOWN_REFERENCERS);
+	const shown = shownList.map((node) => `'${node.title}'`).join(", ");
+	const remaining = (readable.length - shownList.length) + hiddenCount;
+	const extra = remaining > 0 ? ` (and ${remaining} more)` : "";
 
 	return `Cannot delete '${first.targetTitle}': referenced by ${first.propKey} in ${shown}${extra}${suffix}`;
 }

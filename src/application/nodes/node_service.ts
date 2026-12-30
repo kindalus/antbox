@@ -66,6 +66,11 @@ interface NodeUpdateOptions {
 	forceEvent?: boolean;
 }
 
+interface DeleteSubtreeNode {
+	readonly node: NodeLike;
+	readonly children: DeleteSubtreeNode[];
+}
+
 const SEARCH_MIGRATION_BATCH = 100;
 
 /** Removes the `fulltext` field older clients may still send; nodes no longer have it. */
@@ -366,103 +371,163 @@ export class NodeService {
 		ctx: AuthenticationContext,
 		uuid: string,
 	): Promise<Either<AntboxError, void>> {
-		return this.#delete(ctx, uuid, true);
-	}
-
-	async #delete(
-		ctx: AuthenticationContext,
-		uuid: string,
-		checkReferences: boolean,
-	): Promise<Either<AntboxError, void>> {
 		const nodeOrErr = await this.nodeLookup.getStored(uuid);
 		if (nodeOrErr.isLeft()) {
 			return left(nodeOrErr.value);
 		}
 
-		uuid = nodeOrErr.value.uuid;
-
-		// Prevent deletion of nodes involved in a workflow
-		if (nodeOrErr.value.metadata.workflowInstanceUuid) {
-			return left(
-				new BadRequestError(
-					"Cannot delete node involved in a workflow instance. Cancel or complete the workflow first.",
-				),
-			);
+		// Collect the complete subtree once, validate workflow/permission/lock on every node
+		// before deleting anything, then check referential integrity over the whole subtree.
+		const subtree = await this.#collectDeleteSubtree(nodeOrErr.value);
+		const preCheckOrErr = await this.#validateDeleteSubtree(ctx, subtree);
+		if (preCheckOrErr.isLeft()) {
+			return left(preCheckOrErr.value);
 		}
 
-		const parentOrErr = await this.nodeLookup.getFolder(
-			nodeOrErr.value.parent,
+		const folderReadCache = new Map<string, Promise<boolean>>();
+		const canReadNode = (node: NodeLike): Promise<boolean> => {
+			if (!folderReadCache.has(node.parent)) {
+				folderReadCache.set(
+					node.parent,
+					this.nodeLookup.getFolder(node.parent).then((folderOrErr) =>
+						folderOrErr.isRight() &&
+						this.authorizationService.isPrincipalAllowedTo(ctx, folderOrErr.value, "Read")
+							.isRight()
+					),
+				);
+			}
+			return folderReadCache.get(node.parent)!;
+		};
+
+		const unsetPlanOrErr: Either<AntboxError, NodeUnsetPlan[]> = await prepareDeleteReferences(
+			subtree.allNodes,
+			this.context.configRepo,
+			this.context.repository,
+			canReadNode,
 		);
-		if (parentOrErr.isLeft()) {
-			return left(
-				new UnknownError(`Parent folder not found for node uuid='${uuid}'`),
-			);
-		}
-
-		const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
-			ctx,
-			parentOrErr.value,
-			"Write",
-		);
-		if (allowedOrErr.isLeft()) {
-			return left(allowedOrErr.value);
-		}
-
-		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, nodeOrErr.value);
-		if (lockCheckOrErr.isLeft()) return left(lockCheckOrErr.value);
-
-		const unsetPlanOrErr: Either<AntboxError, NodeUnsetPlan[]> = checkReferences
-			? await prepareDeleteReferences(
-				nodeOrErr.value,
-				this.context.configRepo,
-				this.context.repository,
-				(folderUuid) => this.nodeLookup.listChildren(folderUuid),
-			)
-			: right([]);
 		if (unsetPlanOrErr.isLeft()) {
 			return left(unsetPlanOrErr.value);
 		}
 
-		if (Nodes.isFileLike(nodeOrErr.value)) {
+		const deleteOrErr = await this.#deleteSubtree(ctx, subtree.root);
+		if (deleteOrErr.isLeft()) {
+			return left(deleteOrErr.value);
+		}
+
+		if (unsetPlanOrErr.value.length > 0) {
+			await applyUnsetReferences(
+				unsetPlanOrErr.value,
+				this.context.repository,
+				this.context.bus,
+				ctx.tenant,
+			);
+		}
+
+		return right(undefined);
+	}
+
+	async #collectDeleteSubtree(
+		rootNode: NodeLike,
+	): Promise<{ root: DeleteSubtreeNode; allNodes: NodeLike[] }> {
+		const allNodes: NodeLike[] = [];
+		const build = async (node: NodeLike): Promise<DeleteSubtreeNode> => {
+			allNodes.push(node);
+			if (!Nodes.isFolder(node)) {
+				return { node, children: [] };
+			}
+			const rawChildren = await this.nodeLookup.listChildren(node.uuid);
+			const children: DeleteSubtreeNode[] = [];
+			for (const child of rawChildren) {
+				children.push(await build(child));
+			}
+			return { node, children };
+		};
+		const root = await build(rootNode);
+		return { root, allNodes };
+	}
+
+	async #validateDeleteSubtree(
+		ctx: AuthenticationContext,
+		subtree: { root: DeleteSubtreeNode; allNodes: NodeLike[] },
+	): Promise<Either<AntboxError, void>> {
+		const foldersByUuid = new Map<string, FolderNode>();
+		for (const node of subtree.allNodes) {
+			if (Nodes.isFolder(node)) {
+				foldersByUuid.set(node.uuid, node);
+			}
+		}
+
+		for (const node of subtree.allNodes) {
+			if (node.metadata.workflowInstanceUuid) {
+				return left(
+					new BadRequestError(
+						"Cannot delete node involved in a workflow instance. Cancel or complete the workflow first.",
+					),
+				);
+			}
+
+			const parentFolder = foldersByUuid.get(node.parent);
+			const parentOrErr: Either<NodeNotFoundError, FolderNode> = parentFolder
+				? right(parentFolder)
+				: await this.nodeLookup.getFolder(node.parent);
+			if (parentOrErr.isLeft()) {
+				return left(
+					new UnknownError(`Parent folder not found for node uuid='${node.uuid}'`),
+				);
+			}
+
+			const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
+				ctx,
+				parentOrErr.value,
+				"Write",
+			);
+			if (allowedOrErr.isLeft()) {
+				return left(allowedOrErr.value);
+			}
+
+			const lockCheckOrErr = this.nodeLocking.checkModification(ctx, node);
+			if (lockCheckOrErr.isLeft()) {
+				return left(lockCheckOrErr.value);
+			}
+		}
+
+		return right(undefined);
+	}
+
+	async #deleteSubtree(
+		ctx: AuthenticationContext,
+		entry: DeleteSubtreeNode,
+	): Promise<Either<AntboxError, void>> {
+		const { node, children } = entry;
+		const uuid = node.uuid;
+
+		if (Nodes.isFileLike(node)) {
 			const voidOrErr = await this.context.storage.delete(uuid);
 			if (voidOrErr.isLeft() && !this.#isStorageNotFound(voidOrErr.value)) {
 				return left(voidOrErr.value);
 			}
 		}
 
-		if (!Nodes.isFolder(nodeOrErr.value)) {
+		if (!Nodes.isFolder(node)) {
 			const v = await this.context.repository.delete(uuid);
 			if (v.isRight()) {
-				const evt = new NodeDeletedEvent(
-					ctx.principal.email,
-					ctx.tenant,
-					nodeOrErr.value.metadata,
+				this.context.bus.publish(
+					new NodeDeletedEvent(ctx.principal.email, ctx.tenant, node.metadata),
 				);
-				this.context.bus.publish(evt);
-				if (checkReferences && unsetPlanOrErr.value.length > 0) {
-					await applyUnsetReferences(
-						unsetPlanOrErr.value,
-						this.context.repository,
-						this.context.bus,
-						ctx.tenant,
-					);
-				}
 			}
 			return v;
 		}
 
-		const children = await this.nodeLookup.listChildren(uuid);
-
 		for (const child of children) {
 			try {
-				const childDeleteOrErr = await this.#delete(ctx, child.uuid, false);
+				const childDeleteOrErr = await this.#deleteSubtree(ctx, child);
 				if (childDeleteOrErr.isLeft()) {
 					return left(childDeleteOrErr.value);
 				}
 			} catch (error) {
 				return left(
 					new UnknownError(
-						`Error deleting child ${child.uuid}: ${(error as Error).message}`,
+						`Error deleting child ${child.node.uuid}: ${(error as Error).message}`,
 					),
 				);
 			}
@@ -474,22 +539,10 @@ export class NodeService {
 		}
 
 		const v = await this.context.repository.delete(uuid);
-
 		if (v.isRight()) {
-			const evt = new NodeDeletedEvent(
-				ctx.principal.email,
-				ctx.tenant,
-				nodeOrErr.value.metadata,
+			this.context.bus.publish(
+				new NodeDeletedEvent(ctx.principal.email, ctx.tenant, node.metadata),
 			);
-			this.context.bus.publish(evt);
-			if (checkReferences && unsetPlanOrErr.value.length > 0) {
-				await applyUnsetReferences(
-					unsetPlanOrErr.value,
-					this.context.repository,
-					this.context.bus,
-					ctx.tenant,
-				);
-			}
 		}
 
 		return v;

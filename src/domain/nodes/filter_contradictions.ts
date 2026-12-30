@@ -28,7 +28,10 @@ function checkFieldContradiction(
 	field: string,
 	filters: readonly NodeFilter[],
 ): string | undefined {
-	let allowed: unknown[] | null = null;
+	// Track equality/membership sets per JS literal type so mixed-type literals
+	// (e.g. [x == 1, x in ["1"]] or [x == 5, x > "3"]) are treated as compatible.
+	const allowedByType = new Map<string, unknown[]>();
+	let hasEmptyIn = false;
 	const excluded: unknown[] = [];
 
 	const requiredContains: unknown[] = [];
@@ -46,7 +49,12 @@ function checkFieldContradiction(
 
 		switch (operator) {
 			case "==": {
-				allowed = allowed === null ? [value] : allowed.filter((item) => Object.is(item, value));
+				const t = typeof value;
+				const current = allowedByType.get(t);
+				allowedByType.set(
+					t,
+					current === undefined ? [value] : current.filter((item) => Object.is(item, value)),
+				);
 				break;
 			}
 			case "!=": {
@@ -55,9 +63,26 @@ function checkFieldContradiction(
 			}
 			case "in": {
 				if (!Array.isArray(value)) break;
-				allowed = allowed === null
-					? [...value]
-					: allowed.filter((item) => listContains(value, item));
+				if (value.length === 0) {
+					hasEmptyIn = true;
+					break;
+				}
+				const grouped = new Map<string, unknown[]>();
+				for (const item of value) {
+					const t = typeof item;
+					const list = grouped.get(t) ?? [];
+					list.push(item);
+					grouped.set(t, list);
+				}
+				for (const [t, items] of grouped.entries()) {
+					const current = allowedByType.get(t);
+					allowedByType.set(
+						t,
+						current === undefined
+							? [...items]
+							: current.filter((item) => listContains(items, item)),
+					);
+				}
 				break;
 			}
 			case "not-in": {
@@ -129,6 +154,10 @@ function checkFieldContradiction(
 		}
 	}
 
+	if (hasEmptyIn) {
+		return `contradictory equality/set conditions on '${field}'`;
+	}
+
 	if (minNum && maxNum && isEmptyRange(minNum, maxNum)) {
 		return `contradictory numeric range on '${field}'`;
 	}
@@ -137,7 +166,7 @@ function checkFieldContradiction(
 		return `contradictory range on '${field}'`;
 	}
 
-	if (allowed !== null) {
+	for (const [, allowed] of allowedByType.entries()) {
 		const surviving = allowed.filter((item) => {
 			if (listContains(excluded, item)) return false;
 			if (!satisfiesNumericBounds(item, minNum, maxNum)) return false;
@@ -179,7 +208,7 @@ function satisfiesNumericBounds(
 	max: OrderedBound<number> | undefined,
 ): boolean {
 	if (!min && !max) return true;
-	if (typeof item !== "number") return false;
+	if (typeof item !== "number") return true;
 	if (min && (min.inclusive ? item < min.value : item <= min.value)) return false;
 	if (max && (max.inclusive ? item > max.value : item >= max.value)) return false;
 	return true;
@@ -191,7 +220,7 @@ function satisfiesStringBounds(
 	max: OrderedBound<string> | undefined,
 ): boolean {
 	if (!min && !max) return true;
-	if (typeof item !== "string") return false;
+	if (typeof item !== "string") return true;
 	if (min && (min.inclusive ? item < min.value : item <= min.value)) return false;
 	if (max && (max.inclusive ? item > max.value : item >= max.value)) return false;
 	return true;

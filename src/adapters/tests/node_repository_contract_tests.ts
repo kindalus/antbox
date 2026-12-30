@@ -106,6 +106,13 @@ describe("filter", () => {
 		expect(result.nodes.map((node) => node.uuid)).toEqual([uuids[2]]);
 	});
 
+	test("matches non-promoted aspect property with in operator", async () => {
+		const result = await repo.filter([
+			["finance:reference", "in", [uuids[0], "other-uuid"]],
+		]);
+		expect(result.nodes.map((node) => node.uuid)).toEqual([uuids[2]]);
+	});
+
 	test("matches literal punctuation in title match filters", async () => {
 		for (const query of ["Essay.pdf", "say.p", "ESSAY"]) {
 			const result = await repo.filter([["title", "match", query]]);
@@ -870,7 +877,10 @@ async function populateDb() {
 			owner,
 			group,
 			aspects: ["finance", "document"],
-			properties: { "finance:owner's-code": ["paid", "approved"] },
+			properties: {
+				"finance:owner's-code": ["paid", "approved"],
+				"finance:reference": uuids[0],
+			},
 		}),
 		FileNode.create({
 			uuid: uuids[3],

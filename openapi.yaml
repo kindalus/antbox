@@ -1936,6 +1936,12 @@ paths:
          responses:
             "200":
                description: Node deleted
+            "400":
+               description: 'Node cannot be deleted (e.g., involved in a workflow, locked, or referenced by a property with `onDelete: "restrict"` or an `onDelete: "unset"` property that is `required` or would fall below `minItems`)'
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/{uuid}/-/breadcrumbs":

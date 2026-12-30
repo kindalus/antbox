@@ -122,6 +122,27 @@ describe("contradictoryGroups", () => {
 		).toEqual([]);
 	});
 
+	it("treats mixed literal types as compatible instead of false positives", () => {
+		expect(
+			contradictoryGroups([
+				["x", "==", 5],
+				["x", ">", "3"],
+			]),
+		).toEqual([]);
+		expect(
+			contradictoryGroups([
+				["x", "==", 1],
+				["x", "in", ["1"]],
+			]),
+		).toEqual([]);
+		expect(
+			contradictoryGroups([
+				["x", "==", "5"],
+				["x", "<", 10],
+			]),
+		).toEqual([]);
+	});
+
 	it("marks 2D filters as contradictory only when all OR groups are contradictory", () => {
 		const partiallyValid = areAllFilterGroupsContradictory([
 			[

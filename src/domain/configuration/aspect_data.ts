@@ -11,6 +11,9 @@ export interface AspectProperty {
 	 */
 	name: string;
 	title: string;
+	description?: string;
+	labels?: Record<string, string>;
+	aliases?: string[];
 	type: "uuid" | "string" | "number" | "boolean" | "object" | "array" | "date";
 	arrayType?: "string" | "number" | "uuid";
 	contentType?: string;
@@ -33,6 +36,9 @@ export interface AspectData {
 	readonly uuid: string;
 	readonly title: string;
 	readonly description?: string;
+	readonly labels?: Record<string, string>;
+	readonly aliases?: string[];
+	readonly scopeNote?: string;
 	readonly filters: NodeFilters;
 	readonly properties: AspectProperty[];
 	readonly createdTime: string;

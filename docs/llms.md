@@ -165,12 +165,16 @@ Minimal aspect file:
 }
 ```
 
-The create response contains the resolved aspect UUID. Use that UUID in node `aspects` and
-`properties` keys. `title` needs at least 3 characters; `filters` is required (`[]` when omitted)
-and, like `validationFilters`, accepts only filter arrays without `fulltext`. There is no update
-endpoint: uploading the same `uuid` again replaces the aspect. `validationList` is checked only for
-`string`, `number` and `array<string>` properties, with a strict type match (`100` is not `"100"`).
-See `nodes-and-aspects` for every validation rule.
+The create response contains the resolved aspect UUID (and an optional, non-persisted `warnings`
+array when non-blocking issues exist, such as a missing aspect `description`). Use that UUID in node
+`aspects` and `properties` keys. `title` needs at least 3 characters; `filters` is required (`[]`
+when omitted) and, like `validationFilters`, accepts only filter arrays without `fulltext`. Aspects
+and properties also accept optional vocabulary fields: `labels` (BCP 47 language tags to trimmed
+non-empty strings), `aliases` (trimmed non-empty strings, unique ignoring case and spaces), aspect
+`scopeNote`, and property `description` (trimmed non-empty strings). There is no update endpoint:
+uploading the same `uuid` again replaces the aspect. `validationList` is checked only for `string`,
+`number` and `array<string>` properties, with a strict type match (`100` is not `"100"`). See
+`nodes-and-aspects` for every validation rule.
 
 ### Attribute an aspect to a node
 

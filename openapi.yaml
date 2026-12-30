@@ -955,7 +955,7 @@ paths:
             - aspects
          summary: Create or replace an aspect
          operationId: createAspect
-         description: Upload an aspect JSON file as multipart/form-data in the `file` field. If the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Nodes that use the aspect are not re-validated. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Two properties with the same `name`, an invalid `validationRegex`, or a `defaultValue` that breaks its property's rules are rejected with 400.
+         description: Upload an aspect JSON file as multipart/form-data in the `file` field. If the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Nodes that use the aspect are not re-validated. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Two properties with the same `name`, an invalid `validationRegex`, a `defaultValue` that breaks its property's rules, invalid BCP 47 `labels` keys, empty `labels`/`aliases`/`scopeNote`/property `description` values, or duplicate `aliases` (ignoring case and spaces) are rejected with 400. Non-blocking issues (such as a missing aspect `description`) are returned in the optional `warnings` array of the 200 response and are not persisted.
          requestBody:
             required: true
             content:
@@ -968,7 +968,7 @@ paths:
                content:
                   application/json:
                      schema:
-                        $ref: "#/components/schemas/Aspect"
+                        $ref: "#/components/schemas/AspectUploadResponse"
             default:
                $ref: "#/components/responses/Error"
    "/aspects/{uuid}":
@@ -3520,6 +3520,19 @@ components:
             title:
                type: string
                description: Display label for the property
+            description:
+               type: string
+               description: Optional definition and scope of the property (trimmed, non-empty)
+            labels:
+               type: object
+               description: Optional localized labels keyed by BCP 47 language tag (trimmed, non-empty values)
+               additionalProperties:
+                  type: string
+            aliases:
+               type: array
+               description: Optional synonyms, abbreviations, or alternate names (trimmed, non-empty, unique ignoring case and spaces)
+               items:
+                  type: string
             type:
                type: string
                enum:
@@ -3592,7 +3605,20 @@ components:
                description: Display name for the aspect
             description:
                type: string
-               description: Optional description of the aspect's purpose
+               description: Optional description of the aspect's purpose (omitting it emits an upload warning)
+            labels:
+               type: object
+               description: Optional localized labels keyed by BCP 47 language tag (trimmed, non-empty values)
+               additionalProperties:
+                  type: string
+            aliases:
+               type: array
+               description: Optional synonyms, abbreviations, or alternate names (trimmed, non-empty, unique ignoring case and spaces)
+               items:
+                  type: string
+            scopeNote:
+               type: string
+               description: Optional scope note clarifying what the aspect includes and excludes (trimmed, non-empty)
             filters:
                $ref: "#/components/schemas/NodeFilters"
                description: Filters enforced whenever a node is created or updated with this aspect
@@ -3609,9 +3635,20 @@ components:
                type: string
                format: date-time
                description: When the aspect was last modified
+      AspectUploadResponse:
+         description: Saved aspect returned by upload, with optional non-persisted upload warnings.
+         allOf:
+            - $ref: "#/components/schemas/Aspect"
+            - type: object
+              properties:
+                 warnings:
+                    type: array
+                    description: Present only when the uploaded aspect triggered non-blocking warnings (never persisted)
+                    items:
+                       type: string
       CreateAspectRequest:
          type: object
-         description: Multipart upload for creating an aspect. Send a JSON file in the `file` field. If the JSON payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`.
+         description: Multipart upload for creating an aspect. Send a JSON file in the `file` field containing the `Aspect` fields (excluding `createdTime` and `modifiedTime`). If the JSON payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`.
          required:
             - file
          properties:

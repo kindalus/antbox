@@ -285,7 +285,10 @@ interface AspectData {
 	// convention, do not use it for custom aspects.
 	uuid: string;
 	title: string; // at least 3 characters
-	description?: string;
+	description?: string; // optional; omitting it emits an upload warning
+	labels?: Record<string, string>; // BCP 47 language tags -> trimmed, non-empty strings
+	aliases?: string[]; // trimmed, non-empty; unique ignoring case and spaces
+	scopeNote?: string; // trimmed, non-empty; clarifies what the aspect includes/excludes
 	properties: AspectProperty[];
 	// Required ([] when omitted on upload). Arrays only, no filter strings, no "fulltext".
 	// "@field" conditions read the node's parent folder, as in searches (also in folder, feature
@@ -299,6 +302,9 @@ interface AspectData {
 interface AspectProperty {
 	name: string; // kebab-case /^[a-z][a-z0-9-]{2,}$/; key in node.properties is "aspectUuid:name"
 	title: string; // human-readable label
+	description?: string; // trimmed, non-empty; defines the property and its scope
+	labels?: Record<string, string>; // BCP 47 language tags -> trimmed, non-empty strings
+	aliases?: string[]; // trimmed, non-empty; unique ignoring case and spaces
 	type: "uuid" | "string" | "number" | "boolean" | "object" | "array" | "date";
 	arrayType?: "string" | "number" | "uuid";
 	contentType?: string;

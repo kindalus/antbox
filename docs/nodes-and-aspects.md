@@ -191,7 +191,10 @@ it for your own aspects.
 interface AspectData {
 	uuid: string; // from the JSON "uuid" or the uploaded file name, see above
 	title: string; // at least 3 characters
-	description?: string;
+	description?: string; // optional; omitting it produces an upload warning
+	labels?: Record<string, string>; // BCP 47 language tag keys; trimmed, non-empty values
+	aliases?: string[]; // trimmed, non-empty; no duplicates ignoring case and spaces
+	scopeNote?: string; // trimmed, non-empty; clarifies what the aspect includes/excludes
 	filters: NodeFilters; // required; [] when omitted on upload
 	properties: AspectProperty[]; // [] when omitted on upload
 	createdTime: string;
@@ -213,6 +216,9 @@ values, which read the node being written, are accepted in `validationFilters` a
 interface AspectProperty {
 	name: string; // kebab-case, /^[a-z][a-z0-9-]{2,}$/
 	title: string;
+	description?: string; // trimmed, non-empty; defines the property and its scope
+	labels?: Record<string, string>; // BCP 47 language tag keys; trimmed, non-empty values
+	aliases?: string[]; // trimmed, non-empty; no duplicates ignoring case and spaces
 	type: "uuid" | "string" | "number" | "boolean" | "object" | "array" | "date";
 	arrayType?: "string" | "number" | "uuid";
 	contentType?: string;
@@ -263,8 +269,16 @@ Validation fields:
   An empty string is not a valid default for non-`string` types. A `uuid` default is checked for
   shape only, not for an existing node.
 
-Upload also rejects an aspect with two properties of the same `name`, and stores only the fields
-listed in `AspectData` and `AspectProperty` above: other keys are dropped.
+Upload also rejects an aspect with two properties of the same `name`, invalid BCP 47 keys in
+`labels` (`/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/`), empty values in `labels`, `aliases`, `scopeNote`,
+or property `description`, and duplicate `aliases` (ignoring case and spaces, e.g. `"FT"` and
+`" ft "`). Values in `labels`, `aliases`, `scopeNote`, and property `description` are trimmed when
+stored. Upload stores only the fields listed in `AspectData` and `AspectProperty` above: other keys
+are dropped.
+
+Non-blocking issues (such as uploading an aspect without a `description`, which the RAG agent relies
+on) are logged and returned in an optional `warnings` array on the upload response. `warnings` is
+never stored on the aspect record.
 
 Existing records are not repaired automatically. Stored metadata with malformed collection shapes,
 invalid aspect UUIDs or objects, or non-ISO dates may need correction before the next edit passes

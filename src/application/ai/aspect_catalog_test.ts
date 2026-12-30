@@ -3,39 +3,59 @@ import { expect } from "expect";
 import type { AspectData, AspectProperty } from "domain/configuration/aspect_data.ts";
 import { formatAspectCatalog } from "./aspect_catalog.ts";
 
-function aspect(uuid: string, title: string, properties: AspectProperty[]): AspectData {
+function aspect(
+	uuid: string,
+	title: string,
+	properties: AspectProperty[],
+	overrides: Partial<AspectData> = {},
+): AspectData {
 	return {
 		uuid,
 		title,
-		description: "Long descriptions are left out of the catalog.",
 		filters: [["mimetype", "==", "application/pdf"]],
 		properties,
 		createdTime: "2026-01-01T00:00:00.000Z",
 		modifiedTime: "2026-01-01T00:00:00.000Z",
+		...overrides,
 	};
 }
 
-const invoice = aspect("invoice", "Factura", [
+const invoice = aspect(
+	"invoice",
+	"Factura",
+	[
+		{
+			name: "status",
+			title: "Estado",
+			type: "string",
+			validationList: ["Open", "Closed"],
+			required: true,
+		},
+		{ name: "amount", title: "Amount", type: "number", validationRegex: "^\\d+$" },
+		{ name: "supplier-nif", title: "Supplier NIF", type: "string", searchable: true },
+		{ name: "lines", title: "Lines", type: "array", arrayType: "string", readonly: true },
+		{
+			name: "contract",
+			title: "Contract",
+			type: "uuid",
+			validationFilters: [["title", "==", "x"]],
+		},
+	],
 	{
-		name: "status",
-		title: "Estado",
-		type: "string",
-		validationList: ["Open", "Closed"],
-		required: true,
+		description: "Documento fiscal emitido pelo vendedor.",
+		labels: { en: "Invoice" },
+		aliases: ["FT", "fatura", "fatura comercial"],
+		scopeNote: "Não inclui facturas pró-forma nem notas de crédito.",
 	},
-	{ name: "amount", title: "Amount", type: "number", validationRegex: "^\\d+$" },
-	{ name: "supplier-nif", title: "Supplier NIF", type: "string", searchable: true },
-	{ name: "lines", title: "Lines", type: "array", arrayType: "string", readonly: true },
-	{ name: "contract", title: "Contract", type: "uuid", validationFilters: [["title", "==", "x"]] },
-]);
+);
 
 describe("formatAspectCatalog", () => {
-	it("lists each aspect with its properties, types, allowed values and required flags", () => {
+	it("lists each aspect with its vocabulary, properties, types, allowed values and required flags", () => {
 		const catalog = formatAspectCatalog([invoice]);
 		expect(catalog).toBe([
 			"## Aspect catalog",
 			'Aspects classify nodes. Select an aspect with ["aspects","contains","<uuid>"] and filter its properties as "<uuid>:<property>". Listed values are the only valid ones; use them exactly.',
-			"- invoice (Factura)",
+			"- invoice (Factura) — Documento fiscal emitido pelo vendedor. [aliases: FT, fatura, fatura comercial] [scope: Não inclui facturas pró-forma nem notas de crédito.]",
 			'  - status "Estado": string ["Open", "Closed"] (required)',
 			"  - amount: number",
 			"  - supplier-nif: string",
@@ -44,12 +64,58 @@ describe("formatAspectCatalog", () => {
 		].join("\n"));
 	});
 
-	it("leaves out descriptions, filters, regexes and other noise", () => {
-		const catalog = formatAspectCatalog([invoice]);
-		expect(catalog).not.toContain("Long descriptions");
+	it("includes property descriptions and aliases while leaving out labels, filters, regexes and readonly", () => {
+		const detailed = aspect(
+			"invoice",
+			"Factura",
+			[
+				{
+					name: "date",
+					title: "Data de emissão",
+					description: "Data impressa no documento.",
+					labels: { en: "Issue date" },
+					aliases: ["data da factura"],
+					type: "date",
+				},
+			],
+			{
+				description: "Documento fiscal.",
+				labels: { en: "Invoice" },
+				aliases: ["FT"],
+				scopeNote: "Não inclui pró-formas.",
+			},
+		);
+		const catalog = formatAspectCatalog([detailed]);
+		expect(catalog).toContain(
+			"- invoice (Factura) — Documento fiscal. [aliases: FT] [scope: Não inclui pró-formas.]",
+		);
+		expect(catalog).toContain(
+			'  - date "Data de emissão": date — Data impressa no documento. [aliases: data da factura]',
+		);
+		expect(catalog).not.toContain("Invoice");
+		expect(catalog).not.toContain("Issue date");
 		expect(catalog).not.toContain("application/pdf");
-		expect(catalog).not.toContain("^\\d+$");
-		expect(catalog).not.toContain("readonly");
+
+		const baseCatalog = formatAspectCatalog([invoice]);
+		expect(baseCatalog).not.toContain("^\\d+$");
+		expect(baseCatalog).not.toContain("readonly");
+	});
+
+	it("truncates long aspect and property descriptions to ~160 chars with an ellipsis", () => {
+		const longText = "A".repeat(220);
+		const catalog = formatAspectCatalog([
+			aspect(
+				"invoice",
+				"Factura",
+				[{ name: "date", title: "Date", type: "date", description: longText }],
+				{ description: longText },
+			),
+		]);
+		const lines = catalog.split("\n");
+		const aspectLine = lines.find((line) => line.startsWith("- invoice"));
+		const propLine = lines.find((line) => line.startsWith("  - date"));
+		expect(aspectLine).toBe(`- invoice (Factura) — ${"A".repeat(159)}…`);
+		expect(propLine).toBe(`  - date: date — ${"A".repeat(159)}…`);
 	});
 
 	it("says when there are no aspects", () => {

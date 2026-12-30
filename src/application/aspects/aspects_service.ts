@@ -6,10 +6,14 @@ import type { AuthenticationContext } from "../security/authentication_context.t
 import type { ConfigurationRepository } from "domain/configuration/configuration_repository.ts";
 import type { AspectData } from "domain/configuration/aspect_data.ts";
 import { AspectDataSchema } from "domain/configuration/aspect_schema.ts";
+import { aspectWarnings } from "domain/aspects/aspect_warnings.ts";
 import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
 import { BUILTIN_ASPECTS } from "domain/configuration/builtin_aspects.ts";
+import { Logger } from "shared/logger.ts";
 
 export interface CreateAspectData extends Omit<AspectData, "createdTime" | "modifiedTime"> {}
+
+export type AspectUploadResult = AspectData & { warnings?: string[] };
 
 /**
  * AspectsService - Manages aspects in the configuration repository
@@ -23,7 +27,7 @@ export class AspectsService {
 	async createAspect(
 		ctx: AuthenticationContext,
 		data: CreateAspectData,
-	): Promise<Either<AntboxError, AspectData>> {
+	): Promise<Either<AntboxError, AspectUploadResult>> {
 		// Check admin permission
 		if (!this.#isAdmin(ctx)) {
 			return left(new ForbiddenError("Only admins can create aspects"));
@@ -74,7 +78,7 @@ export class AspectsService {
 		ctx: AuthenticationContext,
 		uuid: string,
 		updates: Partial<Omit<AspectData, "uuid" | "createdTime">>,
-	): Promise<Either<AntboxError, AspectData>> {
+	): Promise<Either<AntboxError, AspectUploadResult>> {
 		// Check admin permission
 		if (!this.#isAdmin(ctx)) {
 			return left(new ForbiddenError("Only admins can update aspects"));
@@ -101,16 +105,35 @@ export class AspectsService {
 	}
 
 	/** Saves the schema-parsed aspect, so keys the schema does not declare are never stored. */
-	#validateAndSave(data: AspectData): Promise<Either<AntboxError, AspectData>> {
+	async #validateAndSave(data: AspectData): Promise<Either<AntboxError, AspectUploadResult>> {
 		const validation = AspectDataSchema.safeParse(data);
 		if (!validation.success) {
 			const errors = validation.error.issues.map((e) =>
 				new BadRequestError(`${e.path.join(".")}: ${e.message}`)
 			);
-			return Promise.resolve(left(ValidationError.from(...errors)));
+			return left(ValidationError.from(...errors));
 		}
 
-		return this.configRepo.save("aspects", validation.data as AspectData);
+		const savedOrErr = await this.configRepo.save("aspects", validation.data as AspectData);
+		if (savedOrErr.isLeft()) {
+			return savedOrErr;
+		}
+
+		const allOrErr = await this.configRepo.list("aspects");
+		const allAspects = allOrErr.isRight()
+			? [...BUILTIN_ASPECTS, ...allOrErr.value]
+			: [...BUILTIN_ASPECTS, savedOrErr.value];
+
+		const warnings = aspectWarnings(savedOrErr.value, allAspects);
+		for (const warning of warnings) {
+			Logger.warn(warning);
+		}
+
+		if (warnings.length > 0) {
+			return right({ ...savedOrErr.value, warnings });
+		}
+
+		return right(savedOrErr.value);
 	}
 
 	async deleteAspect(

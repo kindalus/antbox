@@ -713,6 +713,168 @@ describe("AspectsService", () => {
 			expect(errorMessage(result.value)).toContain("field");
 		});
 	});
+
+	describe("vocabulary and upload warnings", () => {
+		it("saves and retrieves all vocabulary fields on aspect and properties", async () => {
+			const repo = new InMemoryConfigurationRepository();
+			const service = new AspectsService(repo);
+
+			const created = await service.createAspect(adminCtx, {
+				uuid: "invoice",
+				title: "Factura",
+				description:
+					"Documento fiscal emitido pelo vendedor para titular uma venda e exigir o seu pagamento.",
+				labels: { en: " Invoice " },
+				aliases: ["FT", " fatura ", "fatura comercial"],
+				scopeNote: " Não inclui facturas pró-forma nem notas de crédito. ",
+				filters: [],
+				properties: [
+					{
+						name: "date",
+						title: "Data de emissão",
+						description: " Data impressa no documento. ",
+						labels: { en: " Issue date " },
+						aliases: [" data da factura "],
+						type: "date",
+					},
+				],
+			});
+
+			expect(created.isRight(), errorMessage(created.value)).toBe(true);
+			if (created.isLeft()) return;
+
+			expect(created.value.warnings).toBeUndefined();
+			expect(created.value.labels).toEqual({ en: "Invoice" });
+			expect(created.value.aliases).toEqual(["FT", "fatura", "fatura comercial"]);
+			expect(created.value.scopeNote).toBe(
+				"Não inclui facturas pró-forma nem notas de crédito.",
+			);
+			expect(created.value.properties[0].description).toBe("Data impressa no documento.");
+			expect(created.value.properties[0].labels).toEqual({ en: "Issue date" });
+			expect(created.value.properties[0].aliases).toEqual(["data da factura"]);
+
+			const fetched = await service.getAspect(adminCtx, "invoice");
+			expect(fetched.isRight()).toBe(true);
+			if (fetched.isRight()) {
+				expect(fetched.value.labels).toEqual({ en: "Invoice" });
+				expect(fetched.value.aliases).toEqual(["FT", "fatura", "fatura comercial"]);
+				expect(fetched.value.scopeNote).toBe(
+					"Não inclui facturas pró-forma nem notas de crédito.",
+				);
+				expect(fetched.value.properties[0].description).toBe("Data impressa no documento.");
+				expect(fetched.value.properties[0].labels).toEqual({ en: "Issue date" });
+				expect(fetched.value.properties[0].aliases).toEqual(["data da factura"]);
+			}
+		});
+
+		it("returns and logs a warning when aspect description is missing without persisting warnings", async () => {
+			const repo = new InMemoryConfigurationRepository();
+			const service = new AspectsService(repo);
+			const logged: unknown[][] = [];
+			const originalWarn = console.warn;
+			console.warn = (...args: unknown[]) => {
+				logged.push(args);
+			};
+
+			try {
+				const created = await service.createAspect(adminCtx, {
+					uuid: "invoice",
+					title: "Factura",
+					filters: [],
+					properties: [],
+				});
+
+				expect(created.isRight()).toBe(true);
+				if (created.isLeft()) return;
+
+				expect(created.value.warnings).toEqual([
+					"Aspect 'invoice' has no description; the RAG agent works better with one",
+				]);
+				expect(
+					logged.some((args) =>
+						args.some((arg) =>
+							typeof arg === "string" &&
+							arg.includes(
+								"Aspect 'invoice' has no description; the RAG agent works better with one",
+							)
+						)
+					),
+				).toBe(true);
+
+				const stored = await repo.get("aspects", "invoice");
+				expect(stored.isRight()).toBe(true);
+				if (stored.isRight()) {
+					expect(stored.value).not.toHaveProperty("warnings");
+				}
+
+				const fetched = await service.getAspect(adminCtx, "invoice");
+				expect(fetched.isRight()).toBe(true);
+				if (fetched.isRight()) {
+					expect(fetched.value).not.toHaveProperty("warnings");
+				}
+			} finally {
+				console.warn = originalWarn;
+			}
+		});
+
+		it("omits warnings when aspect description is provided", async () => {
+			const repo = new InMemoryConfigurationRepository();
+			const service = new AspectsService(repo);
+
+			const created = await service.createAspect(adminCtx, {
+				uuid: "invoice",
+				title: "Factura",
+				description: "Documento fiscal.",
+				filters: [],
+				properties: [],
+			});
+
+			expect(created.isRight()).toBe(true);
+			if (created.isRight()) {
+				expect(created.value).not.toHaveProperty("warnings");
+			}
+		});
+
+		it("rejects invalid vocabulary fields with descriptive messages", async () => {
+			const service = new AspectsService(new InMemoryConfigurationRepository());
+
+			const dupAlias = await service.createAspect(
+				adminCtx,
+				createAspectInput({ aliases: ["FT", " ft "] }),
+			);
+			expect(dupAlias.isLeft()).toBe(true);
+			expect(errorMessage(dupAlias.value)).toContain("aliases: duplicate alias 'ft'");
+
+			const badLabel = await service.createAspect(
+				adminCtx,
+				createAspectInput({ labels: { "português": "Factura" } }),
+			);
+			expect(badLabel.isLeft()).toBe(true);
+			expect(errorMessage(badLabel.value)).toContain(
+				"labels: 'português' is not a BCP 47 language tag",
+			);
+
+			const emptyLabel = await service.createAspect(
+				adminCtx,
+				createAspectInput({ labels: { en: "  " } }),
+			);
+			expect(emptyLabel.isLeft()).toBe(true);
+
+			const emptyScopeNote = await service.createAspect(
+				adminCtx,
+				createAspectInput({ scopeNote: "" }),
+			);
+			expect(emptyScopeNote.isLeft()).toBe(true);
+
+			const emptyPropDesc = await service.createAspect(
+				adminCtx,
+				createAspectInput({
+					properties: [{ name: "date", title: "Data", type: "date", description: "" }],
+				}),
+			);
+			expect(emptyPropDesc.isLeft()).toBe(true);
+		});
+	});
 });
 
 function errorMessage(value: unknown): string | undefined {

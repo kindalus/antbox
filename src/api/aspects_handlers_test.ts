@@ -1,6 +1,54 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
-import { parseAspectUpload } from "./aspects_handlers.ts";
+import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
+import { AspectsService } from "application/aspects/aspects_service.ts";
+import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
+import { right } from "shared/either.ts";
+import type { AntboxTenant } from "./antbox_tenant.ts";
+import { createOrReplaceHandler, getHandler, parseAspectUpload } from "./aspects_handlers.ts";
+
+function makeTenant(aspectsService: AspectsService): AntboxTenant {
+	return {
+		name: "default",
+		rootPasswd: "root",
+		symmetricKey: "secret",
+		limits: { storage: 1, tokens: 0 },
+		configurationRepository: {} as AntboxTenant["configurationRepository"],
+		nodeService: {} as AntboxTenant["nodeService"],
+		aspectsService,
+		featuresService: {} as AntboxTenant["featuresService"],
+		apiKeysService: {
+			getApiKeyBySecret: async () => right({ uuid: "admin-key", group: ADMINS_GROUP_UUID }),
+		} as unknown as AntboxTenant["apiKeysService"],
+		groupsService: {} as AntboxTenant["groupsService"],
+		usersService: {} as AntboxTenant["usersService"],
+		articleService: {} as AntboxTenant["articleService"],
+		auditLoggingService: {} as AntboxTenant["auditLoggingService"],
+		workflowsService: {} as AntboxTenant["workflowsService"],
+		workflowInstancesService: {} as AntboxTenant["workflowInstancesService"],
+		agentsService: {} as AntboxTenant["agentsService"],
+		notificationsService: {} as AntboxTenant["notificationsService"],
+		userPreferencesService: {} as AntboxTenant["userPreferencesService"],
+		externalLoginService: {} as AntboxTenant["externalLoginService"],
+		metricsService: {} as AntboxTenant["metricsService"],
+		featuresEngine: {} as AntboxTenant["featuresEngine"],
+		agentsEngine: {} as AntboxTenant["agentsEngine"],
+		workflowInstancesEngine: {} as AntboxTenant["workflowInstancesEngine"],
+	};
+}
+
+function uploadRequest(payload: Record<string, unknown>, filename = "aspect.json"): Request {
+	const formData = new FormData();
+	formData.set(
+		"file",
+		new File([JSON.stringify(payload)], filename, { type: "application/json" }),
+	);
+	return new Request("http://localhost/v2/aspects/-/upload", {
+		method: "POST",
+		headers: { Authorization: "ApiKey admin-secret" },
+		body: formData,
+	});
+}
 
 describe("aspects_handlers", () => {
 	describe("parseAspectUpload", () => {
@@ -86,6 +134,147 @@ describe("aspects_handlers", () => {
 			}
 
 			expect(result.value.message).toContain("{ file }");
+		});
+
+		it("forwards vocabulary fields on aspect and properties", async () => {
+			const req = uploadRequest({
+				uuid: "invoice",
+				title: "Factura",
+				description: "Documento fiscal.",
+				labels: { en: "Invoice" },
+				aliases: ["FT", "fatura"],
+				scopeNote: "Não inclui pró-formas.",
+				filters: [],
+				properties: [
+					{
+						name: "date",
+						title: "Data de emissão",
+						description: "Data impressa no documento.",
+						labels: { en: "Issue date" },
+						aliases: ["data da factura"],
+						type: "date",
+					},
+				],
+			});
+
+			const result = await parseAspectUpload(req);
+
+			expect(result.isRight()).toBe(true);
+			if (!result.isRight()) return;
+
+			expect(result.value.labels).toEqual({ en: "Invoice" });
+			expect(result.value.aliases).toEqual(["FT", "fatura"]);
+			expect(result.value.scopeNote).toBe("Não inclui pró-formas.");
+			expect(result.value.properties[0].description).toBe("Data impressa no documento.");
+			expect(result.value.properties[0].labels).toEqual({ en: "Issue date" });
+			expect(result.value.properties[0].aliases).toEqual(["data da factura"]);
+		});
+	});
+
+	describe("HTTP upload and get round-trip", () => {
+		it("preserves all vocabulary fields through upload and GET without warnings when description is present", async () => {
+			const tenant = makeTenant(new AspectsService(new InMemoryConfigurationRepository()));
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+
+			const payload = {
+				uuid: "invoice",
+				title: "Factura",
+				description:
+					"Documento fiscal emitido pelo vendedor para titular uma venda e exigir o seu pagamento.",
+				labels: { en: "Invoice" },
+				aliases: ["FT", "fatura", "fatura comercial"],
+				scopeNote: "Não inclui facturas pró-forma nem notas de crédito.",
+				filters: [],
+				properties: [
+					{
+						name: "date",
+						title: "Data de emissão",
+						description:
+							"Data impressa no documento. Não é a data de recepção nem a de lançamento.",
+						labels: { en: "Issue date" },
+						aliases: ["data da factura"],
+						type: "date",
+					},
+				],
+			};
+
+			const uploadRes = await upload(uploadRequest(payload, "invoice.json"));
+			expect(uploadRes.status).toBe(200);
+			const uploadedBody = await uploadRes.json() as Record<string, unknown>;
+			expect(uploadedBody.warnings).toBeUndefined();
+			expect(uploadedBody.labels).toEqual({ en: "Invoice" });
+			expect(uploadedBody.aliases).toEqual(["FT", "fatura", "fatura comercial"]);
+			expect(uploadedBody.scopeNote).toBe(
+				"Não inclui facturas pró-forma nem notas de crédito.",
+			);
+
+			const getRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(getRes.status).toBe(200);
+			const fetchedBody = await getRes.json() as Record<string, unknown>;
+			expect(fetchedBody.warnings).toBeUndefined();
+			expect(fetchedBody.labels).toEqual({ en: "Invoice" });
+			expect(fetchedBody.aliases).toEqual(["FT", "fatura", "fatura comercial"]);
+			expect(fetchedBody.scopeNote).toBe(
+				"Não inclui facturas pró-forma nem notas de crédito.",
+			);
+			expect(fetchedBody.properties).toEqual(payload.properties);
+		});
+
+		it("returns warnings in the upload response when description is missing and omits them on GET", async () => {
+			const tenant = makeTenant(new AspectsService(new InMemoryConfigurationRepository()));
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+
+			const uploadRes = await upload(
+				uploadRequest({
+					uuid: "invoice",
+					title: "Factura",
+					filters: [],
+					properties: [],
+				}),
+			);
+			expect(uploadRes.status).toBe(200);
+			const uploadedBody = await uploadRes.json() as Record<string, unknown>;
+			expect(uploadedBody.warnings).toEqual([
+				"Aspect 'invoice' has no description; the RAG agent works better with one",
+			]);
+
+			const getRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(getRes.status).toBe(200);
+			const fetchedBody = await getRes.json() as Record<string, unknown>;
+			expect(fetchedBody).not.toHaveProperty("warnings");
+		});
+
+		it("returns 400 when vocabulary validation fails", async () => {
+			const tenant = makeTenant(new AspectsService(new InMemoryConfigurationRepository()));
+			const upload = createOrReplaceHandler([tenant]);
+
+			const res = await upload(
+				uploadRequest({
+					uuid: "invoice",
+					title: "Factura",
+					aliases: ["FT", " ft "],
+					filters: [],
+					properties: [],
+				}),
+			);
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("aliases: duplicate alias 'ft'");
 		});
 	});
 });

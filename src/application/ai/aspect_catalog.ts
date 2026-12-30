@@ -2,6 +2,8 @@ import type { AspectData, AspectProperty } from "domain/configuration/aspect_dat
 
 /** Values of one validationList shown before the rest is summarised. */
 const MAX_LIST_VALUES = 30;
+/** Maximum length of a description or scopeNote entry in the catalog. */
+const MAX_DESCRIPTION_CHARS = 160;
 /** The catalog stops adding aspects past this size, about 3000 tokens. */
 const MAX_CATALOG_CHARS = 12_000;
 
@@ -11,9 +13,9 @@ const HEADER = [
 ].join("\n");
 
 /**
- * A compact description of the aspects for a system prompt: `uuid (title)` followed by one line
- * per property, `name "title": type<arrayType> [allowed values] (required)`. The title is shown
- * only when it says more than the name.
+ * A compact description of the aspects for a system prompt: `uuid (title) — description [aliases: …] [scope: …]`
+ * followed by one line per property, `name "title": type<arrayType> [allowed values] (required) — description [aliases: …]`.
+ * The title is shown only when it says more than the name.
  */
 export function formatAspectCatalog(aspects: readonly AspectData[]): string {
 	if (aspects.length === 0) return `${HEADER}\nNo aspects are defined.`;
@@ -33,9 +35,16 @@ export function formatAspectCatalog(aspects: readonly AspectData[]): string {
 }
 
 function formatAspect(aspect: AspectData): string {
-	const head = `- ${aspect.uuid}${
-		aspect.title && aspect.title !== aspect.uuid ? ` (${aspect.title})` : ""
-	}`;
+	const parts = [
+		`- ${aspect.uuid}${aspect.title && aspect.title !== aspect.uuid ? ` (${aspect.title})` : ""}`,
+	];
+	const description = truncateText(aspect.description);
+	if (description) parts.push(`— ${description}`);
+	if (aspect.aliases?.length) parts.push(`[aliases: ${aspect.aliases.join(", ")}]`);
+	const scopeNote = truncateText(aspect.scopeNote);
+	if (scopeNote) parts.push(`[scope: ${scopeNote}]`);
+
+	const head = parts.join(" ");
 	return [head, ...aspect.properties.map((property) => `  - ${formatProperty(property)}`)]
 		.join("\n");
 }
@@ -49,7 +58,18 @@ function formatProperty(property: AspectProperty): string {
 		? ` ${formatValues(property.validationList)}`
 		: "";
 	const required = property.required ? " (required)" : "";
-	return `${property.name}${title}: ${type}${values}${required}`;
+	const description = truncateText(property.description);
+	const descPart = description ? ` — ${description}` : "";
+	const aliasesPart = property.aliases?.length ? ` [aliases: ${property.aliases.join(", ")}]` : "";
+	return `${property.name}${title}: ${type}${values}${required}${descPart}${aliasesPart}`;
+}
+
+function truncateText(text: string | undefined): string | undefined {
+	if (!text) return undefined;
+	const normalized = text.trim().replace(/\s+/g, " ");
+	if (normalized.length === 0) return undefined;
+	if (normalized.length <= MAX_DESCRIPTION_CHARS) return normalized;
+	return `${normalized.slice(0, MAX_DESCRIPTION_CHARS - 1).trimEnd()}…`;
 }
 
 function formatValues(values: readonly (string | number)[]): string {

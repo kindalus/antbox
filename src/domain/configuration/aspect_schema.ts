@@ -19,6 +19,61 @@ const AspectFiltersSchema = NodeFiltersSchema.refine((filters) => !hasSelfRefere
 	message: SELF_REFERENCE_FILTER_ERROR,
 });
 
+const BCP47_LANGUAGE_TAG_REGEX = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
+
+const NonEmptyTrimmedStringSchema = z.string().trim().min(1, "Value cannot be empty");
+
+const LabelsSchema = z.record(z.string(), z.string()).superRefine((labels, ctx) => {
+	for (const [lang, value] of Object.entries(labels)) {
+		if (!BCP47_LANGUAGE_TAG_REGEX.test(lang)) {
+			ctx.addIssue({
+				code: "custom",
+				message: `'${lang}' is not a BCP 47 language tag`,
+			});
+		}
+
+		if (value.trim().length === 0) {
+			ctx.addIssue({
+				code: "custom",
+				path: [lang],
+				message: "Value cannot be empty",
+			});
+		}
+	}
+}).transform((labels) =>
+	Object.fromEntries(Object.entries(labels).map(([lang, value]) => [lang, value.trim()]))
+);
+
+const AliasesSchema = z.array(z.string()).superRefine((aliases, ctx) => {
+	const seen = new Set<string>();
+	const reportedDuplicates = new Set<string>();
+
+	for (const [index, raw] of aliases.entries()) {
+		const trimmed = raw.trim();
+		if (trimmed.length === 0) {
+			ctx.addIssue({
+				code: "custom",
+				path: [index],
+				message: "Value cannot be empty",
+			});
+			continue;
+		}
+
+		const normalized = trimmed.replace(/\s+/g, " ").toLowerCase();
+		if (seen.has(normalized)) {
+			if (!reportedDuplicates.has(normalized)) {
+				reportedDuplicates.add(normalized);
+				ctx.addIssue({
+					code: "custom",
+					message: `duplicate alias '${normalized}'`,
+				});
+			}
+		} else {
+			seen.add(normalized);
+		}
+	}
+}).transform((aliases) => aliases.map((alias) => alias.trim()));
+
 const AspectValidationListValueSchema = z.union([z.string(), z.number()]);
 // Schema for AspectProperty
 const AspectPropertySchema = z.object({
@@ -27,6 +82,9 @@ const AspectPropertySchema = z.object({
 		"Property name must be kebab-case (min 3 chars)",
 	),
 	title: z.string().min(1, "Property title is required"),
+	description: NonEmptyTrimmedStringSchema.optional(),
+	labels: LabelsSchema.optional(),
+	aliases: AliasesSchema.optional(),
 	type: z.enum(["uuid", "string", "number", "boolean", "object", "array", "date"]),
 	arrayType: z.enum(["string", "number", "uuid"]).optional(),
 	contentType: z.string().optional(),
@@ -89,6 +147,9 @@ export const AspectDataSchema = z.object({
 	),
 	title: z.string().min(3, "Aspect title must be at least 3 characters"),
 	description: z.string().optional(),
+	labels: LabelsSchema.optional(),
+	aliases: AliasesSchema.optional(),
+	scopeNote: NonEmptyTrimmedStringSchema.optional(),
 	filters: AspectFiltersSchema,
 	properties: AspectPropertiesSchema,
 	createdTime: z.string(),

@@ -1,0 +1,434 @@
+import { describe, it } from "bdd";
+import { expect } from "expect";
+import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
+import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
+import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
+import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
+import { AspectsService, type CreateAspectData } from "application/aspects/aspects_service.ts";
+import type { AuthenticationContext } from "application/security/authentication_context.ts";
+import { Nodes } from "domain/nodes/nodes.ts";
+import { NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
+import { Groups } from "domain/users_groups/groups.ts";
+import { Users } from "domain/users_groups/users.ts";
+import { BadRequestError } from "shared/antbox_error.ts";
+import { NodeService } from "./node_service.ts";
+
+const adminCtx: AuthenticationContext = {
+	tenant: "test",
+	mode: "Direct",
+	principal: { email: "admin@test.com", groups: [Groups.ADMINS_GROUP_UUID] },
+};
+
+async function setup(aspects: CreateAspectData[]) {
+	const configRepo = new InMemoryConfigurationRepository();
+	const repository = new InMemoryNodeRepository();
+	const bus = new InMemoryEventBus();
+	const aspectsService = new AspectsService(configRepo);
+	const nodeService = new NodeService({
+		configRepo,
+		repository,
+		storage: new InMemoryStorageProvider(),
+		bus,
+	});
+
+	for (const aspect of aspects) {
+		const res = await aspectsService.createAspect(adminCtx, aspect);
+		if (res.isLeft()) throw res.value;
+	}
+
+	const rootChild = (await nodeService.create(adminCtx, {
+		title: "Workspace",
+		parent: Nodes.ROOT_FOLDER_UUID,
+		mimetype: Nodes.FOLDER_MIMETYPE,
+	})).right;
+
+	return { configRepo, repository, bus, nodeService, folderUuid: rootChild.uuid };
+}
+
+describe("NodeService.delete referential integrity (onDelete)", () => {
+	it("rejects delete by default (implicit restrict) and formats the referencing nodes", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{ uuid: "process", title: "Processo", description: "Proc", filters: [], properties: [] },
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{ name: "process", title: "Processo", type: "uuid", target: "process" },
+				],
+			},
+		]);
+
+		const proc = (await nodeService.create(adminCtx, {
+			title: "Proc 2026",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["process"],
+		})).right;
+
+		for (let i = 1; i <= 5; i++) {
+			const inv = await nodeService.create(adminCtx, {
+				title: `FT 2026/${i}`,
+				parent: folderUuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["invoice"],
+				properties: { "invoice:process": proc.uuid },
+			});
+			if (inv.isLeft()) throw inv.value;
+		}
+
+		const del = await nodeService.delete(adminCtx, proc.uuid);
+		expect(del.isLeft()).toBe(true);
+		expect(del.value).toBeInstanceOf(BadRequestError);
+		expect((del.value as BadRequestError).message).toContain(
+			"Cannot delete 'Proc 2026': referenced by invoice:process in ",
+		);
+		expect((del.value as BadRequestError).message).toContain("(and 2 more)");
+
+		// Node still exists
+		expect((await nodeService.get(adminCtx, proc.uuid)).isRight()).toBe(true);
+	});
+
+	it("rejects delete on explicit onDelete: restrict", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{ name: "ref", title: "Ref", type: "uuid", onDelete: "restrict" },
+				],
+			},
+		]);
+
+		const target = (await nodeService.create(adminCtx, {
+			title: "Target",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		const inv = (await nodeService.create(adminCtx, {
+			title: "FT 1",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:ref": target.uuid },
+		})).right;
+
+		const del = await nodeService.delete(adminCtx, target.uuid);
+		expect(del.isLeft()).toBe(true);
+		expect((del.value as BadRequestError).message).toBe(
+			"Cannot delete 'Target': referenced by invoice:ref in 'FT 1'",
+		);
+		expect((await nodeService.get(adminCtx, inv.uuid)).isRight()).toBe(true);
+	});
+
+	it("unsets a single uuid reference and publishes NodeUpdatedEvent as root", async () => {
+		const { nodeService, bus, folderUuid } = await setup([
+			{ uuid: "process", title: "Processo", description: "Proc", filters: [], properties: [] },
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{
+						name: "process",
+						title: "Processo",
+						type: "uuid",
+						target: "process",
+						onDelete: "unset",
+					},
+				],
+			},
+		]);
+
+		const events: NodeUpdatedEvent[] = [];
+		bus.subscribe(NodeUpdatedEvent.EVENT_ID, {
+			handle: (evt) => {
+				events.push(evt as NodeUpdatedEvent);
+			},
+		});
+
+		const proc = (await nodeService.create(adminCtx, {
+			title: "Proc 1",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["process"],
+		})).right;
+
+		const inv = (await nodeService.create(adminCtx, {
+			title: "FT 1",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:process": proc.uuid },
+		})).right;
+
+		const del = await nodeService.delete(adminCtx, proc.uuid);
+		expect(del.isRight(), del.isLeft() ? del.value.message : undefined).toBe(true);
+
+		const updatedInv = (await nodeService.get(adminCtx, inv.uuid)).right;
+		expect(updatedInv.properties).toEqual({});
+
+		expect(events.length).toBe(1);
+		expect(events[0].userEmail).toBe(Users.ROOT_USER_EMAIL);
+		expect(events[0].payload.uuid).toBe(inv.uuid);
+		expect(events[0].payload.oldValues.properties).toEqual({ "invoice:process": proc.uuid });
+		expect(events[0].payload.newValues.properties).toEqual({});
+	});
+
+	it("removes only the deleted uuid from a uuid[] property with onDelete: unset", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "bundle",
+				title: "Bundle",
+				description: "Bundle",
+				filters: [],
+				properties: [
+					{
+						name: "items",
+						title: "Items",
+						type: "array",
+						arrayType: "uuid",
+						onDelete: "unset",
+					},
+				],
+			},
+		]);
+
+		const a = (await nodeService.create(adminCtx, {
+			title: "Item A",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		const b = (await nodeService.create(adminCtx, {
+			title: "Item B",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		const bundle = (await nodeService.create(adminCtx, {
+			title: "Bundle 1",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["bundle"],
+			properties: { "bundle:items": [a.uuid, b.uuid] },
+		})).right;
+
+		expect((await nodeService.delete(adminCtx, a.uuid)).isRight()).toBe(true);
+		expect((await nodeService.get(adminCtx, bundle.uuid)).right.properties).toEqual({
+			"bundle:items": [b.uuid],
+		});
+
+		// Deleting the last item removes the property completely (no [] stored)
+		expect((await nodeService.delete(adminCtx, b.uuid)).isRight()).toBe(true);
+		expect((await nodeService.get(adminCtx, bundle.uuid)).right.properties).toEqual({});
+	});
+
+	it("rejects unset when the referencing property is required", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{
+						name: "process",
+						title: "Processo",
+						type: "uuid",
+						required: true,
+						onDelete: "unset",
+					},
+				],
+			},
+		]);
+
+		const proc = (await nodeService.create(adminCtx, {
+			title: "Proc Req",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		await nodeService.create(adminCtx, {
+			title: "FT Req",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:process": proc.uuid },
+		});
+
+		const del = await nodeService.delete(adminCtx, proc.uuid);
+		expect(del.isLeft()).toBe(true);
+		expect((del.value as BadRequestError).message).toContain("property is required");
+		expect((await nodeService.get(adminCtx, proc.uuid)).isRight()).toBe(true);
+	});
+
+	it("rejects unset when removing the uuid leaves an array below minItems", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "bundle",
+				title: "Bundle",
+				description: "Bundle",
+				filters: [],
+				properties: [
+					{
+						name: "items",
+						title: "Items",
+						type: "array",
+						arrayType: "uuid",
+						minItems: 2,
+						onDelete: "unset",
+					},
+				],
+			},
+		]);
+
+		const a = (await nodeService.create(adminCtx, {
+			title: "Item A",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		const b = (await nodeService.create(adminCtx, {
+			title: "Item B",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		await nodeService.create(adminCtx, {
+			title: "Bundle Min",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["bundle"],
+			properties: { "bundle:items": [a.uuid, b.uuid] },
+		});
+
+		const del = await nodeService.delete(adminCtx, a.uuid);
+		expect(del.isLeft()).toBe(true);
+		expect((del.value as BadRequestError).message).toContain("fewer than 2 items");
+		expect((await nodeService.get(adminCtx, a.uuid)).isRight()).toBe(true);
+	});
+
+	it("deletes a folder with internal restrict references, but rejects if an external node references a child", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "link",
+				title: "Link",
+				description: "Link",
+				filters: [],
+				properties: [{ name: "ref", title: "Ref", type: "uuid", onDelete: "restrict" }],
+			},
+		]);
+
+		const sub = (await nodeService.create(adminCtx, {
+			title: "Subfolder",
+			parent: folderUuid,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		})).right;
+
+		const childA = (await nodeService.create(adminCtx, {
+			title: "Child A",
+			parent: sub.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		await nodeService.create(adminCtx, {
+			title: "Child B",
+			parent: sub.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["link"],
+			properties: { "link:ref": childA.uuid },
+		});
+
+		// External node referencing childA blocks deleting the whole folder before anything is deleted
+		const external = (await nodeService.create(adminCtx, {
+			title: "External",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["link"],
+			properties: { "link:ref": childA.uuid },
+		})).right;
+
+		const blocked = await nodeService.delete(adminCtx, sub.uuid);
+		expect(blocked.isLeft()).toBe(true);
+		expect((await nodeService.get(adminCtx, sub.uuid)).isRight()).toBe(true);
+		expect((await nodeService.get(adminCtx, childA.uuid)).isRight()).toBe(true);
+
+		// Once external node is gone, folder with internal Child B -> Child A reference deletes cleanly
+		expect((await nodeService.delete(adminCtx, external.uuid)).isRight()).toBe(true);
+		const deleted = await nodeService.delete(adminCtx, sub.uuid);
+		expect(deleted.isRight(), deleted.isLeft() ? deleted.value.message : undefined).toBe(true);
+		expect((await nodeService.get(adminCtx, sub.uuid)).isLeft()).toBe(true);
+	});
+
+	it("cleans unset references on locked nodes as system without checking lock or permissions", async () => {
+		const { nodeService, bus, folderUuid } = await setup([
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [{ name: "ref", title: "Ref", type: "uuid", onDelete: "unset" }],
+			},
+		]);
+
+		const target = (await nodeService.create(adminCtx, {
+			title: "Target",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		const lockedInv = (await nodeService.create(adminCtx, {
+			title: "Locked FT",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			aspects: ["invoice"],
+			properties: { "invoice:ref": target.uuid },
+		})).right;
+
+		expect((await nodeService.lock(adminCtx, lockedInv.uuid)).isRight()).toBe(true);
+
+		const events: NodeUpdatedEvent[] = [];
+		bus.subscribe(NodeUpdatedEvent.EVENT_ID, {
+			handle: (evt) => {
+				events.push(evt as NodeUpdatedEvent);
+			},
+		});
+
+		const del = await nodeService.delete(adminCtx, target.uuid);
+		expect(del.isRight(), del.isLeft() ? del.value.message : undefined).toBe(true);
+
+		const fetched = (await nodeService.get(adminCtx, lockedInv.uuid)).right;
+		expect(fetched.locked).toBe(true);
+		expect(fetched.properties).toEqual({});
+		expect(events.length).toBe(1);
+		expect(events[0].userEmail).toBe(Users.ROOT_USER_EMAIL);
+	});
+
+	it("deletes unreferenced nodes normally", async () => {
+		const { nodeService, folderUuid } = await setup([
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{ name: "process", title: "Processo", type: "uuid", target: "process" },
+				],
+			},
+		]);
+
+		const node = (await nodeService.create(adminCtx, {
+			title: "Standalone",
+			parent: folderUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+
+		const del = await nodeService.delete(adminCtx, node.uuid);
+		expect(del.isRight()).toBe(true);
+		expect((await nodeService.get(adminCtx, node.uuid)).isLeft()).toBe(true);
+	});
+});

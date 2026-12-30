@@ -677,6 +677,73 @@ describe("Aspects", () => {
 		});
 	});
 
+	describe("empty arrays and minItems / maxItems", () => {
+		it("treats [] as empty for array properties only", () => {
+			const arrayProp: AspectProperty = {
+				name: "items",
+				title: "Items",
+				type: "array",
+				arrayType: "string",
+			};
+			const objectProp: AspectProperty = { name: "data", title: "Data", type: "object" };
+
+			expect(Aspects.isEmptyValue(arrayProp, [])).toBe(true);
+			expect(Aspects.isEmptyValue(arrayProp, ["a"])).toBe(false);
+			expect(Aspects.isEmptyValue(objectProp, [])).toBe(false);
+		});
+
+		it("rejects [] on a required array property with PropertyRequiredError", () => {
+			const property: AspectProperty = {
+				name: "items",
+				title: "Items",
+				type: "array",
+				arrayType: "string",
+				required: true,
+			};
+			const aspect = createMockAspectData([property]);
+			const node = createMockAspectableNode({ [Aspects.propertyName(aspect, property)]: [] });
+
+			const result = Aspects.specificationFrom(aspect).isSatisfiedBy(node);
+			expect(result.isLeft()).toBe(true);
+			expect((result.value as ValidationError).has("PropertyRequiredError")).toBe(true);
+		});
+
+		it("enforces minItems and maxItems on non-empty arrays", () => {
+			const property: AspectProperty = {
+				name: "items",
+				title: "Items",
+				type: "array",
+				arrayType: "string",
+				minItems: 2,
+				maxItems: 3,
+			};
+			const aspect = createMockAspectData([property]);
+			const spec = Aspects.specificationFrom(aspect);
+			const check = (value: unknown) =>
+				spec.isSatisfiedBy(
+					createMockAspectableNode({ [Aspects.propertyName(aspect, property)]: value }),
+				);
+
+			// Optional array with minItems accepts missing / empty values
+			expect(check(undefined).isRight()).toBe(true);
+			expect(check([]).isRight()).toBe(true);
+
+			// Below minItems
+			const tooFew = check(["a"]);
+			expect(tooFew.isLeft()).toBe(true);
+			expect((tooFew.value as ValidationError).has("PropertyMinItemsError")).toBe(true);
+
+			// Within bounds
+			expect(check(["a", "b"]).isRight()).toBe(true);
+			expect(check(["a", "b", "c"]).isRight()).toBe(true);
+
+			// Above maxItems
+			const tooMany = check(["a", "b", "c", "d"]);
+			expect(tooMany.isLeft()).toBe(true);
+			expect((tooMany.value as ValidationError).has("PropertyMaxItemsError")).toBe(true);
+		});
+	});
+
 	describe("class behavior", () => {
 		it("should not be instantiable", () => {
 			// The constructor is private, so this should cause a TypeScript error

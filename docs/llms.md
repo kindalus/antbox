@@ -199,12 +199,17 @@ Critical rules:
 - on update, supplied properties are merged into the stored ones; `null` removes a key or resets
   it to its `defaultValue`
 - in a non-string property (number, boolean, date, uuid, array, object), `""` means no value, like
-  `null`; in a string property `""` is kept
+  `null`; in an `array` property, `[]` also means no value (fails `required` and is omitted on
+  write); in a string property `""` is kept
 - readonly aspect properties are write-once: settable on create or on any update while nothing is
   stored; once a value is stored, later updates silently keep it
-- aspect upload rejects an invalid `validationRegex`, a `defaultValue` that breaks the property's
-  own rules, and duplicate property names; unknown keys are dropped
-- uuid/uuid[] aspect properties are existence-validated against nodes
+- aspect upload rejects an invalid `validationRegex`, `validationList` values failing
+  `validationRegex`, a `defaultValue` that breaks the property's own rules, invalid
+  `target`/`minItems`/`maxItems`/`onDelete` rules, contradictory `filters`, and duplicate property
+  names; unknown keys are dropped; unknown `target` aspects emit a warning
+- uuid/uuid[] aspect properties are existence-validated against nodes, enforce `target` aspects
+  when set, and enforce `onDelete` (`"restrict"` by default, or `"unset"` which clears references as
+  system unless `required` or below `minItems`) when a referenced node is deleted
 
 ## 6. Features: Generation with Action/Extension/AI Tool Focus
 

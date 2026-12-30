@@ -276,5 +276,67 @@ describe("aspects_handlers", () => {
 			expect(res.status).toBe(400);
 			expect(await res.text()).toContain("aliases: duplicate alias 'ft'");
 		});
+
+		it("persists relation fields and returns warning for unknown target aspect", async () => {
+			const tenant = makeTenant(new AspectsService(new InMemoryConfigurationRepository()));
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+
+			const uploadRes = await upload(
+				uploadRequest({
+					uuid: "invoice",
+					title: "Factura",
+					description: "Documento fiscal.",
+					filters: [],
+					properties: [
+						{
+							name: "process",
+							title: "Processo",
+							type: "uuid",
+							target: "proces",
+							onDelete: "unset",
+						},
+						{
+							name: "documents",
+							title: "Documentos",
+							type: "array",
+							arrayType: "uuid",
+							target: ["invoice", "receipt"],
+							minItems: 1,
+							maxItems: 5,
+							onDelete: "restrict",
+						},
+					],
+				}),
+			);
+
+			expect(uploadRes.status).toBe(200);
+			const uploadedBody = await uploadRes.json() as Record<string, unknown>;
+			expect(uploadedBody.warnings).toEqual([
+				"Property 'invoice:process' targets unknown aspect 'proces'",
+				"Property 'invoice:documents' targets unknown aspect 'receipt'",
+			]);
+
+			const getRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(getRes.status).toBe(200);
+			const fetchedBody = await getRes.json() as {
+				warnings?: string[];
+				properties: Array<Record<string, unknown>>;
+			};
+			expect(fetchedBody.warnings).toBeUndefined();
+			expect(fetchedBody.properties[0].target).toBe("proces");
+			expect(fetchedBody.properties[0].onDelete).toBe("unset");
+			expect(fetchedBody.properties[1].target).toEqual(["invoice", "receipt"]);
+			expect(fetchedBody.properties[1].minItems).toBe(1);
+			expect(fetchedBody.properties[1].maxItems).toBe(5);
+			expect(fetchedBody.properties[1].onDelete).toBe("restrict");
+		});
 	});
 });

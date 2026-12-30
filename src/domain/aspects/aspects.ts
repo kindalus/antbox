@@ -9,6 +9,8 @@ import { z } from "zod";
 import {
 	PropertyDoesNotMatchRegexError,
 	PropertyInvalidRegexError,
+	PropertyMaxItemsError,
+	PropertyMinItemsError,
 	PropertyNotInListError,
 	PropertyRequiredError,
 	PropertyTypeError,
@@ -37,13 +39,15 @@ export class Aspects {
 	}
 
 	/**
-	 * Checks one value against the property's type, `validationList` and `validationRegex`, the rules
-	 * shared by node values and `defaultValue`. Missing values (`undefined`, `null`, `""`) pass;
-	 * `required` and uuid references are checked elsewhere.
+	 * Checks one value against the property's type, array bounds, `validationList` and
+	 * `validationRegex`, the rules shared by node values and `defaultValue`. Missing values
+	 * (`undefined`, `null`, `""`, and `[]` for arrays) pass; `required` and uuid references are
+	 * checked elsewhere.
 	 */
 	static validateValue(property: AspectProperty, value: unknown): Either<ValidationError, true> {
 		const errors = [
 			Aspects.#checkType(property, value),
+			Aspects.#checkArrayBounds(property, value),
 			Aspects.#checkValidationList(property, value),
 			Aspects.#checkValidationRegex(property, value),
 		].filter((error): error is AntboxError => error !== undefined);
@@ -52,11 +56,13 @@ export class Aspects {
 	}
 
 	/**
-	 * True when the value means "no value" for the property: `undefined`, `null`, or an empty string
-	 * in a property whose type is not `string`.
+	 * True when the value means "no value" for the property: `undefined`, `null`, an empty string
+	 * in a property whose type is not `string`, or an empty array `[]` in an `array` property.
 	 */
 	static isEmptyValue(property: AspectProperty, value: unknown): boolean {
-		return value === undefined || value === null || (value === "" && property.type !== "string");
+		return value === undefined || value === null ||
+			(value === "" && property.type !== "string") ||
+			(property.type === "array" && Array.isArray(value) && value.length === 0);
 	}
 
 	/** The reason a `validationRegex` does not compile as a JavaScript RegExp, if it does not. */
@@ -76,7 +82,7 @@ export class Aspects {
 		const name = Aspects.propertyName(aspect, property);
 		return specificationFn((n) => {
 			const value = n.properties[name];
-			if (property.required && Aspects.#isMissingValue(value)) {
+			if (property.required && Aspects.#isMissingValue(property, value)) {
 				return left(ValidationError.from(new PropertyRequiredError(property.title)));
 			}
 
@@ -85,7 +91,7 @@ export class Aspects {
 	}
 
 	static #checkType(property: AspectProperty, value: unknown): AntboxError | undefined {
-		if (Aspects.#isMissingValue(value)) {
+		if (Aspects.#isMissingValue(property, value)) {
 			return undefined;
 		}
 
@@ -127,10 +133,26 @@ export class Aspects {
 			: undefined;
 	}
 
+	static #checkArrayBounds(property: AspectProperty, value: unknown): AntboxError | undefined {
+		if (property.type !== "array" || !Array.isArray(value) || value.length === 0) {
+			return undefined;
+		}
+
+		if (property.minItems !== undefined && value.length < property.minItems) {
+			return new PropertyMinItemsError(property.title, property.minItems, value.length);
+		}
+
+		if (property.maxItems !== undefined && value.length > property.maxItems) {
+			return new PropertyMaxItemsError(property.title, property.maxItems, value.length);
+		}
+
+		return undefined;
+	}
+
 	static #checkValidationList(property: AspectProperty, value: unknown): AntboxError | undefined {
 		if (
 			!property.validationList || !Aspects.#supportsValidationList(property) ||
-			Aspects.#isMissingValue(value)
+			Aspects.#isMissingValue(property, value)
 		) {
 			return undefined;
 		}
@@ -154,7 +176,7 @@ export class Aspects {
 			!property.validationRegex ||
 			!(property.type === "string" ||
 				(property.type === "array" && property.arrayType === "string")) ||
-			Aspects.#isMissingValue(value)
+			Aspects.#isMissingValue(property, value)
 		) {
 			return undefined;
 		}
@@ -182,8 +204,9 @@ export class Aspects {
 			(property.type === "array" && property.arrayType === "string");
 	}
 
-	static #isMissingValue(value: unknown): boolean {
-		return value === undefined || value === null || value === "";
+	static #isMissingValue(property: AspectProperty, value: unknown): boolean {
+		return value === undefined || value === null || value === "" ||
+			(property.type === "array" && Array.isArray(value) && value.length === 0);
 	}
 
 	private constructor() {}

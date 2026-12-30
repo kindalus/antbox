@@ -51,6 +51,11 @@ import { NodeLookup } from "./node_lookup.ts";
 import { ParentFolderUpdateHandler } from "./parent_folder_update_handler.ts";
 import { filtersSatisfiedBy } from "./parent_filters.ts";
 import { calculateNodeUpdateChanges } from "./node_update_changes.ts";
+import {
+	applyUnsetReferences,
+	type NodeUnsetPlan,
+	prepareDeleteReferences,
+} from "./node_references.ts";
 import { exportAllFiles } from "./node_export_all.ts";
 import { embeddingMarkdownBody, toEmbeddingMarkdown } from "./node_markdown.ts";
 import { Logger } from "shared/logger.ts";
@@ -344,6 +349,14 @@ export class NodeService {
 		ctx: AuthenticationContext,
 		uuid: string,
 	): Promise<Either<AntboxError, void>> {
+		return this.#delete(ctx, uuid, true);
+	}
+
+	async #delete(
+		ctx: AuthenticationContext,
+		uuid: string,
+		checkReferences: boolean,
+	): Promise<Either<AntboxError, void>> {
 		const nodeOrErr = await this.nodeLookup.getStored(uuid);
 		if (nodeOrErr.isLeft()) {
 			return left(nodeOrErr.value);
@@ -381,6 +394,18 @@ export class NodeService {
 		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, nodeOrErr.value);
 		if (lockCheckOrErr.isLeft()) return left(lockCheckOrErr.value);
 
+		const unsetPlanOrErr: Either<AntboxError, NodeUnsetPlan[]> = checkReferences
+			? await prepareDeleteReferences(
+				nodeOrErr.value,
+				this.context.configRepo,
+				this.context.repository,
+				(folderUuid) => this.nodeLookup.listChildren(folderUuid),
+			)
+			: right([]);
+		if (unsetPlanOrErr.isLeft()) {
+			return left(unsetPlanOrErr.value);
+		}
+
 		if (Nodes.isFileLike(nodeOrErr.value)) {
 			const voidOrErr = await this.context.storage.delete(uuid);
 			if (voidOrErr.isLeft() && !this.#isStorageNotFound(voidOrErr.value)) {
@@ -397,6 +422,14 @@ export class NodeService {
 					nodeOrErr.value.metadata,
 				);
 				this.context.bus.publish(evt);
+				if (checkReferences && unsetPlanOrErr.value.length > 0) {
+					await applyUnsetReferences(
+						unsetPlanOrErr.value,
+						this.context.repository,
+						this.context.bus,
+						ctx.tenant,
+					);
+				}
 			}
 			return v;
 		}
@@ -405,7 +438,7 @@ export class NodeService {
 
 		for (const child of children) {
 			try {
-				const childDeleteOrErr = await this.delete(ctx, child.uuid);
+				const childDeleteOrErr = await this.#delete(ctx, child.uuid, false);
 				if (childDeleteOrErr.isLeft()) {
 					return left(childDeleteOrErr.value);
 				}
@@ -432,6 +465,14 @@ export class NodeService {
 				nodeOrErr.value.metadata,
 			);
 			this.context.bus.publish(evt);
+			if (checkReferences && unsetPlanOrErr.value.length > 0) {
+				await applyUnsetReferences(
+					unsetPlanOrErr.value,
+					this.context.repository,
+					this.context.bus,
+					ctx.tenant,
+				);
+			}
 		}
 
 		return v;

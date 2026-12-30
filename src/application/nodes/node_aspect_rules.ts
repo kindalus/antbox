@@ -15,7 +15,7 @@ import { Logger } from "shared/logger.ts";
 import { type Specification, specificationFn } from "shared/specification.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { uuid } from "domain/validation_schemas.ts";
-import { PropertyTypeError } from "domain/nodes/property_errors.ts";
+import { PropertyTargetError, PropertyTypeError } from "domain/nodes/property_errors.ts";
 import { z } from "zod";
 
 type GetNode = (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
@@ -169,7 +169,7 @@ export class NodeAspectRules {
 			return specificationFn(() => right(true));
 		}
 
-		if (values === undefined || values === null || values === "") {
+		if (Aspects.isEmptyValue(property, values)) {
 			return specificationFn(() => right(true));
 		}
 		const schema = property.type === "uuid" ? uuid() : z.array(uuid());
@@ -197,6 +197,19 @@ export class NodeAspectRules {
 			return specificationFn(() => left(ValidationError.from(...errors)));
 		}
 
+		const errors: AntboxError[] = [];
+
+		if (property.target !== undefined) {
+			const targets = Array.isArray(property.target) ? property.target : [property.target];
+			for (const result of nodesOrErrs) {
+				const refNode = result.right;
+				const refAspects = Nodes.hasAspects(refNode) ? (refNode.aspects ?? []) : [];
+				if (!targets.some((targetAspect) => refAspects.includes(targetAspect))) {
+					errors.push(new PropertyTargetError(property.title, targets, refNode.uuid));
+				}
+			}
+		}
+
 		if (property.validationFilters?.length) {
 			// @ conditions read the parent folder of each referenced node; ${field} values read the
 			// node being written.
@@ -205,12 +218,15 @@ export class NodeAspectRules {
 			const results = await Promise.all(
 				nodesOrErrs.map((result) => filtersSatisfiedBy(filters, result.right, getNode)),
 			);
-			const errors = results
-				.filter((result) => result.isLeft())
-				.flatMap((result) => (result.value as ValidationError).errors);
-			if (errors.length) {
-				return specificationFn(() => left(ValidationError.from(...errors)));
-			}
+			errors.push(
+				...results
+					.filter((result) => result.isLeft())
+					.flatMap((result) => (result.value as ValidationError).errors),
+			);
+		}
+
+		if (errors.length) {
+			return specificationFn(() => left(ValidationError.from(...errors)));
 		}
 
 		return specificationFn(() => right(true));

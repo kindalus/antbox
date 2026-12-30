@@ -4,6 +4,7 @@ import type { NodeFilters } from "domain/nodes/node_filter.ts";
  * AspectProperty - Property definition for an aspect
  */
 export type AspectValidationListValue = string | number;
+export type AspectOnDeletePolicy = "restrict" | "unset";
 
 export interface AspectProperty {
 	/**
@@ -24,6 +25,10 @@ export interface AspectProperty {
 	validationFilters?: NodeFilters;
 	required?: boolean;
 	defaultValue?: string | number | boolean;
+	target?: string | string[];
+	minItems?: number;
+	maxItems?: number;
+	onDelete?: AspectOnDeletePolicy;
 }
 
 /**

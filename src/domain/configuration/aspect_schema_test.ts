@@ -230,3 +230,200 @@ describe("AspectDataSchema vocabulary fields", () => {
 		}
 	});
 });
+
+describe("AspectDataSchema relations and model checks", () => {
+	it("accepts target, minItems, maxItems, and onDelete on valid property types", () => {
+		const parsed = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [
+				{
+					name: "process",
+					title: "Processo",
+					type: "uuid",
+					target: "process",
+					onDelete: "unset",
+				},
+				{
+					name: "documents",
+					title: "Documentos",
+					type: "array",
+					arrayType: "uuid",
+					target: ["invoice", "receipt"],
+					minItems: 1,
+					maxItems: 5,
+					onDelete: "restrict",
+				},
+				{
+					name: "tags-list",
+					title: "Tags",
+					type: "array",
+					arrayType: "string",
+					minItems: 2,
+					maxItems: 4,
+				},
+			],
+		});
+
+		expect(parsed.success).toBe(true);
+		if (!parsed.success) return;
+		expect(parsed.data.properties[0].target).toBe("process");
+		expect(parsed.data.properties[0].onDelete).toBe("unset");
+		expect(parsed.data.properties[1].target).toEqual(["invoice", "receipt"]);
+		expect(parsed.data.properties[1].minItems).toBe(1);
+		expect(parsed.data.properties[1].maxItems).toBe(5);
+	});
+
+	it("rejects target on non-uuid properties", () => {
+		for (
+			const prop of [
+				{ name: "code", title: "Code", type: "string", target: "process" },
+				{ name: "tags", title: "Tags", type: "array", arrayType: "string", target: "process" },
+				{ name: "items", title: "Items", type: "array", target: "process" },
+			]
+		) {
+			const parsed = AspectDataSchema.safeParse({ ...baseAspect, properties: [prop] });
+			expect(parsed.success).toBe(false);
+			if (!parsed.success) {
+				expect(parsed.error.issues.map((i) => i.message)).toContain(
+					"target is only allowed on uuid properties",
+				);
+			}
+		}
+	});
+
+	it("rejects empty, duplicate, or invalid aspect UUIDs in target", () => {
+		const empty = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{
+				name: "docs",
+				title: "Docs",
+				type: "array",
+				arrayType: "uuid",
+				target: [],
+			}],
+		});
+		expect(empty.success).toBe(false);
+
+		const dup = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{
+				name: "docs",
+				title: "Docs",
+				type: "array",
+				arrayType: "uuid",
+				target: ["invoice", "invoice"],
+			}],
+		});
+		expect(dup.success).toBe(false);
+		if (!dup.success) {
+			expect(dup.error.issues.some((i) => i.message.includes("duplicate"))).toBe(true);
+		}
+
+		const badUuid = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{ name: "proc", title: "Proc", type: "uuid", target: "Bad_ID" }],
+		});
+		expect(badUuid.success).toBe(false);
+	});
+
+	it("rejects invalid minItems and maxItems constraints", () => {
+		for (
+			const prop of [
+				{ name: "code", title: "Code", type: "string", minItems: 1 },
+				{ name: "code", title: "Code", type: "string", maxItems: 2 },
+				{ name: "items", title: "Items", type: "array", minItems: 0 },
+				{ name: "items", title: "Items", type: "array", minItems: 1.5 },
+				{ name: "items", title: "Items", type: "array", maxItems: 1 },
+				{ name: "items", title: "Items", type: "array", maxItems: 2.5 },
+				{ name: "items", title: "Items", type: "array", minItems: 3, maxItems: 2 },
+			]
+		) {
+			const parsed = AspectDataSchema.safeParse({ ...baseAspect, properties: [prop] });
+			expect(parsed.success, JSON.stringify(prop)).toBe(false);
+		}
+	});
+
+	it("rejects onDelete on non-uuid properties", () => {
+		const parsed = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{ name: "code", title: "Code", type: "string", onDelete: "unset" }],
+		});
+		expect(parsed.success).toBe(false);
+		if (!parsed.success) {
+			expect(parsed.error.issues.map((i) => i.message)).toContain(
+				"onDelete is only allowed on uuid properties",
+			);
+		}
+	});
+
+	it("rejects validationList values that fail validationRegex", () => {
+		const onString = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{
+				name: "code",
+				title: "Code",
+				type: "string",
+				validationList: ["ABC", "2026"],
+				validationRegex: "^[A-Z]+$",
+			}],
+		});
+		expect(onString.success).toBe(false);
+		if (!onString.success) {
+			expect(onString.error.issues[0].path).toEqual(["properties", 0, "validationList"]);
+		}
+
+		const onArray = AspectDataSchema.safeParse({
+			...baseAspect,
+			properties: [{
+				name: "codes",
+				title: "Codes",
+				type: "array",
+				arrayType: "string",
+				validationList: ["2026"],
+				validationRegex: "^[A-Z]+$",
+			}],
+		});
+		expect(onArray.success).toBe(false);
+	});
+
+	it("rejects aspects whose filters are contradictory across all OR groups", () => {
+		for (
+			const filters of [
+				[
+					["mimetype", "==", "application/pdf"],
+					["mimetype", "==", "image/png"],
+				],
+				[
+					["aspects", "contains", "alpha"],
+					["aspects", "not-contains", "alpha"],
+				],
+				[
+					["title", "==", "1"],
+					["title", "!=", "1"],
+				],
+				[
+					["title", "in", ["a"]],
+					["title", "in", ["b"]],
+				],
+			]
+		) {
+			const parsed = AspectDataSchema.safeParse({ ...baseAspect, filters });
+			expect(parsed.success, JSON.stringify(filters)).toBe(false);
+			if (!parsed.success) {
+				expect(parsed.error.issues[0].path).toEqual(["filters"]);
+			}
+		}
+
+		const mixedOr = AspectDataSchema.safeParse({
+			...baseAspect,
+			filters: [
+				[
+					["mimetype", "==", "application/pdf"],
+					["mimetype", "==", "image/png"],
+				],
+				[["mimetype", "==", "text/plain"]],
+			],
+		});
+		expect(mixedOr.success).toBe(true);
+	});
+});

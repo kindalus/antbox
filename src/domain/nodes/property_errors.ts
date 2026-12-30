@@ -75,3 +75,38 @@ export class PropertyInvalidRegexError extends AntboxError {
 		);
 	}
 }
+
+export class PropertyTargetError extends AntboxError {
+	static ERROR_CODE = "PropertyTargetError";
+
+	constructor(property: string, expectedAspects: readonly string[], targetUuid: string) {
+		super(
+			PropertyTargetError.ERROR_CODE,
+			`Property '${property}' must reference a node with aspect ${
+				expectedAspects.join(", ")
+			}; '${targetUuid}' has none`,
+		);
+	}
+}
+
+export class PropertyMinItemsError extends AntboxError {
+	static ERROR_CODE = "PropertyMinItemsError";
+
+	constructor(property: string, minItems: number, actual: number) {
+		super(
+			PropertyMinItemsError.ERROR_CODE,
+			`Property '${property}' must have at least ${minItems} items, but got ${actual}`,
+		);
+	}
+}
+
+export class PropertyMaxItemsError extends AntboxError {
+	static ERROR_CODE = "PropertyMaxItemsError";
+
+	constructor(property: string, maxItems: number, actual: number) {
+		super(
+			PropertyMaxItemsError.ERROR_CODE,
+			`Property '${property}' must have at most ${maxItems} items, but got ${actual}`,
+		);
+	}
+}

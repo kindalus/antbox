@@ -227,6 +227,10 @@ interface AspectProperty {
 	validationRegex?: string;
 	validationList?: Array<string | number>;
 	validationFilters?: NodeFilters;
+	target?: string | string[]; // uuid and array<uuid> only; referenced node must have one of these aspects
+	minItems?: number; // array only; integer >= 1
+	maxItems?: number; // array only; integer >= 2 and >= minItems
+	onDelete?: "restrict" | "unset"; // uuid and array<uuid> only; defaults to "restrict"
 	required?: boolean;
 	defaultValue?: string | number | boolean;
 }
@@ -237,16 +241,32 @@ UUID values use Antbox identifiers and must reference existing nodes. Invalid UU
 rejected before reference lookups. Optional properties may be absent, `null`, or an empty string.
 In a property of any type other than `string` (`number`, `boolean`, `date`, `uuid`, `array`,
 `object`), an empty string means "no value", exactly like `null`: on create and update it is
-removed, or replaced by `defaultValue` when there is one, and a `required` property then fails. A
-node that already stores `""` in such a property is cleaned the same way on its next update. In a
-`string` property, `""` is kept as a value. Date properties accept ISO dates (`2026-10-22`) and ISO timestamps, including UTC, explicit offsets,
+removed, or replaced by `defaultValue` when there is one, and a `required` property then fails.
+For any `array` property, an empty array `[]` also means "no value": it fails `required`, is
+omitted rather than stored when optional, and counts as unset for `readonly`. A node that already
+stores `""` (in a non-`string` property) or `[]` (in an `array` property) is cleaned the same way
+on its next update. In a `string` property, `""` is kept as a value. Date properties accept ISO dates (`2026-10-22`) and ISO timestamps, including UTC, explicit offsets,
 or local time (`2026-10-22T12:30`). Invalid calendar dates and ambiguous numeric strings are
 rejected. Object properties require JSON objects rather than arrays or scalar values. `string`,
 `number`, and `boolean` values must already have that JSON type; they are not coerced.
 
 Validation fields:
 
-- `required`: the value cannot be absent, `null`, or an empty string.
+- `required`: the value cannot be absent, `null`, an empty string, or (for `array`) `[]`.
+- `minItems` / `maxItems`: checked only for `array` properties (`minItems >= 1`, `maxItems >= 2`,
+  `maxItems >= minItems`, integers). When an array is non-empty, its length must fall within the
+  bounds. An optional array with `minItems` may still be absent or `[]`, but once present must have
+  at least `minItems` elements.
+- `target`: checked only for `uuid` and `array` with `arrayType: "uuid"`. Accepts a single aspect
+  UUID or a non-empty list of unique aspect UUIDs. Every referenced node must carry at least one of
+  those aspects. Targeting an aspect that does not exist yet is allowed on upload with a warning.
+- `onDelete`: allowed only for `uuid` and `array` with `arrayType: "uuid"`. Defaults to
+  `"restrict"`. Before deleting a node (or a folder and all its descendants), Antbox checks all
+  external references: `"restrict"` rejects the delete with `400`; `"unset"` clears the reference
+  (removing the property or only the deleted UUID from an array) as system after deletion and emits
+  a `NodeUpdatedEvent` as root, bypassing permissions, locks, workflows, and aspect rules. If
+  clearing an `"unset"` reference would violate `required` or `minItems`, the delete is rejected
+  with `400`. References internal to a deleted folder are ignored.
 - `validationList`: checked only for `string`, `number`, and `array` with `arrayType: "string"`;
   ignored for other types, including `array` of numbers. Matching is strict: `100` does not match
   `"100"`. Each element of an array must be in the list.
@@ -260,16 +280,18 @@ Validation fields:
   so `[["process:date", "<=", "${invoice:date}"]]` accepts only processes dated on or before the
   node's `invoice:date`; when that field has no value, the condition fails.
 - `readonly`: write-once. The value can be set on create, and on any update while the node has no
-  stored value for it (absent, `null`, or `""` in a non-`string` property). Once a value is stored,
-  later updates keep it: the supplied value, including `null`, is replaced by the stored one. The
-  update still succeeds, so that write is silently discarded.
+  stored value for it (absent, `null`, `""` in a non-`string` property, or `[]` in an `array`
+  property). Once a value is stored, later updates keep it: the supplied value, including `null`, is
+  replaced by the stored one. The update still succeeds, so that write is silently discarded.
 - `defaultValue`: applied when the value is absent, `null`, or `""` in a non-`string` property.
   Upload rejects a default that breaks the property's own rules: its `type` (and `arrayType`, so
   `array` and `object` properties cannot have a default), `validationList` and `validationRegex`.
   An empty string is not a valid default for non-`string` types. A `uuid` default is checked for
   shape only, not for an existing node.
 
-Upload also rejects an aspect with two properties of the same `name`, invalid BCP 47 keys in
+Upload also rejects an aspect with two properties of the same `name`, `validationList` values that
+fail `validationRegex`, `minItems > maxItems`, contradictory `filters` (when every OR group in the
+aspect's `filters` has incompatible literal conditions on the same field), invalid BCP 47 keys in
 `labels` (`/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/`), empty values in `labels`, `aliases`, `scopeNote`,
 or property `description`, and duplicate `aliases` (ignoring case and spaces, e.g. `"FT"` and
 `" ft "`). Values in `labels`, `aliases`, `scopeNote`, and property `description` are trimmed when
@@ -277,8 +299,8 @@ stored. Upload stores only the fields listed in `AspectData` and `AspectProperty
 are dropped.
 
 Non-blocking issues (such as uploading an aspect without a `description`, which the RAG agent relies
-on) are logged and returned in an optional `warnings` array on the upload response. `warnings` is
-never stored on the aspect record.
+on, or a `target` pointing to an unknown aspect) are logged and returned in an optional `warnings`
+array on the upload response. `warnings` is never stored on the aspect record.
 
 Existing records are not repaired automatically. Stored metadata with malformed collection shapes,
 invalid aspect UUIDs or objects, or non-ISO dates may need correction before the next edit passes

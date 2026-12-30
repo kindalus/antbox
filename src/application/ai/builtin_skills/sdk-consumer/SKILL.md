@@ -158,7 +158,11 @@ interface NodeServiceProxy {
 	/** Duplicate node in same folder (appends " 2" to the title). Not for folders */
 	duplicate(uuid: string): Promise<Either<AntboxError, NodeMetadata>>;
 
-	/** Delete a node permanently (recursive for folders) */
+	/**
+	 * Delete a node permanently (recursive for folders). Fails with 400 if any external node
+	 * references a deleted node via a `restrict` uuid property (default) or an `unset` property
+	 * that would violate `required` or `minItems`.
+	 */
 	delete(uuid: string): Promise<Either<AntboxError, void>>;
 
 	/** Lock node against modifications */
@@ -320,13 +324,24 @@ interface AspectProperty {
 	// written exactly "${field}" reads that field of the node being written (no "${@field}"), e.g.
 	// [["process:date", "<=", "${invoice:date}"]]; a field without a value fails the condition.
 	validationFilters?: NodeFilters1D | NodeFilters2D;
+	// uuid and array<uuid> only; referenced node must carry at least one of these aspects.
+	// Unknown aspects emit an upload warning rather than an error.
+	target?: string | string[];
+	// array only; integer >= 1 (applies when the array is non-empty).
+	minItems?: number;
+	// array only; integer >= 2 and >= minItems.
+	maxItems?: number;
+	// uuid and array<uuid> only; defaults to "restrict".
+	onDelete?: "restrict" | "unset";
 	// Used when the value is missing, null or "" (non-string types). Upload rejects a default that
 	// breaks the property's type, validationList or validationRegex (so none for array/object).
 	defaultValue?: string | number | boolean;
 }
 // In a non-string property, "" means no value, like null: it is removed or replaced by
-// defaultValue, and fails `required`. A string property keeps "". Upload rejects duplicate
-// property names and drops keys not listed above.
+// defaultValue, and fails `required`. In any `array` property, [] also means no value (omitted on
+// write, fails `required`, counts as unset for `readonly`). A string property keeps "". Upload
+// rejects duplicate property names, contradictory aspect filters, validationList entries failing
+// validationRegex, and drops keys not listed above.
 ```
 
 ## Common Types

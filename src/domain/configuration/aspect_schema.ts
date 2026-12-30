@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Aspects } from "domain/aspects/aspects.ts";
 import type { AspectProperty } from "domain/configuration/aspect_data.ts";
+import { areAllFilterGroupsContradictory } from "domain/nodes/filter_contradictions.ts";
 import {
 	FULLTEXT_FILTER_ERROR,
 	hasFulltextFilter,
@@ -19,6 +20,7 @@ const AspectFiltersSchema = NodeFiltersSchema.refine((filters) => !hasSelfRefere
 	message: SELF_REFERENCE_FILTER_ERROR,
 });
 
+const ASPECT_UUID_REGEX = /^([a-z][a-z0-9-]{3,}|--[a-z][a-z0-9-]+--)$/;
 const BCP47_LANGUAGE_TAG_REGEX = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 
 const NonEmptyTrimmedStringSchema = z.string().trim().min(1, "Value cannot be empty");
@@ -95,7 +97,114 @@ const AspectPropertySchema = z.object({
 	validationFilters: NodeFiltersSchema.optional(),
 	required: z.boolean().optional(),
 	defaultValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+	target: z.union([z.string(), z.array(z.string())]).optional(),
+	minItems: z.number().optional(),
+	maxItems: z.number().optional(),
+	onDelete: z.enum(["restrict", "unset"]).optional(),
 }).superRefine((property, ctx) => {
+	const isUuidProperty = property.type === "uuid" ||
+		(property.type === "array" && property.arrayType === "uuid");
+
+	if (property.target !== undefined) {
+		if (!isUuidProperty) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["target"],
+				message: "target is only allowed on uuid properties",
+			});
+		} else {
+			const targets = Array.isArray(property.target) ? property.target : [property.target];
+			if (targets.length === 0) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["target"],
+					message: "target cannot be empty",
+				});
+			}
+
+			const seen = new Set<string>();
+			const reportedDuplicates = new Set<string>();
+			for (const targetUuid of targets) {
+				if (!ASPECT_UUID_REGEX.test(targetUuid)) {
+					ctx.addIssue({
+						code: "custom",
+						path: ["target"],
+						message:
+							`target '${targetUuid}' must be a valid aspect UUID (kebab-case, min 4 chars)`,
+					});
+				}
+				if (seen.has(targetUuid)) {
+					if (!reportedDuplicates.has(targetUuid)) {
+						reportedDuplicates.add(targetUuid);
+						ctx.addIssue({
+							code: "custom",
+							path: ["target"],
+							message: `duplicate target '${targetUuid}'`,
+						});
+					}
+				} else {
+					seen.add(targetUuid);
+				}
+			}
+		}
+	}
+
+	if (property.onDelete !== undefined && !isUuidProperty) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["onDelete"],
+			message: "onDelete is only allowed on uuid properties",
+		});
+	}
+
+	if (property.minItems !== undefined) {
+		if (property.type !== "array") {
+			ctx.addIssue({
+				code: "custom",
+				path: ["minItems"],
+				message: "minItems is only allowed on array properties",
+			});
+		} else if (!Number.isInteger(property.minItems) || property.minItems < 1) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["minItems"],
+				message: "minItems must be an integer >= 1",
+			});
+		}
+	}
+
+	if (property.maxItems !== undefined) {
+		if (property.type !== "array") {
+			ctx.addIssue({
+				code: "custom",
+				path: ["maxItems"],
+				message: "maxItems is only allowed on array properties",
+			});
+		} else if (!Number.isInteger(property.maxItems) || property.maxItems < 2) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["maxItems"],
+				message: "maxItems must be an integer >= 2",
+			});
+		}
+	}
+
+	if (
+		property.type === "array" &&
+		property.minItems !== undefined &&
+		property.maxItems !== undefined &&
+		Number.isInteger(property.minItems) &&
+		Number.isInteger(property.maxItems) &&
+		property.minItems > property.maxItems
+	) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["minItems"],
+			message:
+				`minItems (${property.minItems}) cannot be greater than maxItems (${property.maxItems})`,
+		});
+	}
+
 	const regexError = property.validationRegex === undefined
 		? undefined
 		: Aspects.regexError(property.validationRegex);
@@ -106,6 +215,26 @@ const AspectPropertySchema = z.object({
 			message:
 				`validationRegex of property '${property.name}' is not a valid JavaScript regular expression: ${regexError}`,
 		});
+	}
+
+	if (
+		property.validationRegex !== undefined &&
+		!regexError &&
+		property.validationList !== undefined &&
+		(property.type === "string" ||
+			(property.type === "array" && property.arrayType === "string"))
+	) {
+		const regex = new RegExp(property.validationRegex);
+		for (const item of property.validationList) {
+			if (typeof item === "string" && !regex.test(item)) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["validationList"],
+					message:
+						`validationList value '${item}' of property '${property.name}' does not match validationRegex '${property.validationRegex}'`,
+				});
+			}
+		}
 	}
 
 	// A default that breaks the property's own rules would make every node without a value invalid.
@@ -142,7 +271,7 @@ const AspectPropertiesSchema = z.array(AspectPropertySchema).superRefine((proper
 // Schema for AspectData
 export const AspectDataSchema = z.object({
 	uuid: z.string().regex(
-		/^([a-z][a-z0-9-]{3,}|--[a-z][a-z0-9-]+--)$/,
+		ASPECT_UUID_REGEX,
 		"UUID must be kebab-case (min 4 chars) or a builtin wrapped in --",
 	),
 	title: z.string().min(3, "Aspect title must be at least 3 characters"),
@@ -154,6 +283,15 @@ export const AspectDataSchema = z.object({
 	properties: AspectPropertiesSchema,
 	createdTime: z.string(),
 	modifiedTime: z.string(),
+}).superRefine((aspect, ctx) => {
+	const contradiction = areAllFilterGroupsContradictory(aspect.filters);
+	if (contradiction.contradictory) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["filters"],
+			message: `Contradictory filters: ${contradiction.reasons.join("; ")}`,
+		});
+	}
 });
 
 export type AspectDataSchemaType = z.infer<typeof AspectDataSchema>;

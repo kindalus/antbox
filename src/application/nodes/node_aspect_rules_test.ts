@@ -8,7 +8,12 @@ import type { AuthenticationContext } from "application/security/authentication_
 import type { AspectProperty } from "domain/configuration/aspect_data.ts";
 import { FileNode } from "domain/nodes/file_node.ts";
 import { MetaNode } from "domain/nodes/meta_node.ts";
-import { PropertyRequiredError } from "domain/nodes/property_errors.ts";
+import {
+	PropertyMaxItemsError,
+	PropertyMinItemsError,
+	PropertyRequiredError,
+	PropertyTargetError,
+} from "domain/nodes/property_errors.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
@@ -258,4 +263,160 @@ it("stored empty strings in typed properties are cleaned on the next update", as
 
 	expect((await update(legacy.uuid, { "rules:frozen": 5 })).isRight()).toBe(true);
 	expect((await stored(legacy.uuid))["rules:frozen"]).toBe(5);
+});
+
+it("treats [] as empty for array properties: rejects required, omits optional, allows setting readonly", async () => {
+	const { repository, parent, create, update, stored } = await aspectFixture([
+		{ name: "req-list", title: "Req List", type: "array", arrayType: "string", required: true },
+		{ name: "opt-list", title: "Opt List", type: "array", arrayType: "string" },
+		{ name: "ro-list", title: "RO List", type: "array", arrayType: "string", readonly: true },
+	]);
+
+	const missingReq = await create({ "rules:req-list": [] });
+	expect(missingReq.isLeft()).toBe(true);
+	expect((missingReq.value as ValidationError).has(PropertyRequiredError.ERROR_CODE)).toBe(true);
+
+	const created = await create({ "rules:req-list": ["ok"], "rules:opt-list": [] });
+	if (created.isLeft()) throw created.value;
+	expect(await stored(created.value.uuid)).toEqual({ "rules:req-list": ["ok"] });
+
+	const legacy = MetaNode.create({
+		title: "Legacy Empty Array",
+		owner: admin.principal.email,
+		parent,
+		aspects: ["rules"],
+		properties: { "rules:req-list": ["ok"], "rules:ro-list": [] },
+	}).right;
+	expect((await repository.add(legacy)).isRight()).toBe(true);
+
+	const populated = await update(legacy.uuid, { "rules:ro-list": ["filled"] });
+	expect(populated.isRight(), populated.isLeft() ? populated.value.message : undefined).toBe(true);
+	expect((await stored(legacy.uuid))["rules:ro-list"]).toEqual(["filled"]);
+});
+
+it("validates target aspects and minItems / maxItems on uuid and array properties", async () => {
+	const configRepo = new InMemoryConfigurationRepository();
+	const repository = new InMemoryNodeRepository();
+	const aspectsService = new AspectsService(configRepo);
+	const service = new NodeService({
+		configRepo,
+		repository,
+		storage: new InMemoryStorageProvider(),
+		bus: { publish() {}, subscribe() {}, unsubscribe() {} },
+	});
+
+	for (
+		const a of [
+			{ uuid: "process", title: "Processo", description: "Proc", filters: [], properties: [] },
+			{ uuid: "receipt", title: "Recibo", description: "Rec", filters: [], properties: [] },
+			{
+				uuid: "invoice",
+				title: "Factura",
+				description: "Fact",
+				filters: [],
+				properties: [
+					{ name: "process", title: "Processo", type: "uuid" as const, target: "process" },
+					{
+						name: "documents",
+						title: "Documentos",
+						type: "array" as const,
+						arrayType: "uuid" as const,
+						target: ["process", "receipt"],
+						minItems: 1,
+						maxItems: 2,
+					},
+				],
+			},
+		]
+	) {
+		const res = await aspectsService.createAspect(admin, a);
+		if (res.isLeft()) throw res.value;
+	}
+
+	const folder = (await service.create(admin, {
+		title: "RootChild",
+		parent: Nodes.ROOT_FOLDER_UUID,
+		mimetype: Nodes.FOLDER_MIMETYPE,
+	})).right;
+	const procNode = (await service.create(admin, {
+		title: "Proc 1",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["process"],
+	})).right;
+	const recNode = (await service.create(admin, {
+		title: "Rec 1",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["receipt"],
+	})).right;
+	const multiAspectNode = (await service.create(admin, {
+		title: "ProcRec 1",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["process", "receipt"],
+	})).right;
+	const plainNode = (await service.create(admin, {
+		title: "Plain",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+	})).right;
+
+	// Matching single target and multi-aspect node succeed
+	const valid = await service.create(admin, {
+		title: "FT 1",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["invoice"],
+		properties: {
+			"invoice:process": procNode.uuid,
+			"invoice:documents": [recNode.uuid, multiAspectNode.uuid],
+		},
+	});
+	expect(valid.isRight(), valid.isLeft() ? valid.value.message : undefined).toBe(true);
+
+	// Wrong aspect for single target fails with PropertyTargetError
+	const wrongSingle = await service.create(admin, {
+		title: "FT Bad Single",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["invoice"],
+		properties: { "invoice:process": plainNode.uuid },
+	});
+	expect(wrongSingle.isLeft()).toBe(true);
+	const singleErr = wrongSingle.value as ValidationError;
+	expect(singleErr.has(PropertyTargetError.ERROR_CODE)).toBe(true);
+	expect(singleErr.message).toContain(
+		`Property 'Processo' must reference a node with aspect process; '${plainNode.uuid}' has none`,
+	);
+
+	// Wrong aspect in array target fails with PropertyTargetError
+	const wrongArray = await service.create(admin, {
+		title: "FT Bad Array",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["invoice"],
+		properties: { "invoice:documents": [procNode.uuid, plainNode.uuid] },
+	});
+	expect(wrongArray.isLeft()).toBe(true);
+	expect((wrongArray.value as ValidationError).has(PropertyTargetError.ERROR_CODE)).toBe(true);
+
+	// Exceeding maxItems fails with PropertyMaxItemsError
+	const tooMany = await service.create(admin, {
+		title: "FT Too Many",
+		parent: folder.uuid,
+		mimetype: Nodes.META_NODE_MIMETYPE,
+		aspects: ["invoice"],
+		properties: { "invoice:documents": [procNode.uuid, recNode.uuid, multiAspectNode.uuid] },
+	});
+	expect(tooMany.isLeft()).toBe(true);
+	expect((tooMany.value as ValidationError).has(PropertyMaxItemsError.ERROR_CODE)).toBe(true);
+
+	// Optional minItems: 2 rejects 1 item
+	const minTwo = await aspectFixture([
+		{ name: "items", title: "Items", type: "array", arrayType: "string", minItems: 2 },
+	]);
+	const oneItem = await minTwo.create({ "rules:items": ["only-one"] });
+	expect(oneItem.isLeft()).toBe(true);
+	expect((oneItem.value as ValidationError).has(PropertyMinItemsError.ERROR_CODE)).toBe(true);
 });

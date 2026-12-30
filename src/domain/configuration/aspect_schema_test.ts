@@ -443,3 +443,58 @@ describe("AspectDataSchema relations and model checks", () => {
 		expect(mixedOr.success).toBe(true);
 	});
 });
+
+describe("AspectDataSchema inheritance fields", () => {
+	it("rejects duplicate parents, self-extends, and invalid parent UUIDs in extends", () => {
+		const dup = AspectDataSchema.safeParse({
+			...baseAspect,
+			extends: ["document", "document"],
+		});
+		expect(dup.success).toBe(false);
+
+		const self = AspectDataSchema.safeParse({
+			...baseAspect,
+			extends: ["invoice"],
+		});
+		expect(self.success).toBe(false);
+		if (!self.success) {
+			expect(self.error.issues.some((i) => i.message.includes("Aspect inheritance cycle"))).toBe(
+				true,
+			);
+		}
+
+		const bad = AspectDataSchema.safeParse({
+			...baseAspect,
+			extends: ["Bad"],
+		});
+		expect(bad.success).toBe(false);
+	});
+
+	it("rejects non-refinable fields, false required/readonly, and unqualified keys in refinements", () => {
+		for (
+			const badRef of [
+				{ type: "string" },
+				{ arrayType: "string" },
+				{ defaultValue: "x" },
+				{ target: "document" },
+				{ onDelete: "unset" },
+				{ required: false },
+				{ readonly: false },
+			]
+		) {
+			const parsed = AspectDataSchema.safeParse({
+				...baseAspect,
+				extends: ["document"],
+				refinements: { "document:status": badRef },
+			});
+			expect(parsed.success, JSON.stringify(badRef)).toBe(false);
+		}
+
+		const unqualified = AspectDataSchema.safeParse({
+			...baseAspect,
+			extends: ["document"],
+			refinements: { status: { required: true } },
+		});
+		expect(unqualified.success).toBe(false);
+	});
+});

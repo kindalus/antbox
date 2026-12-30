@@ -338,5 +338,59 @@ describe("aspects_handlers", () => {
 			expect(fetchedBody.properties[1].maxItems).toBe(5);
 			expect(fetchedBody.properties[1].onDelete).toBe("restrict");
 		});
+
+		it("persists extends and refinements through HTTP upload and GET", async () => {
+			const tenant = makeTenant(new AspectsService(new InMemoryConfigurationRepository()));
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+
+			const docRes = await upload(
+				uploadRequest({
+					uuid: "document",
+					title: "Documento",
+					description: "Base document",
+					filters: [],
+					properties: [
+						{
+							name: "status",
+							title: "Estado",
+							type: "string",
+							validationList: ["draft", "final", "void"],
+						},
+					],
+				}),
+			);
+			expect(docRes.status).toBe(200);
+
+			const invRes = await upload(
+				uploadRequest({
+					uuid: "invoice",
+					title: "Factura",
+					description: "Fiscal invoice",
+					extends: ["document"],
+					refinements: {
+						"document:status": { validationList: ["final", "void"], required: true },
+					},
+					filters: [],
+					properties: [{ name: "amount", title: "Valor", type: "number" }],
+				}),
+			);
+			expect(invRes.status).toBe(200);
+
+			const getRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(getRes.status).toBe(200);
+			const body = await getRes.json() as Record<string, unknown>;
+			expect(body.extends).toEqual(["document"]);
+			expect(body.refinements).toEqual({
+				"document:status": { validationList: ["final", "void"], required: true },
+			});
+		});
 	});
 });

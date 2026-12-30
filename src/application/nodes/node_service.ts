@@ -45,6 +45,7 @@ import { FindService } from "./find_service.ts";
 import type { FindDocumentsOptions, FindDocumentsResult } from "./find_documents.ts";
 import type { NodeServiceContext } from "./node_service_context.ts";
 
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
 import { NodeAspectRules } from "./node_aspect_rules.ts";
 import { NodeLocking } from "./node_locking.ts";
 import { NodeLookup } from "./node_lookup.ts";
@@ -96,6 +97,7 @@ const NodeMetadataInputSchema = z.object({
 export class NodeService {
 	private readonly parentFolderUpdateHandler: ParentFolderUpdateHandler;
 	private readonly authorizationService: AuthorizationService;
+	private readonly aspectHierarchy: AspectHierarchy;
 	private readonly findService: FindService;
 	private readonly nodeAspectRules: NodeAspectRules;
 	private readonly nodeLocking: NodeLocking;
@@ -104,7 +106,13 @@ export class NodeService {
 
 	constructor(private readonly context: NodeServiceContext) {
 		this.authorizationService = new AuthorizationService();
-		this.findService = new FindService(this.context, this.authorizationService);
+		this.aspectHierarchy = context.aspectHierarchy ??
+			new AspectHierarchy(context.configRepo, { cache: false });
+		this.findService = new FindService(
+			this.context,
+			this.authorizationService,
+			this.aspectHierarchy,
+		);
 		this.nodeLookup = new NodeLookup(context.repository);
 		this.nodeLocking = new NodeLocking(
 			context.repository,
@@ -114,6 +122,7 @@ export class NodeService {
 		this.nodeAspectRules = new NodeAspectRules(
 			context.configRepo,
 			(uuid) => this.nodeLookup.get(uuid),
+			this.aspectHierarchy,
 		);
 
 		this.parentFolderUpdateHandler = new ParentFolderUpdateHandler(this.context);
@@ -136,21 +145,29 @@ export class NodeService {
 	 * Checks one node against filters, resolving `@field` conditions against its parent folder as
 	 * searches do. The parent is read without permission checks, like the search resolution.
 	 */
-	filtersSatisfiedBy(
+	async filtersSatisfiedBy(
 		filters: NodeFilters,
 		node: NodeLike | NodeMetadata,
 	): Promise<ValidationResult> {
-		return filtersSatisfiedBy(filters, node as NodeLike, (uuid) => this.nodeLookup.get(uuid));
+		const hierarchy = await this.aspectHierarchy.get();
+		return filtersSatisfiedBy(
+			filters,
+			node as NodeLike,
+			(uuid) => this.nodeLookup.get(uuid),
+			hierarchy,
+		);
 	}
 
 	/** Child filters of a folder, whose `@` conditions read that same folder. */
-	#childFiltersSatisfiedBy(folder: FolderNode, node: NodeLike): Promise<ValidationResult> {
+	async #childFiltersSatisfiedBy(folder: FolderNode, node: NodeLike): Promise<ValidationResult> {
+		const hierarchy = await this.aspectHierarchy.get();
 		// The child is the node being written, so ${field} values read the child itself.
 		return filtersSatisfiedBy(
-			resolveSelfReferences(folder.filters, node),
+			resolveSelfReferences(folder.filters, node, hierarchy),
 			node,
 			(uuid) =>
 				uuid === folder.uuid ? Promise.resolve(right(folder)) : this.nodeLookup.get(uuid),
+			hierarchy,
 		);
 	}
 
@@ -633,7 +650,7 @@ export class NodeService {
 	async evaluate(
 		ctx: AuthenticationContext,
 		uuid: string,
-	): Promise<Either<SmartFolderNodeNotFoundError, NodeMetadata[]>> {
+	): Promise<Either<AntboxError, NodeMetadata[]>> {
 		const nodeOrErr = await this.nodeLookup.get(uuid);
 		if (nodeOrErr.isLeft()) {
 			return left(new SmartFolderNodeNotFoundError(uuid));
@@ -650,6 +667,9 @@ export class NodeService {
 			Number.MAX_SAFE_INTEGER,
 		);
 		if (evaluationOrErr.isLeft()) {
+			if (evaluationOrErr.value instanceof BadRequestError) {
+				return left(evaluationOrErr.value);
+			}
 			return left(
 				new UnknownError(
 					`Error evaluating smart folder uuid='${uuid}:: ${evaluationOrErr.value}`,

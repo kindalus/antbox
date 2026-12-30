@@ -23,6 +23,12 @@ import { GroupsService } from "application/security/groups_service.ts";
 import { UsersService } from "application/security/users_service.ts";
 import { ApiKeysService } from "application/security/api_keys_service.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import { createRootFolder } from "application/nodes/root_folder.ts";
+import { Nodes } from "domain/nodes/nodes.ts";
+import type { NodeLike } from "domain/node_like.ts";
+import type { NodeFilters } from "domain/nodes/node_filter.ts";
+import { right } from "shared/either.ts";
 import { WorkflowsService } from "application/workflows/workflows_service.ts";
 import { WorkflowInstancesService } from "application/workflows/workflow_instances_service.ts";
 import { WorkflowInstancesEngine } from "application/workflows/workflow_instances_engine.ts";
@@ -181,7 +187,8 @@ async function setupTenant(
 		}
 	}
 
-	// Create NodeService
+	// Create shared AspectHierarchy and NodeService
+	const aspectHierarchy = new AspectHierarchy(configRepo);
 	const tenantLimitsGuard = new TenantLimitsGuard(
 		nodeRepository,
 		eventStoreRepository,
@@ -193,6 +200,7 @@ async function setupTenant(
 		storage,
 		bus: eventBus,
 		configRepo,
+		aspectHierarchy,
 		embeddingsProvider,
 		tenantLimitsGuard,
 	});
@@ -219,7 +227,24 @@ async function setupTenant(
 	const usersService = new UsersService(configRepo);
 	const apiKeysService = new ApiKeysService(configRepo);
 	const externalLoginService = new ExternalLoginService(usersService, externalJwks);
-	const aspectsService = new AspectsService(configRepo);
+	const aspectsService = new AspectsService(configRepo, {
+		hierarchy: aspectHierarchy,
+		findNodes: async (filters: NodeFilters) => {
+			const pageSize = 200;
+			const nodes: NodeLike[] = [];
+			for (let pageToken = 1;; pageToken++) {
+				const page = await nodeRepository.filter(filters, pageSize, pageToken);
+				nodes.push(...page.nodes);
+				if (page.nodes.length < pageSize) {
+					return right(nodes);
+				}
+			}
+		},
+		getNode: (uuid: string) =>
+			uuid === Nodes.ROOT_FOLDER_UUID
+				? Promise.resolve(right(createRootFolder()))
+				: nodeRepository.getById(uuid),
+	});
 	const workflowsService = new WorkflowsService(configRepo);
 
 	// Create FeaturesService (CRUD only)

@@ -54,7 +54,7 @@ describe("formatAspectCatalog", () => {
 		const catalog = formatAspectCatalog([invoice]);
 		expect(catalog).toBe([
 			"## Aspect catalog",
-			'Aspects classify nodes. Select an aspect with ["aspects","contains","<uuid>"] and filter its properties as "<uuid>:<property>". Listed values are the only valid ones; use them exactly.',
+			'Aspects classify nodes. Select an aspect with ["aspects","contains","<uuid>"] (which includes subtypes) and filter its properties as "<uuid>:<property>" (inherited properties use the defining aspect\'s key, e.g. "document:date"). Listed values are the only valid ones; use them exactly.',
 			"- invoice (Factura) — Documento fiscal emitido pelo vendedor. [aliases: FT, fatura, fatura comercial] [scope: Não inclui facturas pró-forma nem notas de crédito.]",
 			'  - status "Estado": string ["Open", "Closed"] (required)',
 			"  - amount: number",
@@ -176,5 +176,36 @@ describe("formatAspectCatalog", () => {
 			]));
 		// Roughly four characters per token.
 		expect(formatAspectCatalog(tenant).length / 4).toBeLessThan(1000);
+	});
+
+	it("shows extends and inherited properties with full defining key, origin, and refined marker", () => {
+		const doc = aspect("document", "Documento", [
+			{ name: "date", title: "Data", type: "date", required: true },
+			{
+				name: "status",
+				title: "Estado",
+				type: "string",
+				validationList: ["draft", "final", "void"],
+			},
+		]);
+		const inv = aspect(
+			"invoice",
+			"Factura",
+			[{ name: "amount", title: "Valor", type: "number", required: true }],
+			{
+				extends: ["document"],
+				refinements: { "document:status": { validationList: ["final", "void"] } },
+			},
+		);
+
+		const catalog = formatAspectCatalog([doc, inv]);
+		expect(catalog).toContain("- invoice (Factura) extends document");
+		expect(catalog).toContain('  - amount "Valor": number (required)');
+		expect(catalog).toContain(
+			'  - document:date "Data": date (required, inherited from document)',
+		);
+		expect(catalog).toContain(
+			'  - document:status "Estado": string ["final", "void"] (inherited from document, refined)',
+		);
 	});
 });

@@ -955,7 +955,7 @@ paths:
             - aspects
          summary: Create or replace an aspect
          operationId: createAspect
-         description: Upload an aspect JSON file as multipart/form-data in the `file` field. If the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Nodes that use the aspect are not re-validated. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Two properties with the same `name`, an invalid `validationRegex`, `validationList` values that fail `validationRegex`, a `defaultValue` that breaks its property's rules, invalid `target`/`minItems`/`maxItems`/`onDelete` constraints, contradictory `filters` (when all OR groups are contradictory), invalid BCP 47 `labels` keys, empty `labels`/`aliases`/`scopeNote`/property `description` values, or duplicate `aliases` (ignoring case and spaces) are rejected with 400. Non-blocking issues (such as a missing aspect `description` or a `target` referencing an unknown aspect) are returned in the optional `warnings` array of the 200 response and are not persisted.
+         description: 'Upload an aspect JSON file as multipart/form-data in the `file` field. If the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Changing `extends` validates existing nodes that carry the aspect or its descendants against same-branch conflicts and ancestor rules; property-only changes do not re-validate existing nodes. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Duplicate property names, invalid `validationRegex`, `validationList` values failing `validationRegex`, invalid `defaultValue`, invalid `target`/`minItems`/`maxItems`/`onDelete` constraints, missing/cyclic `extends`, invalid or loosening `refinements`, contradictory `filters` (including across ancestors), invalid BCP 47 `labels` keys, empty vocabulary values, or duplicate `aliases` are rejected with 400. Non-blocking issues (missing aspect `description`, unknown `target` aspect, shadowing an inherited property name, inherited `defaultValue` failing refinements, or unknown filter keys in `filters`/`validationFilters`/`refinements`) are returned in the optional `warnings` array of the 200 response and are not persisted.'
          requestBody:
             required: true
             content:
@@ -993,6 +993,7 @@ paths:
             - aspects
          summary: Delete an aspect
          operationId: deleteAspect
+         description: Deletes an aspect. Admin only. Returns 400 if another aspect extends this aspect.
          parameters:
             - $ref: "#/components/parameters/UUID"
          responses:
@@ -3640,6 +3641,16 @@ components:
             scopeNote:
                type: string
                description: Optional scope note clarifying what the aspect includes and excludes (trimmed, non-empty)
+            extends:
+               type: array
+               description: Optional list of unique existing parent aspect UUIDs this aspect inherits from (multiple inheritance allowed, cycles rejected)
+               items:
+                  type: string
+            refinements:
+               type: object
+               description: Optional tightening-only refinements for inherited properties, keyed by qualified defining key (`<ancestorUuid>:<propertyName>`)
+               additionalProperties:
+                  $ref: "#/components/schemas/AspectPropertyRefinement"
             filters:
                $ref: "#/components/schemas/NodeFilters"
                description: Filters enforced whenever a node is created or updated with this aspect
@@ -3656,6 +3667,40 @@ components:
                type: string
                format: date-time
                description: When the aspect was last modified
+      AspectPropertyRefinement:
+         type: object
+         additionalProperties: false
+         description: Tightening-only constraints applied to an inherited property. `type`, `arrayType`, `defaultValue`, `target`, and `onDelete` cannot be refined.
+         properties:
+            required:
+               type: boolean
+               enum: [true]
+               description: Tighten an optional inherited property to required
+            readonly:
+               type: boolean
+               enum: [true]
+               description: Tighten an inherited property to write-once readonly
+            validationList:
+               type: array
+               description: Subset of the parent's validationList (or introduces a list when the parent has none)
+               items:
+                  oneOf:
+                     - type: string
+                     - type: number
+            validationRegex:
+               type: string
+               description: Additional JavaScript regular expression that values must also match
+            validationFilters:
+               $ref: "#/components/schemas/NodeFilters"
+               description: Additional filters that referenced nodes must also satisfy
+            minItems:
+               type: integer
+               minimum: 1
+               description: Tighter minimum array length (>= parent's effective minItems)
+            maxItems:
+               type: integer
+               minimum: 2
+               description: Tighter maximum array length (<= parent's effective maxItems)
       AspectUploadResponse:
          description: Saved aspect returned by upload, with optional non-persisted upload warnings.
          allOf:

@@ -125,6 +125,8 @@ export async function parseAspectUpload(
 			...(rawPayload.labels !== undefined ? { labels: rawPayload.labels } : {}),
 			...(rawPayload.aliases !== undefined ? { aliases: rawPayload.aliases } : {}),
 			...(rawPayload.scopeNote !== undefined ? { scopeNote: rawPayload.scopeNote } : {}),
+			...(rawPayload.extends !== undefined ? { extends: rawPayload.extends } : {}),
+			...(rawPayload.refinements !== undefined ? { refinements: rawPayload.refinements } : {}),
 			filters: rawPayload.filters ?? [],
 			properties: rawPayload.properties ?? [],
 		});

@@ -31,6 +31,16 @@ export interface AspectProperty {
 	onDelete?: AspectOnDeletePolicy;
 }
 
+export interface AspectPropertyRefinement {
+	required?: true;
+	readonly?: true;
+	validationList?: AspectValidationListValue[];
+	validationRegex?: string;
+	validationFilters?: NodeFilters;
+	minItems?: number;
+	maxItems?: number;
+}
+
 /**
  * AspectData - Immutable configuration data for aspects
  * Aspects define metadata schemas for nodes
@@ -44,6 +54,8 @@ export interface AspectData {
 	readonly labels?: Record<string, string>;
 	readonly aliases?: string[];
 	readonly scopeNote?: string;
+	readonly extends?: string[];
+	readonly refinements?: Record<string, AspectPropertyRefinement>;
 	readonly filters: NodeFilters;
 	readonly properties: AspectProperty[];
 	readonly createdTime: string;

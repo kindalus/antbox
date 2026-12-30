@@ -1,19 +1,38 @@
+import { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
+import {
+	AspectHierarchySnapshot,
+	validateAspectInHierarchy,
+} from "domain/aspects/aspect_hierarchy.ts";
+import { aspectWarnings } from "domain/aspects/aspect_warnings.ts";
+import type { AspectData } from "domain/configuration/aspect_data.ts";
+import { AspectDataSchema } from "domain/configuration/aspect_schema.ts";
+import { BUILTIN_ASPECTS } from "domain/configuration/builtin_aspects.ts";
+import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
+import type { ConfigurationRepository } from "domain/configuration/configuration_repository.ts";
+import { NodeFactory } from "domain/node_factory.ts";
+import type { NodeLike } from "domain/node_like.ts";
+import type { NodeFilters } from "domain/nodes/node_filter.ts";
+import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
+import { Nodes } from "domain/nodes/nodes.ts";
 import type { AntboxError } from "shared/antbox_error.ts";
 import { BadRequestError, ForbiddenError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
+import { Logger } from "shared/logger.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import type { AuthenticationContext } from "../security/authentication_context.ts";
-import type { ConfigurationRepository } from "domain/configuration/configuration_repository.ts";
-import type { AspectData } from "domain/configuration/aspect_data.ts";
-import { AspectDataSchema } from "domain/configuration/aspect_schema.ts";
-import { aspectWarnings } from "domain/aspects/aspect_warnings.ts";
-import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
-import { BUILTIN_ASPECTS } from "domain/configuration/builtin_aspects.ts";
-import { Logger } from "shared/logger.ts";
+import { AspectHierarchy } from "./aspect_hierarchy.ts";
 
 export interface CreateAspectData extends Omit<AspectData, "createdTime" | "modifiedTime"> {}
 
 export type AspectUploadResult = AspectData & { warnings?: string[] };
+
+export interface AspectsServiceOptions {
+	readonly hierarchy?: AspectHierarchy;
+	readonly findNodes?: (filters: NodeFilters) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
+}
+
+const MAX_REPORTED_NODES = 10;
 
 /**
  * AspectsService - Manages aspects in the configuration repository
@@ -22,7 +41,18 @@ export type AspectUploadResult = AspectData & { warnings?: string[] };
  * Note: Aspects can be updated (filters and properties can change)
  */
 export class AspectsService {
-	constructor(private readonly configRepo: ConfigurationRepository) {}
+	readonly #hierarchy: AspectHierarchy;
+	readonly #findNodes?: (filters: NodeFilters) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly #getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
+
+	constructor(
+		private readonly configRepo: ConfigurationRepository,
+		options: AspectsServiceOptions = {},
+	) {
+		this.#hierarchy = options.hierarchy ?? new AspectHierarchy(configRepo, { cache: false });
+		this.#findNodes = options.findNodes;
+		this.#getNode = options.getNode;
+	}
 
 	async createAspect(
 		ctx: AuthenticationContext,
@@ -114,15 +144,50 @@ export class AspectsService {
 			return left(ValidationError.from(...errors));
 		}
 
-		const savedOrErr = await this.configRepo.save("aspects", validation.data as AspectData);
+		const candidate = validation.data as AspectData;
+
+		const existingListOrErr = await this.configRepo.list("aspects");
+		if (existingListOrErr.isLeft()) {
+			return left(existingListOrErr.value);
+		}
+		const existingAspects = [...BUILTIN_ASPECTS, ...existingListOrErr.value];
+		const previous = existingAspects.find((a) => a.uuid === candidate.uuid);
+
+		const hierarchyErrors = validateAspectInHierarchy(candidate, existingAspects);
+		if (hierarchyErrors.length > 0) {
+			return left(
+				ValidationError.from(...hierarchyErrors.map((msg) => new BadRequestError(msg))),
+			);
+		}
+
+		const extendsChanged = previous !== undefined &&
+			!sameStringSet(previous.extends ?? [], candidate.extends ?? []);
+		if (extendsChanged && this.#findNodes) {
+			const allWithCandidate = [
+				...existingAspects.filter((a) => a.uuid !== candidate.uuid),
+				candidate,
+			];
+			const candidateHierarchy = new AspectHierarchySnapshot(allWithCandidate);
+			const impactOrErr = await this.#validateExistingNodesForHierarchyChange(
+				candidate.uuid,
+				candidateHierarchy,
+			);
+			if (impactOrErr.isLeft()) {
+				return left(impactOrErr.value);
+			}
+		}
+
+		const savedOrErr = await this.configRepo.save("aspects", candidate);
 		if (savedOrErr.isLeft()) {
 			return savedOrErr;
 		}
 
-		const allOrErr = await this.configRepo.list("aspects");
-		const allAspects = allOrErr.isRight()
-			? [...BUILTIN_ASPECTS, ...allOrErr.value]
-			: [...BUILTIN_ASPECTS, savedOrErr.value];
+		this.#hierarchy.invalidate();
+
+		const allAspects = [
+			...existingAspects.filter((a) => a.uuid !== savedOrErr.value.uuid),
+			savedOrErr.value,
+		];
 
 		const warnings = aspectWarnings(savedOrErr.value, allAspects);
 		for (const warning of warnings) {
@@ -134,6 +199,72 @@ export class AspectsService {
 		}
 
 		return right(savedOrErr.value);
+	}
+
+	async #validateExistingNodesForHierarchyChange(
+		aspectUuid: string,
+		candidateHierarchy: AspectHierarchySnapshot,
+	): Promise<Either<AntboxError, void>> {
+		if (!this.#findNodes) return right(undefined);
+
+		const affectedAspects = candidateHierarchy.selfAndDescendantsOf(aspectUuid);
+		const nodesOrErr = await this.#findNodes([["aspects", "contains-any", affectedAspects]]);
+		if (nodesOrErr.isLeft()) {
+			return left(nodesOrErr.value);
+		}
+
+		const nodes = nodesOrErr.value;
+		if (nodes.length === 0) return right(undefined);
+
+		// 1. Check same-branch conflicts
+		const conflictUuids: string[] = [];
+		for (const node of nodes) {
+			if (!Nodes.hasAspects(node) || !node.aspects?.length) continue;
+			if (candidateHierarchy.findSameBranchConflict(node.aspects)) {
+				conflictUuids.push(node.uuid);
+			}
+		}
+		if (conflictUuids.length > 0) {
+			const shown = conflictUuids.slice(0, MAX_REPORTED_NODES).join(", ");
+			const extra = conflictUuids.length > MAX_REPORTED_NODES
+				? ` (and ${conflictUuids.length - MAX_REPORTED_NODES} more)`
+				: "";
+			return left(
+				new BadRequestError(
+					`Cannot change extends of '${aspectUuid}': nodes would have an aspect and its ancestor: ${shown}${extra}`,
+				),
+			);
+		}
+
+		// 2. Dry-run validation against candidate hierarchy
+		const getNode = this.#getNode ??
+			((uuid: string) => Promise.resolve(left(new NodeNotFoundError(uuid))));
+		const rules = new NodeAspectRules(this.configRepo, getNode);
+		const failures: string[] = [];
+
+		for (const node of nodes) {
+			const cloneOrErr = NodeFactory.from<NodeLike>(structuredClone(node.metadata));
+			if (cloneOrErr.isLeft()) continue;
+			const result = await rules.validateWithHierarchy(cloneOrErr.value, candidateHierarchy);
+			if (result.isLeft()) {
+				const firstReason = result.value.errors[0]?.message ?? result.value.message;
+				failures.push(`${node.uuid}: ${firstReason}`);
+			}
+		}
+
+		if (failures.length > 0) {
+			const shown = failures.slice(0, MAX_REPORTED_NODES).join("; ");
+			const extra = failures.length > MAX_REPORTED_NODES
+				? ` (and ${failures.length - MAX_REPORTED_NODES} more)`
+				: "";
+			return left(
+				new BadRequestError(
+					`Cannot change extends of '${aspectUuid}': existing nodes fail validation: ${shown}${extra}`,
+				),
+			);
+		}
+
+		return right(undefined);
 	}
 
 	async deleteAspect(
@@ -150,7 +281,19 @@ export class AspectsService {
 			return left(new BadRequestError("Cannot delete builtin aspects"));
 		}
 
-		return this.configRepo.delete("aspects", uuid);
+		const hierarchy = await this.#hierarchy.get();
+		const children = hierarchy.directChildrenOf(uuid);
+		if (children.length > 0) {
+			return left(
+				new BadRequestError(`Aspect '${uuid}' is extended by: ${children.join(", ")}`),
+			);
+		}
+
+		const deletedOrErr = await this.configRepo.delete("aspects", uuid);
+		if (deletedOrErr.isRight()) {
+			this.#hierarchy.invalidate();
+		}
+		return deletedOrErr;
 	}
 
 	async exportAspect(
@@ -176,4 +319,10 @@ export class AspectsService {
 	#isAdmin(ctx: AuthenticationContext): boolean {
 		return ctx.principal.groups.includes(ADMINS_GROUP_UUID);
 	}
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	const setA = new Set(a);
+	return b.every((item) => setA.has(item));
 }

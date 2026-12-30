@@ -49,6 +49,9 @@ interface NodeServiceProxy {
 	 *
 	 * Aspect properties are not top-level fields: write them as "aspectUuid:propertyName"
 	 * (or "properties.aspectUuid:propertyName"). A bare field such as "status" never matches one.
+	 * `aspects` filters include subtypes automatically; inherited keys like "invoice:date" resolve
+	 * to their defining ancestor ("document:date") scoped to the subtype. Unknown or ambiguous
+	 * filter fields fail with 400.
 	 */
 	find(
 		filters: NodeFilters,
@@ -293,6 +296,20 @@ interface AspectData {
 	labels?: Record<string, string>; // BCP 47 language tags -> trimmed, non-empty strings
 	aliases?: string[]; // trimmed, non-empty; unique ignoring case and spaces
 	scopeNote?: string; // trimmed, non-empty; clarifies what the aspect includes/excludes
+	extends?: string[]; // existing parent aspect UUIDs (multiple inheritance; no cycles)
+	// Tightening-only overrides for inherited properties, keyed by "<ancestorUuid>:<propName>"
+	refinements?: Record<
+		string,
+		{
+			required?: true;
+			readonly?: true;
+			validationList?: Array<string | number>;
+			validationRegex?: string;
+			validationFilters?: NodeFilters1D | NodeFilters2D;
+			minItems?: number;
+			maxItems?: number;
+		}
+	>;
 	properties: AspectProperty[];
 	// Required ([] when omitted on upload). Arrays only, no filter strings, no "fulltext".
 	// "@field" conditions read the node's parent folder, as in searches (also in folder, feature

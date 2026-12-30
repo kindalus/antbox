@@ -1,4 +1,5 @@
 import type { AspectData, AspectProperty } from "domain/configuration/aspect_data.ts";
+import type { EffectiveAspectProperty } from "./aspect_hierarchy.ts";
 import type { AspectableNode } from "domain/node_like.ts";
 import type { AntboxError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
@@ -19,9 +20,29 @@ import {
 export class Aspects {
 	static specificationFrom(aspect: AspectData): Specification<AspectableNode> {
 		const specs = aspect.properties.map((p: AspectProperty) =>
-			Aspects.#propertySpecificationFrom(aspect, p)
+			Aspects.#propertySpecificationFrom(Aspects.propertyName(aspect, p), p, [])
 		);
 
+		return Aspects.#combineSpecs(specs);
+	}
+
+	static specificationFromEffective(
+		properties: readonly EffectiveAspectProperty[],
+	): Specification<AspectableNode> {
+		const specs = properties.map((entry) =>
+			Aspects.#propertySpecificationFrom(
+				entry.key,
+				entry.property,
+				entry.extraValidationRegexes,
+			)
+		);
+
+		return Aspects.#combineSpecs(specs);
+	}
+
+	static #combineSpecs(
+		specs: Specification<AspectableNode>[],
+	): Specification<AspectableNode> {
 		if (!specs.length) {
 			return specificationFn((_n) => right(true));
 		}
@@ -44,12 +65,19 @@ export class Aspects {
 	 * (`undefined`, `null`, `""`, and `[]` for arrays) pass; `required` and uuid references are
 	 * checked elsewhere.
 	 */
-	static validateValue(property: AspectProperty, value: unknown): Either<ValidationError, true> {
+	static validateValue(
+		property: AspectProperty,
+		value: unknown,
+		extraValidationRegexes: readonly string[] = [],
+	): Either<ValidationError, true> {
 		const errors = [
 			Aspects.#checkType(property, value),
 			Aspects.#checkArrayBounds(property, value),
 			Aspects.#checkValidationList(property, value),
 			Aspects.#checkValidationRegex(property, value),
+			...extraValidationRegexes.map((pattern) =>
+				Aspects.#checkValidationRegex({ ...property, validationRegex: pattern }, value)
+			),
 		].filter((error): error is AntboxError => error !== undefined);
 
 		return errors.length ? left(ValidationError.from(...errors)) : right(true);
@@ -76,17 +104,17 @@ export class Aspects {
 	}
 
 	static #propertySpecificationFrom(
-		aspect: AspectData,
+		qualifiedName: string,
 		property: AspectProperty,
+		extraValidationRegexes: readonly string[],
 	): Specification<AspectableNode> {
-		const name = Aspects.propertyName(aspect, property);
 		return specificationFn((n) => {
-			const value = n.properties[name];
+			const value = n.properties[qualifiedName];
 			if (property.required && Aspects.#isMissingValue(property, value)) {
 				return left(ValidationError.from(new PropertyRequiredError(property.title)));
 			}
 
-			return Aspects.validateValue(property, value);
+			return Aspects.validateValue(property, value, extraValidationRegexes);
 		});
 	}
 

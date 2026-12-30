@@ -1,3 +1,4 @@
+import { AspectHierarchySnapshot } from "domain/aspects/aspect_hierarchy.ts";
 import type { AspectProperty } from "domain/configuration/aspect_data.ts";
 import { BUILTIN_ASPECTS } from "domain/configuration/builtin_aspects.ts";
 import type { ConfigurationRepository } from "domain/configuration/configuration_repository.ts";
@@ -54,6 +55,7 @@ export async function prepareDeleteReferences(
 	}
 
 	const aspects = [...BUILTIN_ASPECTS, ...aspectsOrErr.value];
+	const hierarchy = new AspectHierarchySnapshot(aspects);
 	const uuidProperties: Array<{ aspectUuid: string; property: AspectProperty }> = [];
 	for (const aspect of aspects) {
 		for (const property of aspect.properties) {
@@ -77,7 +79,7 @@ export async function prepareDeleteReferences(
 	const unsetByNodeUuid = new Map<string, NodeUnsetPlan>();
 
 	for (const { aspectUuid, property } of uuidProperties) {
-		const candidateNodes = filterCandidatesByTarget(nodesToDelete, property);
+		const candidateNodes = filterCandidatesByTarget(nodesToDelete, property, hierarchy);
 		if (candidateNodes.length === 0) {
 			continue;
 		}
@@ -121,8 +123,9 @@ export async function prepareDeleteReferences(
 			}
 
 			// policy === "unset"
-			if (property.type === "uuid") {
-				if (property.required) {
+			const effectiveProperty = effectivePropertyForNode(refNode, propKey, property, hierarchy);
+			if (effectiveProperty.type === "uuid") {
+				if (effectiveProperty.required) {
 					addBlocking(
 						blockingGroups,
 						deletedByUuid.get(referencedUuids[0])!,
@@ -142,7 +145,7 @@ export async function prepareDeleteReferences(
 				(item) => !(typeof item === "string" && deletedByUuid.has(item)),
 			);
 
-			const blockReason = arrayUnsetBlockReason(property, remaining.length);
+			const blockReason = arrayUnsetBlockReason(effectiveProperty, remaining.length);
 			if (blockReason) {
 				for (const targetUuid of referencedUuids) {
 					addBlocking(
@@ -241,17 +244,36 @@ async function collectSubtree(
 function filterCandidatesByTarget(
 	nodes: readonly NodeLike[],
 	property: AspectProperty,
+	hierarchy: AspectHierarchySnapshot,
 ): NodeLike[] {
 	if (property.target === undefined) {
 		return [...nodes];
 	}
 
 	const targets = Array.isArray(property.target) ? property.target : [property.target];
+	const allowedAspects = new Set(
+		targets.flatMap((targetAspect) => hierarchy.selfAndDescendantsOf(targetAspect)),
+	);
 	return nodes.filter((node) => {
 		if (!Nodes.hasAspects(node)) return false;
 		const nodeAspects = node.aspects ?? [];
-		return targets.some((targetAspect) => nodeAspects.includes(targetAspect));
+		return nodeAspects.some((aspectUuid) => allowedAspects.has(aspectUuid));
 	});
+}
+
+function effectivePropertyForNode(
+	refNode: NodeLike,
+	propKey: string,
+	baseProperty: AspectProperty,
+	hierarchy: AspectHierarchySnapshot,
+): AspectProperty {
+	if (!Nodes.hasAspects(refNode) || !refNode.aspects?.length) {
+		return baseProperty;
+	}
+	const match = hierarchy
+		.effectivePropertiesForAspects(refNode.aspects)
+		.find((entry) => entry.key === propKey);
+	return match?.property ?? baseProperty;
 }
 
 async function findReferencingNodes(

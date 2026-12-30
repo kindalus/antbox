@@ -205,11 +205,19 @@ Critical rules:
   stored; once a value is stored, later updates silently keep it
 - aspect upload rejects an invalid `validationRegex`, `validationList` values failing
   `validationRegex`, a `defaultValue` that breaks the property's own rules, invalid
-  `target`/`minItems`/`maxItems`/`onDelete` rules, contradictory `filters`, and duplicate property
-  names; unknown keys are dropped; unknown `target` aspects emit a warning
+  `target`/`minItems`/`maxItems`/`onDelete` rules, missing or cyclic `extends`, invalid or
+  loosening `refinements`, contradictory `filters` (including across ancestors), and duplicate
+  property names; unknown keys are dropped; unknown `target` aspects, shadowed inherited names,
+  inherited defaults failing refinements, and unknown filter keys emit warnings
+- aspect inheritance (`extends`, `refinements`): inherited properties keep their defining aspect's
+  key (e.g. `document:date`), nodes allow at most one aspect per branch (ancestors are not stored),
+  `aspects` filters and `target` automatically match descendants, `invoice:date` resolves in
+  filters and `${invoice:date}` (never on write), and searches reject unknown or ambiguous filter
+  fields with 400
 - uuid/uuid[] aspect properties are existence-validated against nodes, enforce `target` aspects
-  when set, and enforce `onDelete` (`"restrict"` by default, or `"unset"` which clears references as
-  system unless `required` or below `minItems`) when a referenced node is deleted
+  (including descendants) when set, and enforce `onDelete` (`"restrict"` by default, or `"unset"`
+  which clears references as system unless `required` or below `minItems`) when a referenced node
+  is deleted
 
 ## 6. Features: Generation with Action/Extension/AI Tool Focus
 

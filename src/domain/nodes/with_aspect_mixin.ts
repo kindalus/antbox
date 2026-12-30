@@ -79,22 +79,19 @@ export function WithAspectMixin<TBase extends Constructor>(Base: TBase) {
 
 			if (shouldUpdateProperties) {
 				const nextProperties: NodeProperties = {};
-				const baseProperties = (metadata.properties ?? this._properties) as Record<
-					string,
-					unknown
-				>;
+				if (nextAspects.length > 0) {
+					const baseProperties = (metadata.properties ?? this._properties) as Record<
+						string,
+						unknown
+					>;
 
-				for (const [key, value] of Object.entries(baseProperties)) {
-					if (value === undefined) {
-						continue;
+					for (const [key, value] of Object.entries(baseProperties)) {
+						if (value === undefined) {
+							continue;
+						}
+
+						nextProperties[key] = value;
 					}
-
-					const aspectPrefix = key.split(":")[0];
-					if (!nextAspects.includes(aspectPrefix)) {
-						continue;
-					}
-
-					nextProperties[key] = value;
 				}
 
 				this._properties = nextProperties;

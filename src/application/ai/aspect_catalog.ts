@@ -1,3 +1,7 @@
+import {
+	AspectHierarchySnapshot,
+	type EffectiveAspectProperty,
+} from "domain/aspects/aspect_hierarchy.ts";
 import type { AspectData, AspectProperty } from "domain/configuration/aspect_data.ts";
 
 /** Values of one validationList shown before the rest is summarised. */
@@ -11,21 +15,23 @@ const MAX_CATALOG_CHARS = 12_000;
 
 const HEADER = [
 	"## Aspect catalog",
-	'Aspects classify nodes. Select an aspect with ["aspects","contains","<uuid>"] and filter its properties as "<uuid>:<property>". Listed values are the only valid ones; use them exactly.',
+	'Aspects classify nodes. Select an aspect with ["aspects","contains","<uuid>"] (which includes subtypes) and filter its properties as "<uuid>:<property>" (inherited properties use the defining aspect\'s key, e.g. "document:date"). Listed values are the only valid ones; use them exactly.',
 ].join("\n");
 
 /**
- * A compact description of the aspects for a system prompt: `uuid (title) — description [aliases: …] [scope: …]`
+ * A compact description of the aspects for a system prompt: `uuid (title) extends … — description [aliases: …] [scope: …]`
  * followed by one line per property, `name "title": type<arrayType> [allowed values] (required) — description [aliases: …]`.
+ * Inherited properties show their full defining key and origin (`inherited from <aspect>`).
  * The title is shown only when it says more than the name.
  */
 export function formatAspectCatalog(aspects: readonly AspectData[]): string {
 	if (aspects.length === 0) return `${HEADER}\nNo aspects are defined.`;
 
+	const hierarchy = new AspectHierarchySnapshot(aspects);
 	const lines = [HEADER];
 	let size = HEADER.length;
 	for (const [index, aspect] of aspects.entries()) {
-		const block = formatAspect(aspect);
+		const block = formatAspect(aspect, hierarchy);
 		if (size + block.length > MAX_CATALOG_CHARS) {
 			lines.push(`(${aspects.length - index} more aspects not listed)`);
 			break;
@@ -36,10 +42,11 @@ export function formatAspectCatalog(aspects: readonly AspectData[]): string {
 	return lines.join("\n");
 }
 
-function formatAspect(aspect: AspectData): string {
+function formatAspect(aspect: AspectData, hierarchy: AspectHierarchySnapshot): string {
 	const parts = [
 		`- ${aspect.uuid}${aspect.title && aspect.title !== aspect.uuid ? ` (${aspect.title})` : ""}`,
 	];
+	if (aspect.extends?.length) parts.push(`extends ${aspect.extends.join(", ")}`);
 	const description = truncateText(aspect.description);
 	if (description) parts.push(`— ${description}`);
 	const aliases = formatAliases(aspect.aliases);
@@ -48,11 +55,14 @@ function formatAspect(aspect: AspectData): string {
 	if (scopeNote) parts.push(`[scope: ${scopeNote}]`);
 
 	const head = parts.join(" ");
-	return [head, ...aspect.properties.map((property) => `  - ${formatProperty(property)}`)]
+	const effective = hierarchy.effectivePropertiesOf(aspect.uuid);
+	return [head, ...effective.map((entry) => `  - ${formatEffectiveProperty(entry)}`)]
 		.join("\n");
 }
 
-function formatProperty(property: AspectProperty): string {
+function formatEffectiveProperty(entry: EffectiveAspectProperty): string {
+	const property = entry.property;
+	const displayName = entry.inherited ? entry.key : property.name;
 	const title = saysMoreThanName(property) ? ` "${property.title}"` : "";
 	const type = property.type === "array" && property.arrayType
 		? `array<${property.arrayType}>`
@@ -60,12 +70,18 @@ function formatProperty(property: AspectProperty): string {
 	const values = property.validationList?.length
 		? ` ${formatValues(property.validationList)}`
 		: "";
-	const required = property.required ? " (required)" : "";
+
+	const flags: string[] = [];
+	if (property.required) flags.push("required");
+	if (entry.inherited) flags.push(`inherited from ${entry.definedBy}`);
+	if (entry.refined) flags.push("refined");
+	const flagsPart = flags.length ? ` (${flags.join(", ")})` : "";
+
 	const description = truncateText(property.description);
 	const descPart = description ? ` — ${description}` : "";
 	const aliases = formatAliases(property.aliases);
 	const aliasesPart = aliases ? ` ${aliases}` : "";
-	return `${property.name}${title}: ${type}${values}${required}${descPart}${aliasesPart}`;
+	return `${displayName}${title}: ${type}${values}${flagsPart}${descPart}${aliasesPart}`;
 }
 
 function formatAliases(aliases: readonly string[] | undefined): string | undefined {

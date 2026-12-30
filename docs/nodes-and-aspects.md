@@ -195,6 +195,8 @@ interface AspectData {
 	labels?: Record<string, string>; // BCP 47 language tag keys; trimmed, non-empty values
 	aliases?: string[]; // trimmed, non-empty; no duplicates ignoring case and spaces
 	scopeNote?: string; // trimmed, non-empty; clarifies what the aspect includes/excludes
+	extends?: string[]; // existing parent aspect UUIDs (multiple inheritance allowed; no cycles)
+	refinements?: Record<string, AspectPropertyRefinement>; // tightening-only rules on inherited keys
 	filters: NodeFilters; // required; [] when omitted on upload
 	properties: AspectProperty[]; // [] when omitted on upload
 	createdTime: string;
@@ -259,7 +261,8 @@ Validation fields:
   at least `minItems` elements.
 - `target`: checked only for `uuid` and `array` with `arrayType: "uuid"`. Accepts a single aspect
   UUID or a non-empty list of unique aspect UUIDs. Every referenced node must carry at least one of
-  those aspects. Targeting an aspect that does not exist yet is allowed on upload with a warning.
+  those aspects or any of their descendants. Targeting an aspect that does not exist yet is allowed
+  on upload with a warning.
 - `onDelete`: allowed only for `uuid` and `array` with `arrayType: "uuid"`. Defaults to
   `"restrict"`. Before deleting a node (or a folder and all its descendants), Antbox checks all
   external references: `"restrict"` rejects the delete with `400`; `"unset"` clears the reference
@@ -352,11 +355,39 @@ values. Setting a key to `null` (or to `""` in a non-`string` property) removes 
 the property's `defaultValue` when there is one; a `readonly` property that has a stored value keeps
 it. Removing an aspect from `aspects` drops its properties.
 
+### Aspect Inheritance (`extends` and `refinements`)
+
+An aspect can extend one or more existing aspects (`extends: ["document"]`). Multiple inheritance
+and diamond hierarchies are supported; direct or indirect cycles are rejected on upload.
+
+- **Inherited property keys keep their defining aspect's prefix.** If `invoice` extends `document`
+  (which defines `date`), nodes with `invoice` store `document:date`, not `invoice:date`. Sending
+  `invoice:date` on write is treated as an undeclared property and dropped.
+- **Ancestor `filters` apply to children.** Every ancestor's `filters` must be satisfied by a node
+  carrying the child aspect. Upload rejects ancestor + child `filters` that contradict across all
+  OR groups.
+- **One aspect per branch.** Ancestors are not materialized into `node.aspects`, and a node cannot
+  declare both an aspect and one of its ancestors (e.g. `["invoice", "document"]` fails validation;
+  keep only `"invoice"`). Sibling aspects from different branches are allowed.
+- **`refinements`** tighten inherited properties keyed by their defining key (`"document:status"`).
+  Allowed fields: `required: true`, `readonly: true`, `validationList` (subset of parent's list),
+  `validationRegex` (accumulated — all patterns must match), `validationFilters` (accumulated),
+  `minItems` (`>=` parent), and `maxItems` (`<=` parent). `type`, `arrayType`, `defaultValue`,
+  `target`, and `onDelete` cannot be refined. Incompatible refinements from multiple parents (empty
+  `validationList` intersection or `minItems > maxItems`) are rejected on upload; an inherited
+  `defaultValue` that fails a refinement emits a warning.
+- **Changing `extends` on an aspect in use** checks existing nodes carrying the aspect or its
+  descendants: upload fails if any node would carry an aspect and an ancestor, or fails dry-run
+  validation against the candidate hierarchy (reporting up to 10 node UUIDs).
+- **Deleting an extended aspect** is rejected with `400` while any aspect lists it in `extends`.
+- Defining an own property with the same `name` as an inherited property is allowed with a warning.
+
 ### Changing or Deleting an Aspect
 
-- Re-uploading an aspect does not re-validate or reindex the nodes that use it. The new rules apply
-  on each node's next update, which can then fail validation.
-- Deleting an aspect does not change the nodes that use it. Their next update fails with
+- Re-uploading an aspect does not re-validate or reindex the nodes that use it, except when
+  `extends` changes (see above). Property rule changes apply on each node's next update.
+- Deleting an aspect that is extended by another aspect is rejected with `400`. Deleting an
+  unextended aspect does not change the nodes that use it; their next update fails with
   `Aspect(s) not found: <uuid>` unless that update also removes the uuid from `aspects`. Creating a
   node with a missing aspect fails the same way.
 

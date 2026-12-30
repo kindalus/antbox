@@ -1,3 +1,5 @@
+import { expandAspectHierarchy } from "domain/aspects/aspect_filters.ts";
+import type { AspectHierarchySnapshot } from "domain/aspects/aspect_hierarchy.ts";
 import type { NodeLike } from "domain/node_like.ts";
 import {
 	isNodeFilters2D,
@@ -46,13 +48,20 @@ export async function filtersSatisfiedBy(
 	filters: NodeFilters,
 	node: NodeLike,
 	getNode: GetNode,
+	hierarchy?: AspectHierarchySnapshot,
 ): Promise<ValidationResult> {
-	if (!hasParentFilter(filters) || !NodeFiltersSchema.safeParse(filters).success) {
+	if (!NodeFiltersSchema.safeParse(filters).success) {
 		return NodesFilters.satisfiedBy(filters, node);
 	}
 
+	const effectiveFilters = hierarchy ? expandAspectHierarchy(filters, hierarchy) : filters;
+
+	if (!hasParentFilter(effectiveFilters)) {
+		return NodesFilters.satisfiedBy(effectiveFilters, node);
+	}
+
 	const parent = await loadParent(node, getNode);
-	const satisfied = toGroups(filters).some((group) => {
+	const satisfied = toGroups(effectiveFilters).some((group) => {
 		const own = group.filter(([field]) => !isParentField(field));
 		const atParent = group
 			.filter(([field]) => isParentField(field))

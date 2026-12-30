@@ -1,5 +1,6 @@
 import { Either, left, right } from "shared/either.ts";
 import { Logger } from "shared/logger.ts";
+import type { AspectHierarchySnapshot } from "./aspects/aspect_hierarchy.ts";
 import type { NodeLike } from "./node_like.ts";
 import {
 	type Specification,
@@ -126,14 +127,22 @@ const UNSATISFIABLE: NodeFilter = ["uuid", "in", []];
  * The value keeps its type, so numbers compare as numbers and arrays serve array operators. A
  * condition whose field has no value (undefined, null or an empty string), or whose array
  * operator gets a value that is not an array, is replaced by one that never holds.
+ * When `hierarchy` is provided, inherited keys like `${invoice:date}` resolve to `document:date`.
  */
-export function resolveSelfReferences(filters: NodeFilters, self: NodeLike): NodeFilters {
+export function resolveSelfReferences(
+	filters: NodeFilters,
+	self: NodeLike,
+	hierarchy?: AspectHierarchySnapshot,
+): NodeFilters {
 	const resolve = (filter: NodeFilter): NodeFilter => {
 		const [field, operator, value] = filter;
 		const reference = selfReferenceField(value);
 		if (reference === undefined) return filter;
 
-		const resolved = nodeFieldValue(self, reference);
+		const resolvedPath = resolveSelfReferencePath(reference, hierarchy);
+		if (resolvedPath === undefined) return UNSATISFIABLE;
+
+		const resolved = nodeFieldValue(self, resolvedPath);
 		if (resolved === undefined || resolved === null || resolved === "") return UNSATISFIABLE;
 		if (ARRAY_VALUE_OPERATORS.has(operator) && !Array.isArray(resolved)) return UNSATISFIABLE;
 		return [field, operator, resolved];
@@ -142,6 +151,33 @@ export function resolveSelfReferences(filters: NodeFilters, self: NodeLike): Nod
 	return isNodeFilters2D(filters)
 		? filters.map((group) => group.map(resolve))
 		: (filters as NodeFilters1D).map(resolve);
+}
+
+function resolveSelfReferencePath(
+	reference: string,
+	hierarchy?: AspectHierarchySnapshot,
+): string | undefined {
+	if (!hierarchy) return reference;
+
+	const hasPropsPrefix = reference.startsWith("properties.");
+	const inner = hasPropsPrefix ? reference.slice("properties.".length) : reference;
+	const colonIndex = inner.indexOf(":");
+	if (colonIndex <= 0) return reference;
+
+	const aspectUuid = inner.slice(0, colonIndex);
+	const rest = inner.slice(colonIndex + 1);
+	const dotIndex = rest.indexOf(".");
+	const propName = dotIndex >= 0 ? rest.slice(0, dotIndex) : rest;
+	const subpath = dotIndex >= 0 ? rest.slice(dotIndex) : "";
+
+	const resolution = hierarchy.resolvePropertyKey(aspectUuid, propName);
+	if (resolution.status === "inherited") {
+		return `${hasPropsPrefix ? "properties." : ""}${resolution.key}${subpath}`;
+	}
+	if (resolution.status === "ambiguous") {
+		return undefined;
+	}
+	return reference;
 }
 
 type FilterFn = <T>(a: T, b: T) => boolean;

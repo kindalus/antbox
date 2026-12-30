@@ -268,6 +268,107 @@ const AspectPropertiesSchema = z.array(AspectPropertySchema).superRefine((proper
 	}
 });
 
+const AspectRefinementSchema = z.object({
+	required: z.literal(true, { message: "Refinement 'required' can only be true" }).optional(),
+	readonly: z.literal(true, { message: "Refinement 'readonly' can only be true" }).optional(),
+	validationList: z.array(AspectValidationListValueSchema).optional(),
+	validationRegex: z.string().optional(),
+	validationFilters: NodeFiltersSchema.optional(),
+	minItems: z.number().optional(),
+	maxItems: z.number().optional(),
+}).strict().superRefine((refinement, ctx) => {
+	if (refinement.minItems !== undefined) {
+		if (!Number.isInteger(refinement.minItems) || refinement.minItems < 1) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["minItems"],
+				message: "minItems must be an integer >= 1",
+			});
+		}
+	}
+
+	if (refinement.maxItems !== undefined) {
+		if (!Number.isInteger(refinement.maxItems) || refinement.maxItems < 2) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["maxItems"],
+				message: "maxItems must be an integer >= 2",
+			});
+		}
+	}
+
+	if (
+		refinement.minItems !== undefined &&
+		refinement.maxItems !== undefined &&
+		Number.isInteger(refinement.minItems) &&
+		Number.isInteger(refinement.maxItems) &&
+		refinement.minItems > refinement.maxItems
+	) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["minItems"],
+			message:
+				`minItems (${refinement.minItems}) cannot be greater than maxItems (${refinement.maxItems})`,
+		});
+	}
+
+	const regexError = refinement.validationRegex === undefined
+		? undefined
+		: Aspects.regexError(refinement.validationRegex);
+	if (regexError) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["validationRegex"],
+			message: `validationRegex is not a valid JavaScript regular expression: ${regexError}`,
+		});
+	}
+
+	if (
+		refinement.validationRegex !== undefined &&
+		!regexError &&
+		refinement.validationList !== undefined
+	) {
+		const regex = new RegExp(refinement.validationRegex);
+		for (const item of refinement.validationList) {
+			if (typeof item === "string" && !regex.test(item)) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["validationList"],
+					message:
+						`validationList value '${item}' does not match validationRegex '${refinement.validationRegex}'`,
+				});
+			}
+		}
+	}
+});
+
+const AspectExtendsSchema = z.array(z.string()).superRefine((parents, ctx) => {
+	const seen = new Set<string>();
+	const reportedDuplicates = new Set<string>();
+
+	for (const [index, parentUuid] of parents.entries()) {
+		if (!ASPECT_UUID_REGEX.test(parentUuid)) {
+			ctx.addIssue({
+				code: "custom",
+				path: [index],
+				message: `'${parentUuid}' must be a valid aspect UUID (kebab-case, min 4 chars)`,
+			});
+		}
+
+		if (seen.has(parentUuid)) {
+			if (!reportedDuplicates.has(parentUuid)) {
+				reportedDuplicates.add(parentUuid);
+				ctx.addIssue({
+					code: "custom",
+					message: `duplicate parent '${parentUuid}'`,
+				});
+			}
+		} else {
+			seen.add(parentUuid);
+		}
+	}
+});
+
 // Schema for AspectData
 export const AspectDataSchema = z.object({
 	uuid: z.string().regex(
@@ -279,11 +380,34 @@ export const AspectDataSchema = z.object({
 	labels: LabelsSchema.optional(),
 	aliases: AliasesSchema.optional(),
 	scopeNote: NonEmptyTrimmedStringSchema.optional(),
+	extends: AspectExtendsSchema.optional(),
+	refinements: z.record(z.string(), AspectRefinementSchema).optional(),
 	filters: AspectFiltersSchema,
 	properties: AspectPropertiesSchema,
 	createdTime: z.string(),
 	modifiedTime: z.string(),
 }).superRefine((aspect, ctx) => {
+	if (aspect.extends?.includes(aspect.uuid)) {
+		ctx.addIssue({
+			code: "custom",
+			path: ["extends"],
+			message: `Aspect inheritance cycle: ${aspect.uuid} → ${aspect.uuid}`,
+		});
+	}
+
+	if (aspect.refinements) {
+		for (const key of Object.keys(aspect.refinements)) {
+			if (!key.includes(":")) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["refinements", key],
+					message:
+						`Refinement key '${key}' must be a qualified property name (<aspect>:<property>)`,
+				});
+			}
+		}
+	}
+
 	const contradiction = areAllFilterGroupsContradictory(aspect.filters);
 	if (contradiction.contradictory) {
 		ctx.addIssue({

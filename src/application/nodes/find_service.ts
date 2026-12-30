@@ -1,3 +1,5 @@
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import { rewriteSearchFilters } from "domain/aspects/aspect_filters.ts";
 import { EmbeddingsGeneratedEvent } from "domain/ai/embeddings_generated_event.ts";
 import type { NodeFilters, NodeFilters1D, NodeFilters2D } from "domain/nodes/node_filter.ts";
 import {
@@ -37,10 +39,17 @@ import {
 
 /** Finds nodes while applying permissions, dynamic filters, and semantic ranking. */
 export class FindService {
+	readonly #aspectHierarchy: AspectHierarchy;
+
 	constructor(
 		private readonly context: NodeServiceContext,
 		private readonly authorizationService: AuthorizationService,
-	) {}
+		aspectHierarchy?: AspectHierarchy,
+	) {
+		this.#aspectHierarchy = aspectHierarchy ??
+			context.aspectHierarchy ??
+			new AspectHierarchy(context.configRepo, { cache: false });
+	}
 
 	async find(
 		ctx: AuthenticationContext,
@@ -89,10 +98,17 @@ export class FindService {
 		if (hasSelfReference(parsed.data)) {
 			return left(new BadRequestError(SELF_REFERENCE_FILTER_ERROR));
 		}
-		const processedFilters = await this.#resolveFilters(
-			ctx,
+
+		const hierarchy = await this.#aspectHierarchy.get();
+		const rewrittenOrErr = rewriteSearchFilters(
 			isNodeFilters2D(parsed.data) ? parsed.data : [parsed.data],
+			hierarchy,
 		);
+		if (rewrittenOrErr.isLeft()) {
+			return left(new BadRequestError(rewrittenOrErr.value));
+		}
+
+		const processedFilters = await this.#resolveFilters(ctx, rewrittenOrErr.value);
 
 		const searchOrErr = extractFulltext(processedFilters);
 		if (searchOrErr.isLeft()) return left(searchOrErr.value);
@@ -177,7 +193,16 @@ export class FindService {
 			parsed.data.maxCharsPerNode ?? FIND_DOCUMENTS_DEFAULT_MAX_CHARS,
 			FIND_DOCUMENTS_MAX_CHARS,
 		);
-		const resolved = await this.#resolveFilters(ctx, hasFilters ? filters : [[]]);
+		let effectiveFilters: NodeFilters2D = [[]];
+		if (hasFilters) {
+			const hierarchy = await this.#aspectHierarchy.get();
+			const rewrittenOrErr = rewriteSearchFilters(filters, hierarchy);
+			if (rewrittenOrErr.isLeft()) {
+				return left(new BadRequestError(rewrittenOrErr.value));
+			}
+			effectiveFilters = rewrittenOrErr.value;
+		}
+		const resolved = await this.#resolveFilters(ctx, effectiveFilters);
 
 		const hitsOrErr = query
 			? await this.#searchDocuments(ctx, query, resolved, limit)

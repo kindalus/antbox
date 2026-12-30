@@ -129,6 +129,27 @@ instead: `[["invoice:paid", "==", true]]`, `[["invoice:amount", "in", [100, 200]
 Aspect properties are filtered as `aspectUuid:propertyName` (`properties.aspectUuid:propertyName`
 also works); a bare property name such as `status` is not an aspect property.
 
+### Aspect inheritance and unknown filter fields
+
+When aspects form an inheritance hierarchy (`invoice extends document`), filters expand and resolve
+automatically:
+
+- **Subtype expansion on `aspects` (and `@aspects`).** `contains`, `not-contains`, `contains-any`,
+  `contains-none`, and `contains-all` over `aspects` automatically include every descendant of each
+  listed aspect (for example `["aspects", "contains", "document"]` matches nodes carrying
+  `document`, `invoice`, `receipt`, and so on). This applies to searches, `find_documents`, smart
+  folders, and in-memory filters (aspects, folders, features, workflows, `validationFilters`).
+- **Inherited property key resolution.** Filtering on `invoice:date` when `date` is defined on an
+  ancestor `document` is rewritten to `document:date` plus `aspects contains-any [invoice, …]` in
+  the same AND group, so only invoices (and their subtypes) match. The same applies to `@invoice:date`
+  and `${invoice:date}` references. If two ancestors define the same property name, searches reject
+  the ambiguous key with `400` and ask for the defining key (e.g. `document:date` or
+  `archived:date`).
+- **Unknown filter fields.** Searches (`find`, `find_documents`, and smart folder evaluation) reject
+  unknown node fields and unknown `aspect:property` keys with `400` (`Unknown filter field '…'`).
+  Stored filters on aspects, folders, features, and workflows do not throw; unknown keys in aspect
+  `filters`, `validationFilters`, and `refinements` emit upload warnings.
+
 ### Parent-folder filters (`@field`)
 
 A field starting with `@` filters on the node's parent folder: `["@title", "==", "Invoices"]` finds

@@ -275,7 +275,7 @@ export const AspectDataSchema = z.object({
 		"UUID must be kebab-case (min 4 chars) or a builtin wrapped in --",
 	),
 	title: z.string().min(3, "Aspect title must be at least 3 characters"),
-	description: z.string().optional(),
+	description: z.string().trim().optional(),
 	labels: LabelsSchema.optional(),
 	aliases: AliasesSchema.optional(),
 	scopeNote: NonEmptyTrimmedStringSchema.optional(),

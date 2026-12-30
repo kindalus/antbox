@@ -101,21 +101,42 @@ describe("formatAspectCatalog", () => {
 		expect(baseCatalog).not.toContain("readonly");
 	});
 
-	it("truncates long aspect and property descriptions to ~160 chars with an ellipsis", () => {
+	it("truncates long aspect, property descriptions and scopeNote on code point boundaries", () => {
 		const longText = "A".repeat(220);
+		const longScope = `Line one\n${"B".repeat(200)}`;
+		const emojiText = `${"😀".repeat(165)}`;
 		const catalog = formatAspectCatalog([
 			aspect(
 				"invoice",
 				"Factura",
-				[{ name: "date", title: "Date", type: "date", description: longText }],
-				{ description: longText },
+				[{ name: "date", title: "Date", type: "date", description: emojiText }],
+				{ description: longText, scopeNote: longScope },
 			),
 		]);
 		const lines = catalog.split("\n");
 		const aspectLine = lines.find((line) => line.startsWith("- invoice"));
 		const propLine = lines.find((line) => line.startsWith("  - date"));
-		expect(aspectLine).toBe(`- invoice (Factura) — ${"A".repeat(159)}…`);
-		expect(propLine).toBe(`  - date: date — ${"A".repeat(159)}…`);
+		expect(aspectLine).toBe(
+			`- invoice (Factura) — ${"A".repeat(159)}… [scope: Line one ${"B".repeat(150)}…]`,
+		);
+		expect(propLine).toBe(`  - date: date — ${"😀".repeat(159)}…`);
+	});
+
+	it("normalizes aliases onto one line and caps them at 10 with a summary", () => {
+		const manyAliases = Array.from({ length: 13 }, (_, i) => `  alias\n  ${i}  `);
+		const catalog = formatAspectCatalog([
+			aspect(
+				"invoice",
+				"Factura",
+				[{ name: "date", title: "Date", type: "date", aliases: manyAliases }],
+				{ aliases: manyAliases },
+			),
+		]);
+		const expected =
+			"[aliases: alias 0, alias 1, alias 2, alias 3, alias 4, alias 5, alias 6, alias 7, alias 8, alias 9, …3 more]";
+		const lines = catalog.split("\n");
+		expect(lines.find((l) => l.startsWith("- invoice"))).toBe(`- invoice (Factura) ${expected}`);
+		expect(lines.find((l) => l.startsWith("  - date"))).toBe(`  - date: date ${expected}`);
 	});
 
 	it("says when there are no aspects", () => {

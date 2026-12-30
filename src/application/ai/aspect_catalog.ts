@@ -2,7 +2,9 @@ import type { AspectData, AspectProperty } from "domain/configuration/aspect_dat
 
 /** Values of one validationList shown before the rest is summarised. */
 const MAX_LIST_VALUES = 30;
-/** Maximum length of a description or scopeNote entry in the catalog. */
+/** Aliases shown before the rest is summarised. */
+const MAX_ALIASES = 10;
+/** Maximum length (in Unicode code points) of a description or scopeNote entry in the catalog. */
 const MAX_DESCRIPTION_CHARS = 160;
 /** The catalog stops adding aspects past this size, about 3000 tokens. */
 const MAX_CATALOG_CHARS = 12_000;
@@ -40,7 +42,8 @@ function formatAspect(aspect: AspectData): string {
 	];
 	const description = truncateText(aspect.description);
 	if (description) parts.push(`— ${description}`);
-	if (aspect.aliases?.length) parts.push(`[aliases: ${aspect.aliases.join(", ")}]`);
+	const aliases = formatAliases(aspect.aliases);
+	if (aliases) parts.push(aliases);
 	const scopeNote = truncateText(aspect.scopeNote);
 	if (scopeNote) parts.push(`[scope: ${scopeNote}]`);
 
@@ -60,16 +63,30 @@ function formatProperty(property: AspectProperty): string {
 	const required = property.required ? " (required)" : "";
 	const description = truncateText(property.description);
 	const descPart = description ? ` — ${description}` : "";
-	const aliasesPart = property.aliases?.length ? ` [aliases: ${property.aliases.join(", ")}]` : "";
+	const aliases = formatAliases(property.aliases);
+	const aliasesPart = aliases ? ` ${aliases}` : "";
 	return `${property.name}${title}: ${type}${values}${required}${descPart}${aliasesPart}`;
+}
+
+function formatAliases(aliases: readonly string[] | undefined): string | undefined {
+	if (!aliases?.length) return undefined;
+	const normalized = aliases
+		.map((alias) => alias.trim().replace(/\s+/g, " "))
+		.filter((alias) => alias.length > 0);
+	if (normalized.length === 0) return undefined;
+
+	const shown = normalized.slice(0, MAX_ALIASES);
+	const rest = normalized.length - shown.length;
+	return `[aliases: ${shown.join(", ")}${rest > 0 ? `, …${rest} more` : ""}]`;
 }
 
 function truncateText(text: string | undefined): string | undefined {
 	if (!text) return undefined;
 	const normalized = text.trim().replace(/\s+/g, " ");
 	if (normalized.length === 0) return undefined;
-	if (normalized.length <= MAX_DESCRIPTION_CHARS) return normalized;
-	return `${normalized.slice(0, MAX_DESCRIPTION_CHARS - 1).trimEnd()}…`;
+	const codePoints = Array.from(normalized);
+	if (codePoints.length <= MAX_DESCRIPTION_CHARS) return normalized;
+	return `${codePoints.slice(0, MAX_DESCRIPTION_CHARS - 1).join("").trimEnd()}…`;
 }
 
 function formatValues(values: readonly (string | number)[]): string {

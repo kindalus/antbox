@@ -58,6 +58,22 @@ describe("AspectDataSchema vocabulary fields", () => {
 		expect(parsed.success).toBe(true);
 	});
 
+	it("trims aspect description without rejecting empty descriptions", () => {
+		const trimmed = AspectDataSchema.safeParse({
+			...baseAspect,
+			description: "  Documento fiscal.  ",
+		});
+		expect(trimmed.success).toBe(true);
+		if (trimmed.success) expect(trimmed.data.description).toBe("Documento fiscal.");
+
+		const empty = AspectDataSchema.safeParse({
+			...baseAspect,
+			description: "   ",
+		});
+		expect(empty.success).toBe(true);
+		if (empty.success) expect(empty.data.description).toBe("");
+	});
+
 	it("rejects invalid BCP 47 keys in aspect labels", () => {
 		for (const badTag of ["português", "EN", "p", "en-", "123", "pt_AO", "en-123456789"]) {
 			const parsed = AspectDataSchema.safeParse({

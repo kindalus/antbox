@@ -1,6 +1,8 @@
 import type { ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
-const DEEPSEEK_V4_1_FLASH: Omit<ProviderModelConfig, "id"> = {
+type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
+
+const DEEPSEEK_V4_1_FLASH: Omit<ProviderChatModelConfig, "id"> = {
 	name: "DeepSeek V4.1 Flash (Ollama Cloud)",
 	reasoning: true,
 	// Ollama's /api/show reports the thinking values false, low, high and max.

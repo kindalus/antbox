@@ -1,5 +1,17 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
-import { type TSchema, Type } from "@earendil-works/pi-ai";
+import {
+	arr,
+	bool,
+	int,
+	map,
+	num,
+	obj,
+	opt,
+	type Schema,
+	str,
+	union,
+	unknown,
+} from "@earendil-works/pi-schema";
 import { type Either, left, right } from "shared/either.ts";
 import { AntboxError } from "shared/antbox_error.ts";
 import type { AuthenticationContext } from "../security/authentication_context.ts";
@@ -26,7 +38,7 @@ import type { FeatureVersion } from "./session_workspace.ts";
 const DEFAULT_TOOL_NAME = SKILL_READ_TOOL_NAME;
 const LEGACY_SKILL_TOOL_NAME = "load_skill";
 
-type AnyAgentTool = AgentTool<TSchema, unknown>;
+type AnyAgentTool = AgentTool<Schema, unknown>;
 
 /**
  * Parse a `filters` argument from `find_nodes`. Provider function schemas cannot
@@ -156,8 +168,8 @@ async function buildAllToolEntries(
 				name: "run_code",
 				label: "Run code",
 				description: RUN_CODE_DESCRIPTION,
-				parameters: Type.Object({
-					code: Type.String({
+				parameters: obj({
+					code: str({
 						minLength: 1,
 						description:
 							"ESM JavaScript/TypeScript module code with a default export function",
@@ -178,13 +190,13 @@ async function buildAllToolEntries(
 				label: "Find nodes",
 				description:
 					'Find nodes. filters is either a JSON-encoded array of [field, operator, value] tuples (1D = AND, 2D = OR; e.g. \'[["title","match","policy"],["tags","contains","urgent"]]\') or a string: "?text" runs a semantic search, filter notation such as "inv-uuid:status == open, size > 1000" is parsed as filters, and any other text runs a full-text search. In notation, == / != / in values and booleans stay text (so "inv-uuid:amount == 100" or "inv-uuid:paid == true" match nothing); use the JSON array form for typed values. Use "match" for text fields; the contains operators apply only to arrays such as tags and aspects (a non-array value never contains anything, so ["title","contains",…] matches no node). Aspect properties are keyed "aspectUuid:propertyName"; a field starting with "@" filters on the parent folder (e.g. ["@title","==","Invoices"]), here and in aspect, folder, feature and workflow filters. To list aspect definitions, use run_code with its aspects SDK. Returns metadata pages without text or a total; find_documents, when available, returns both.',
-				parameters: Type.Object({
-					filters: Type.String({
+				parameters: obj({
+					filters: str({
 						minLength: 1,
 						description: "Plain-text search string, or a JSON-encoded array of filter tuples",
 					}),
-					page_size: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
-					page_token: Type.Optional(Type.Integer({ minimum: 1 })),
+					page_size: opt(int({ minimum: 1, maximum: 200 })),
+					page_token: opt(int({ minimum: 1 })),
 				}),
 				execute: async (_id, params) => {
 					const { filters, page_size, page_token } = params as {
@@ -209,7 +221,7 @@ async function buildAllToolEntries(
 				name: "get_node",
 				label: "Get node",
 				description: "Get a single node by UUID.",
-				parameters: Type.Object({ uuid: Type.String({ minLength: 1 }) }),
+				parameters: obj({ uuid: str({ minLength: 1 }) }),
 				execute: async (_id, params) => {
 					const { uuid } = params as { uuid: string };
 					const result = await nodeProxy.get(uuid);
@@ -226,7 +238,7 @@ async function buildAllToolEntries(
 				label: "Semantic search",
 				description:
 					"Run semantic search over indexed node content: the top 10 readable nodes closest in meaning, with their text. It cannot filter by attributes or count; when find_documents is available, use it for that.",
-				parameters: Type.Object({ query: Type.String({ minLength: 1 }) }),
+				parameters: obj({ query: str({ minLength: 1 }) }),
 				execute: async (_id, params) => {
 					const { query } = params as { query: string };
 					const result = await nodeProxy.semanticQuery(query);
@@ -247,33 +259,33 @@ async function buildAllToolEntries(
 				name: "find_documents",
 				label: "Find documents",
 				description: FIND_DOCUMENTS_DESCRIPTION,
-				parameters: Type.Object({
-					filters: Type.Optional(
-						Type.Union([
-							Type.Array(Type.Array(Type.Any()), {
+				parameters: obj({
+					filters: opt(
+						union([
+							arr(arr(unknown()), {
 								description:
 									'Node filters: [field, operator, value] tuples (1D = AND) or a list of such lists (2D = OR), e.g. [["aspects","contains","invoice"],["invoice:status","!=","Closed"]]',
 							}),
-							Type.String({
+							str({
 								minLength: 1,
 								description: "The same filters as a JSON-encoded array",
 							}),
 						]),
 					),
-					query: Type.Optional(
-						Type.String({
+					query: opt(
+						str({
 							minLength: 1,
 							description: "Natural-language text to rank the matching nodes by meaning",
 						}),
 					),
-					limit: Type.Optional(
-						Type.Integer({ minimum: 1, description: "Nodes to return, default 10, max 20" }),
+					limit: opt(
+						int({ minimum: 1, description: "Nodes to return, default 10, max 20" }),
 					),
-					include_content: Type.Optional(
-						Type.Boolean({ description: "Return each node's stored text, default true" }),
+					include_content: opt(
+						bool({ description: "Return each node's stored text, default true" }),
 					),
-					max_chars_per_node: Type.Optional(
-						Type.Integer({
+					max_chars_per_node: opt(
+						int({
 							minimum: 1,
 							description: "Characters of text per node, default 4000, max 8000",
 						}),
@@ -408,47 +420,46 @@ function mapFeatureParameters(
 
 function featureParametersToSchema(
 	aliases: Array<{ parameter: FeatureParameter; exposedName: string }>,
-): TSchema {
-	const properties: Record<string, TSchema> = {};
+): Schema {
+	const properties: Record<string, Schema | ReturnType<typeof opt>> = {};
 	for (const { parameter, exposedName } of aliases) {
 		const description = parameter.description ?? parameter.name;
-		let schema = featureParameterSchema(parameter, description);
-		if (!parameter.required) schema = Type.Optional(schema);
-		properties[exposedName] = schema;
+		const schema = featureParameterSchema(parameter, description);
+		properties[exposedName] = parameter.required ? schema : opt(schema);
 	}
-	return Type.Object(properties);
+	return obj(properties);
 }
 
-function featureParameterSchema(parameter: FeatureParameter, description: string): TSchema {
+function featureParameterSchema(parameter: FeatureParameter, description: string): Schema {
 	switch (parameter.type) {
 		case "string":
-			return Type.String({ description });
+			return str({ description });
 		case "date":
-			return Type.String({ description: `${description} (ISO-8601 date string)` });
+			return str({ description: `${description} (ISO-8601 date string)` });
 		case "number":
-			return Type.Number({ description });
+			return num({ description });
 		case "boolean":
-			return Type.Boolean({ description });
+			return bool({ description });
 		case "object":
-			return Type.Record(Type.String(), Type.Unknown(), { description });
+			return map(unknown(), { description });
 		case "file":
-			return Type.Any({ description });
+			return unknown({ description });
 		case "array":
-			return Type.Array(featureArrayItemSchema(parameter.arrayType), { description });
+			return arr(featureArrayItemSchema(parameter.arrayType), { description });
 	}
 }
 
-function featureArrayItemSchema(arrayType: FeatureParameter["arrayType"]): TSchema {
+function featureArrayItemSchema(arrayType: FeatureParameter["arrayType"]): Schema {
 	switch (arrayType) {
 		case "number":
-			return Type.Number();
+			return num();
 		case "file":
-			return Type.Any();
+			return unknown();
 		case "object":
-			return Type.Record(Type.String(), Type.Unknown());
+			return map(unknown());
 		case "string":
 		case undefined:
-			return Type.String();
+			return str();
 	}
 }
 

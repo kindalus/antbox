@@ -1,0 +1,199 @@
+{
+	"run_code": {
+		"type": "object",
+		"required": [
+			"code"
+		],
+		"properties": {
+			"code": {
+				"type": "string",
+				"minLength": 1,
+				"description": "ESM JavaScript/TypeScript module code with a default export function"
+			}
+		}
+	},
+	"find_nodes": {
+		"type": "object",
+		"required": [
+			"filters"
+		],
+		"properties": {
+			"filters": {
+				"type": "string",
+				"minLength": 1,
+				"description": "Plain-text search string, or a JSON-encoded array of filter tuples"
+			},
+			"page_size": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 200
+			},
+			"page_token": {
+				"type": "integer",
+				"minimum": 1
+			}
+		}
+	},
+	"get_node": {
+		"type": "object",
+		"required": [
+			"uuid"
+		],
+		"properties": {
+			"uuid": {
+				"type": "string",
+				"minLength": 1
+			}
+		}
+	},
+	"semantic_search": {
+		"type": "object",
+		"required": [
+			"query"
+		],
+		"properties": {
+			"query": {
+				"type": "string",
+				"minLength": 1
+			}
+		}
+	},
+	"find_documents": {
+		"type": "object",
+		"properties": {
+			"filters": {
+				"anyOf": [
+					{
+						"type": "array",
+						"items": {
+							"type": "array",
+							"items": {}
+						},
+						"description": "Node filters: [field, operator, value] tuples (1D = AND) or a list of such lists (2D = OR), e.g. [[\"aspects\",\"contains\",\"invoice\"],[\"invoice:status\",\"!=\",\"Closed\"]]"
+					},
+					{
+						"type": "string",
+						"minLength": 1,
+						"description": "The same filters as a JSON-encoded array"
+					}
+				]
+			},
+			"query": {
+				"type": "string",
+				"minLength": 1,
+				"description": "Natural-language text to rank the matching nodes by meaning"
+			},
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Nodes to return, default 10, max 20"
+			},
+			"include_content": {
+				"type": "boolean",
+				"description": "Return each node's stored text, default true"
+			},
+			"max_chars_per_node": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Characters of text per node, default 4000, max 8000"
+			}
+		}
+	},
+	"read": {
+		"type": "object",
+		"required": [
+			"path"
+		],
+		"properties": {
+			"path": {
+				"type": "string",
+				"description": "Path to the file to read (relative or absolute)"
+			},
+			"offset": {
+				"type": "number",
+				"description": "Line number to start reading from (1-indexed)"
+			},
+			"limit": {
+				"type": "number",
+				"description": "Maximum number of lines to read"
+			}
+		}
+	},
+	"sample_all_types": {
+		"type": "object",
+		"required": [
+			"req_str",
+			"due_date",
+			"amount",
+			"str_list"
+		],
+		"properties": {
+			"req_str": {
+				"type": "string",
+				"description": "Required string"
+			},
+			"opt_str": {
+				"type": "string",
+				"description": "Optional string"
+			},
+			"due_date": {
+				"type": "string",
+				"description": "Due date (ISO-8601 date string)"
+			},
+			"amount": {
+				"type": "number",
+				"description": "Amount"
+			},
+			"is_active": {
+				"type": "boolean",
+				"description": "Active flag"
+			},
+			"meta_obj": {
+				"type": "object",
+				"patternProperties": {
+					"^.*$": {}
+				},
+				"description": "Metadata object"
+			},
+			"attachment": {
+				"description": "File input"
+			},
+			"str_list": {
+				"type": "array",
+				"items": {
+					"type": "string"
+				},
+				"description": "Strings"
+			},
+			"num_list": {
+				"type": "array",
+				"items": {
+					"type": "number"
+				},
+				"description": "Numbers"
+			},
+			"obj_list": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"patternProperties": {
+						"^.*$": {}
+					}
+				},
+				"description": "Objects"
+			},
+			"file_list": {
+				"type": "array",
+				"items": {},
+				"description": "Files"
+			},
+			"default_list": {
+				"type": "array",
+				"items": {
+					"type": "string"
+				},
+				"description": "Untyped array"
+			}
+		}
+	}
+}

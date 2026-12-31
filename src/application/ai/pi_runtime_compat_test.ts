@@ -4,6 +4,7 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemPrompt,
 	InMemoryCredentialStore,
 	InMemoryModelsStore,
 } from "@earendil-works/pi-ai";
@@ -26,9 +27,10 @@ it("Pi lists an Antbox skill and the model loads it progressively with read", as
 	faux.setResponses([
 		(context) => {
 			// Level 1: only name, description and location are in the prompt, not the body.
-			expect(context.systemPrompt).toContain("<name>sdk-consumer</name>");
-			expect(context.systemPrompt).toContain(skill.skillFile);
-			expect(context.systemPrompt).not.toContain("SDK documentation specialist");
+			const prompt = getCurrentSystemPrompt(context.messages);
+			expect(prompt).toContain("<name>sdk-consumer</name>");
+			expect(prompt).toContain(skill.skillFile);
+			expect(prompt).not.toContain("SDK documentation specialist");
 			return fauxAssistantMessage(
 				fauxToolCall("read", { path: skill.skillFile }, { id: "skill-call" }),
 				{ stopReason: "toolUse" },

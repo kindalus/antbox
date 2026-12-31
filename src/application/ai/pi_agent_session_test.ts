@@ -9,11 +9,12 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemPrompt,
 	InMemoryCredentialStore,
 	InMemoryModelsStore,
 	type Message,
-	Type,
 } from "@earendil-works/pi-ai";
+import { int, obj } from "@earendil-works/pi-schema";
 import { PiAgentSessionRunner } from "./pi_agent_session.ts";
 import { loadPiCodingAgent } from "./pi_coding_agent.ts";
 
@@ -33,7 +34,7 @@ describe("PiAgentSessionRunner", () => {
 			const faux = fauxProvider({ provider: "skills-test" });
 			faux.setResponses([
 				(context) => {
-					expect(context.systemPrompt).toContain("test-skill");
+					expect(getCurrentSystemPrompt(context.messages)).toContain("test-skill");
 					return fauxAssistantMessage("skill-visible");
 				},
 			]);
@@ -82,7 +83,7 @@ describe("PiAgentSessionRunner", () => {
 		});
 		runtime.registerNativeProvider(faux.provider);
 		const runner = new PiAgentSessionRunner(runtime, 5);
-		const parameters = Type.Object({});
+		const parameters = obj({});
 		const slowTool: AgentTool<typeof parameters> = {
 			name: "slow_tool",
 			label: "Slow tool",
@@ -125,7 +126,7 @@ describe("PiAgentSessionRunner", () => {
 		});
 		runtime.registerNativeProvider(faux.provider);
 		const runner = new PiAgentSessionRunner(runtime, 1_000);
-		const parameters = Type.Object({});
+		const parameters = obj({});
 		const noopTool: AgentTool<typeof parameters> = {
 			name: "noop_tool",
 			label: "Noop tool",
@@ -152,5 +153,196 @@ describe("PiAgentSessionRunner", () => {
 		expect(faux.state.callCount).toBe(2);
 		expect(assistants.length).toBe(2);
 		expect(assistants[0].usage.totalTokens).toBeGreaterThan(0);
+	});
+
+	it("returns a validation error to the model on invalid tool arguments and runs a valid retry", async () => {
+		const faux = fauxProvider({ provider: "validation-test" });
+		const seenParams: Array<{ count: number }> = [];
+		const toolResults: Array<{ isError: boolean; text: string }> = [];
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("count_tool", { count: "not-a-number" }, { id: "bad-call" }),
+				{ stopReason: "toolUse" },
+			),
+			(context) => {
+				for (const msg of context.messages) {
+					if (msg.role === "toolResult" && msg.toolCallId === "bad-call") {
+						toolResults.push({
+							isError: msg.isError,
+							text: msg.content
+								.filter((c) => c.type === "text")
+								.map((c) => c.text)
+								.join(""),
+						});
+					}
+				}
+				return fauxAssistantMessage(
+					fauxToolCall("count_tool", { count: 7 }, { id: "good-call" }),
+					{ stopReason: "toolUse" },
+				);
+			},
+			fauxAssistantMessage("completed"),
+		]);
+
+		const runtime = await pi.ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(faux.provider);
+		const runner = new PiAgentSessionRunner(runtime, 5_000);
+		const parameters = obj({ count: int({ minimum: 1 }) });
+		const countTool: AgentTool<typeof parameters> = {
+			name: "count_tool",
+			label: "Count tool",
+			description: "Counts things",
+			parameters,
+			execute: (_id, params) => {
+				seenParams.push(params);
+				return Promise.resolve({
+					content: [{ type: "text", text: `counted:${params.count}` }],
+					details: {},
+				});
+			},
+		};
+
+		const manager = await runner.createInMemoryManager(process.cwd());
+		const output = await runner.run({
+			cwd: process.cwd(),
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			systemPrompt: "Test tool argument validation",
+			tools: [countTool],
+			skills: [],
+			sessionManager: manager,
+			userText: "run",
+		});
+
+		expect(toolResults.length).toBe(1);
+		expect(toolResults[0].isError).toBe(true);
+		expect(toolResults[0].text).toContain('Validation failed for tool "count_tool"');
+		expect(seenParams).toEqual([{ count: 7 }]);
+		expect(output.messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("returns an error result when tool call arguments have malformed JSON", async () => {
+		const faux = fauxProvider({ provider: "malformed-json-test" });
+		let executed = false;
+		let errorText = "";
+		let wasError = false;
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				{
+					type: "toolCall",
+					id: "malformed-call",
+					name: "count_tool",
+					arguments: {},
+					argumentsError: 'Unexpected end of JSON input: {"count":',
+				},
+				{ stopReason: "toolUse" },
+			),
+			(context) => {
+				const result = context.messages.find(
+					(msg) => msg.role === "toolResult" && msg.toolCallId === "malformed-call",
+				);
+				if (result && result.role === "toolResult") {
+					wasError = result.isError;
+					errorText = result.content
+						.filter((c) => c.type === "text")
+						.map((c) => c.text)
+						.join("");
+				}
+				return fauxAssistantMessage("recovered");
+			},
+		]);
+
+		const runtime = await pi.ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(faux.provider);
+		const runner = new PiAgentSessionRunner(runtime, 5_000);
+		const parameters = obj({ count: int({ minimum: 1 }) });
+		const countTool: AgentTool<typeof parameters> = {
+			name: "count_tool",
+			label: "Count tool",
+			description: "Counts things",
+			parameters,
+			execute: () => {
+				executed = true;
+				return Promise.resolve({ content: [{ type: "text", text: "ok" }], details: {} });
+			},
+		};
+
+		const manager = await runner.createInMemoryManager(process.cwd());
+		await runner.run({
+			cwd: process.cwd(),
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			systemPrompt: "Test malformed JSON arguments",
+			tools: [countTool],
+			skills: [],
+			sessionManager: manager,
+			userText: "run",
+		});
+
+		expect(executed).toBe(false);
+		expect(wasError).toBe(true);
+		expect(errorText).toContain('Invalid arguments for tool "count_tool"');
+	});
+
+	it('coerces stringified integer "42" to number 42 for int() parameters', async () => {
+		const faux = fauxProvider({ provider: "coercion-test" });
+		const seenParams: Array<{ count: number; typeofCount: string }> = [];
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("count_tool", { count: "42" }, { id: "coerce-call" }),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+
+		const runtime = await pi.ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(faux.provider);
+		const runner = new PiAgentSessionRunner(runtime, 5_000);
+		const parameters = obj({ count: int({ minimum: 1 }) });
+		const countTool: AgentTool<typeof parameters> = {
+			name: "count_tool",
+			label: "Count tool",
+			description: "Counts things",
+			parameters,
+			execute: (_id, params) => {
+				seenParams.push({ count: params.count, typeofCount: typeof params.count });
+				return Promise.resolve({
+					content: [{ type: "text", text: `counted:${params.count}` }],
+					details: {},
+				});
+			},
+		};
+
+		const manager = await runner.createInMemoryManager(process.cwd());
+		await runner.run({
+			cwd: process.cwd(),
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			systemPrompt: "Test coercion",
+			tools: [countTool],
+			skills: [],
+			sessionManager: manager,
+			userText: "run",
+		});
+
+		expect(seenParams).toEqual([{ count: 42, typeofCount: "number" }]);
 	});
 });

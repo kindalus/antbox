@@ -3,12 +3,14 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect } from "expect";
 import {
-	type Context,
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemPrompt,
+	getCurrentTools,
 	type Message,
 	type SimpleStreamOptions,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { AgentModelRuntime } from "./resolve_model.ts";
 import { AgentsEngine, type AgentsEngineContext } from "./agents_engine.ts";
@@ -149,14 +151,14 @@ function makeTextRuntime(finalText: string): AgentModelRuntime {
 function makeToolThenTextRuntime(finalText: string) {
 	let calls = 0;
 	const toolCounts: number[] = [];
-	const contexts: Context[] = [];
+	const contexts: TranscriptContext[] = [];
 	const optionsSeen: Array<SimpleStreamOptions | undefined> = [];
 	const runtime = makeRuntime([
 		(context, options) => {
 			calls++;
 			contexts.push(context);
 			optionsSeen.push(options);
-			toolCounts.push(context.tools?.length ?? 0);
+			toolCounts.push(getCurrentTools(context.messages).length);
 			return withUsage(fauxAssistantMessage(
 				fauxToolCall(
 					"semantic_search",
@@ -170,7 +172,7 @@ function makeToolThenTextRuntime(finalText: string) {
 			calls++;
 			contexts.push(context);
 			optionsSeen.push(options);
-			toolCounts.push(context.tools?.length ?? 0);
+			toolCounts.push(getCurrentTools(context.messages).length);
 			return withUsage(fauxAssistantMessage(finalText));
 		},
 	]);
@@ -400,7 +402,9 @@ describe("AgentsEngine", () => {
 			} as unknown as import("application/features/features_service.ts").FeaturesService;
 			const modelRuntime = makeRuntime([
 				(context) => {
-					expect(context.tools?.map((tool) => tool.name)).toContain("calculate_total");
+					expect(getCurrentTools(context.messages).map((tool) => tool.name)).toContain(
+						"calculate_total",
+					);
 					return withUsage(fauxAssistantMessage(
 						fauxToolCall("calculate_total", { item_count: 4 }, { id: "feature-call" }),
 						{ stopReason: "toolUse" },
@@ -454,7 +458,7 @@ describe("AgentsEngine", () => {
 			expect(result.isRight()).toBe(true);
 			if (result.isLeft()) throw result.value;
 
-			const firstPrompt = mockModel.getContexts()[0].systemPrompt;
+			const firstPrompt = getCurrentSystemPrompt(mockModel.getContexts()[0].messages);
 			expect(firstPrompt).toContain("Custom prompt.\n\nToday's date: 2026-05-02 (Saturday).");
 		});
 	});

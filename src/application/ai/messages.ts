@@ -1,6 +1,7 @@
 import type {
 	Api,
 	AssistantMessage,
+	JsonObject,
 	Message,
 	Model,
 	ToolResultMessage,
@@ -42,7 +43,7 @@ export function chatHistoryToPiMessages(
 						type: "toolCall" as const,
 						id: part.toolCall.id ?? syntheticToolCallId(messageIndex, partIndex),
 						name: part.toolCall.name,
-						arguments: part.toolCall.args,
+						arguments: part.toolCall.args as JsonObject,
 					}];
 				});
 				if (!text && calls.length === 0) break;
@@ -95,7 +96,7 @@ export function chatHistoryToPiMessages(
 export function piMessagesToChatMessages(messages: readonly Message[]): ChatMessage[] {
 	const output: ChatMessage[] = [];
 	for (const message of messages) {
-		if (message.role === "user") continue;
+		if (message.role === "user" || message.role === "system") continue;
 		if (message.role === "assistant") {
 			const parts: ChatMessagePart[] = [];
 			for (const content of message.content) {

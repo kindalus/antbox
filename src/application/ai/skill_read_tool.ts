@@ -1,5 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { TSchema } from "@earendil-works/pi-ai";
+import type { Schema } from "@earendil-works/pi-schema";
 import fs from "node:fs/promises";
 import { basename, sep } from "node:path";
 import { loadPiCodingAgent } from "./pi_coding_agent.ts";
@@ -13,7 +13,7 @@ export const SKILL_READ_TOOL_NAME = "read";
  */
 export async function createSkillReadTool(
 	skills: readonly LoadedSkill[],
-): Promise<AgentTool<TSchema, unknown>> {
+): Promise<AgentTool<Schema, unknown>> {
 	const pi = await loadPiCodingAgent();
 	const roots = await realPaths(
 		skills.filter((skill) => ownsDirectory(skill)).map((skill) => skill.skillDir),
@@ -35,7 +35,7 @@ export async function createSkillReadTool(
 			},
 			readFile: async (path: string) => await fs.readFile(await authorize(path)),
 		},
-	}) as unknown as AgentTool<TSchema, unknown>;
+	}) as unknown as AgentTool<Schema, unknown>;
 }
 
 function ownsDirectory(skill: LoadedSkill): boolean {

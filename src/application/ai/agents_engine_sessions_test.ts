@@ -8,6 +8,7 @@ import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxToolCall,
+	getCurrentSystemPrompt,
 	InMemoryCredentialStore,
 	InMemoryModelsStore,
 } from "@earendil-works/pi-ai";
@@ -455,7 +456,7 @@ describe("AgentsEngine persisted sessions", () => {
 				let results: ReturnType<typeof toolResultText> = [];
 				faux.setResponses([
 					(ctx) => {
-						prompt = ctx.systemPrompt ?? "";
+						prompt = getCurrentSystemPrompt(ctx.messages);
 						return readCall(skills.beta.skillFile, "1");
 					},
 					(ctx) => {

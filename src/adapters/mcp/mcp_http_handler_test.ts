@@ -730,6 +730,83 @@ describe("mcp_http_handler", () => {
 		expect((await response.json() as { error: { code: number } }).error.code).toBe(-32600);
 	});
 
+	it("returns 405 with Allow: POST for GET and DELETE requests", async () => {
+		const fixture = await createFixture();
+
+		for (const method of ["GET", "DELETE"]) {
+			const response = await fixture.handler(
+				new Request("http://localhost:7180/mcp", { method }),
+			);
+			expect(response.status).toBe(405);
+			expect(response.headers.get("Allow")).toBe("POST");
+		}
+	});
+
+	it("returns 400 with -32022 and supported versions for legacy initialize without _meta", async () => {
+		const fixture = await createFixture();
+
+		// Legacy 2025-11-25 client sends initialize without _meta or 2026-07-28 headers
+		const legacyWithVersion = await fixture.handler(
+			new Request("http://localhost:7180/mcp", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"Accept": "application/json, text/event-stream",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 55,
+					method: "initialize",
+					params: {
+						protocolVersion: "2025-11-25",
+						capabilities: {},
+						clientInfo: { name: "legacy-client", version: "1.0.0" },
+					},
+				}),
+			}),
+		);
+		expect(legacyWithVersion.status).toBe(400);
+		expect(await legacyWithVersion.json()).toEqual({
+			jsonrpc: "2.0",
+			id: 55,
+			error: {
+				code: -32022,
+				message: "Unsupported protocol version: 2025-11-25",
+				data: {
+					supported: [MCP_PROTOCOL_VERSION],
+					requested: "2025-11-25",
+				},
+			},
+		});
+
+		// Legacy initialize without params.protocolVersion reports requested: null
+		const legacyWithoutVersion = await fixture.handler(
+			new Request("http://localhost:7180/mcp", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: "init-2",
+					method: "initialize",
+					params: {},
+				}),
+			}),
+		);
+		expect(legacyWithoutVersion.status).toBe(400);
+		expect(await legacyWithoutVersion.json()).toEqual({
+			jsonrpc: "2.0",
+			id: "init-2",
+			error: {
+				code: -32022,
+				message: "Unsupported protocol version",
+				data: {
+					supported: [MCP_PROTOCOL_VERSION],
+					requested: null,
+				},
+			},
+		});
+	});
+
 	it("returns 404 for unknown and legacy methods", async () => {
 		const fixture = await createFixture();
 

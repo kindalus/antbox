@@ -142,6 +142,25 @@ function requestIdOf(payload: unknown): string | number | null {
 	return typeof id === "string" || typeof id === "number" ? id : null;
 }
 
+function isInitializeMethod(payload: unknown): boolean {
+	if (typeof payload !== "object" || payload === null) {
+		return false;
+	}
+	return (payload as { method?: unknown }).method === "initialize";
+}
+
+function extractInitializeProtocolVersion(payload: unknown): string | null {
+	if (typeof payload !== "object" || payload === null) {
+		return null;
+	}
+	const params = (payload as { params?: unknown }).params;
+	if (typeof params !== "object" || params === null || Array.isArray(params)) {
+		return null;
+	}
+	const version = (params as { protocolVersion?: unknown }).protocolVersion;
+	return typeof version === "string" && version.length > 0 ? version : null;
+}
+
 function decodeHeaderValue(value: string): string | undefined {
 	const match = value.match(BASE64_SENTINEL_REGEX);
 	if (!match) {
@@ -522,6 +541,13 @@ export function mcpHttpHandler(
 	const maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MCP_MAX_REQUEST_BODY_BYTES;
 
 	return async (req: Request): Promise<Response> => {
+		if (req.method !== "POST") {
+			return new Response(null, {
+				status: 405,
+				headers: { Allow: "POST" },
+			});
+		}
+
 		const originResponse = ensureAllowedOrigin(req, allowedOrigins);
 		if (originResponse) {
 			return originResponse;
@@ -615,6 +641,21 @@ export function mcpHttpHandler(
 		const bodyContext = extractBodyContext(payload);
 		const requestId = requestIdOf(payload);
 		if (!bodyContext) {
+			if (isInitializeMethod(payload)) {
+				const requested = extractInitializeProtocolVersion(payload);
+				return buildJsonResponse(
+					400,
+					createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.UNSUPPORTED_PROTOCOL_VERSION,
+						requested
+							? `Unsupported protocol version: ${requested}`
+							: "Unsupported protocol version",
+						{ supported: [MCP_PROTOCOL_VERSION], requested },
+					),
+				);
+			}
+
 			return buildJsonResponse(
 				400,
 				createJsonRpcErrorResponse(

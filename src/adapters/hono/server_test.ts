@@ -81,9 +81,17 @@ describe("hono server", () => {
 		expect(item.status).toBe(405);
 		expect(item.headers.get("Allow")).toBe("HEAD, GET, PATCH, DELETE");
 
-		const mcp = await request("/mcp", { method: "GET" });
-		expect(mcp.status).toBe(405);
-		expect(mcp.headers.get("Allow")).toBe("POST");
+		const mcpGet = await request("/mcp", { method: "GET" });
+		expect(mcpGet.status).toBe(405);
+		expect(mcpGet.headers.get("Allow")).toBe("POST");
+
+		const mcpDelete = await request("/mcp", { method: "DELETE" });
+		expect(mcpDelete.status).toBe(405);
+		expect(mcpDelete.headers.get("Allow")).toBe("POST");
+
+		const mcpOptions = await request("/mcp", { method: "OPTIONS" });
+		expect(mcpOptions.status).toBe(200);
+		expect(mcpOptions.headers.get("Allow")).toBe("POST");
 	});
 
 	it("answers OPTIONS on a known path with 200 and Allow, and on unknown paths with 404", async () => {

@@ -164,11 +164,16 @@ describe("buildToolSet", () => {
 		if (built.isLeft()) throw built.value;
 		const read = built.value.tools.find((tool) => tool.name === "read");
 		if (!read) throw new Error("read missing");
-		const result = await read.execute("call", { path: skills[0].skillFile });
+		const sdkConsumer = skills.find((s) => s.frontmatter.name === "sdk-consumer");
+		const ontologyPlanner = skills.find((s) => s.frontmatter.name === "ontology-planner");
+		expect(sdkConsumer).toBeDefined();
+		expect(ontologyPlanner).toBeDefined();
+		const result = await read.execute("call", { path: sdkConsumer!.skillFile });
 		expect(result.content[0].type).toBe("text");
 		if (result.content[0].type === "text") {
 			expect(result.content[0].text).toContain("SDK documentation specialist");
 		}
+		await expect(read.execute("call", { path: ontologyPlanner!.skillFile })).rejects.toThrow();
 		await expect(read.execute("call", { path: "/etc/passwd" })).rejects.toThrow();
 	});
 

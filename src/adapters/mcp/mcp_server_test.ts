@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import { describe, it } from "bdd";
 import { expect } from "expect";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
@@ -654,6 +655,7 @@ describe("mcp_server", () => {
 			"llms",
 			"node-querying",
 			"nodes-and-aspects",
+			"ontology-planner",
 			"overview",
 			"webdav",
 		]);
@@ -857,6 +859,108 @@ describe("mcp_server", () => {
 				ctx,
 			);
 			expect(unknownRes?.error?.code).toBe(-32602);
+		});
+
+		it("exposes ontology-planner prompt (respecting mode) and antbox://skills/ontology-planner resource with bundled references", async () => {
+			const fixture = await createFixture();
+
+			// Default mcpPrompts lists ontology-planner
+			const listRes = await processMcpRequest(
+				modernRequest(110, "prompts/list"),
+				fixture.memberContext,
+			);
+			expect(listRes?.error).toBeUndefined();
+			const listed = (toolResultOf(listRes) as {
+				prompts: Array<{ name: string; arguments?: Array<{ name: string }> }>;
+			}).prompts;
+			expect(listed.map((p) => p.name)).toContain("ontology-planner");
+			const plannerPrompt = listed.find((p) => p.name === "ontology-planner");
+			expect(plannerPrompt?.arguments?.some((a) => a.name === "mode")).toBe(true);
+
+			// prompts/get without mode returns SKILL.md body + both references
+			const baseRes = await processMcpRequest(
+				modernRequest(111, "prompts/get", { name: "ontology-planner" }),
+				fixture.memberContext,
+			);
+			expect(baseRes?.error).toBeUndefined();
+			const baseText = (toolResultOf(baseRes) as {
+				messages: Array<{ role: string; content: { type: string; text: string } }>;
+			}).messages[0].content.text;
+			expect(baseText).toContain("# Ontology Planner");
+			expect(baseText).toContain("# Antbox Ontology Modeling Rules");
+			expect(baseText).toContain("# Antbox Aspect Upload JSON Reference");
+			expect(baseText).not.toContain("Requested mode:");
+
+			// prompts/get with mode: "expand" includes the mode directive
+			const expandRes = await processMcpRequest(
+				modernRequest(112, "prompts/get", {
+					name: "ontology-planner",
+					arguments: { mode: "expand" },
+				}),
+				fixture.memberContext,
+			);
+			expect(expandRes?.error).toBeUndefined();
+			const expandText = (toolResultOf(expandRes) as {
+				messages: Array<{ content: { text: string } }>;
+			}).messages[0].content.text;
+			expect(expandText).toContain("Requested mode:** `expand`");
+
+			// Invalid mode -> -32602
+			const invalidModeRes = await processMcpRequest(
+				modernRequest(113, "prompts/get", {
+					name: "ontology-planner",
+					arguments: { mode: "invalid" },
+				}),
+				fixture.memberContext,
+			);
+			expect(invalidModeRes?.error?.code).toBe(-32602);
+
+			// Resource antbox://skills/ontology-planner returns the same bundled markdown
+			const skillRes = await processMcpRequest(
+				modernRequest(114, "resources/read", { uri: "antbox://skills/ontology-planner" }),
+				fixture.anonymousContext,
+			);
+			expect(skillRes?.error).toBeUndefined();
+			const skillResult = toolResultOf(skillRes) as ResultEnvelope & {
+				contents: Array<{ uri: string; mimeType: string; text: string }>;
+			};
+			expect(skillResult.contents[0].uri).toBe("antbox://skills/ontology-planner");
+			expect(skillResult.contents[0].mimeType).toBe("text/markdown");
+			expect(skillResult.contents[0].text).toBe(baseText);
+			expect(skillResult.cacheScope).toBe("public");
+		});
+
+		it("validates the JSON example embedded in ontology-planner/references/aspect-reference.md via aspects.validate", async () => {
+			const fixture = await createFixture();
+			const refMarkdown = await fs.readFile(
+				new URL(
+					"../../application/ai/builtin_skills/ontology-planner/references/aspect-reference.md",
+					import.meta.url,
+				),
+				"utf-8",
+			);
+			const jsonBlock = /```json\r?\n([\s\S]*?)\r?\n```/.exec(refMarkdown);
+			expect(jsonBlock).not.toBeNull();
+			const exampleAspects = JSON.parse(jsonBlock![1]) as unknown[];
+			expect(Array.isArray(exampleAspects)).toBe(true);
+			expect(exampleAspects.length).toBeGreaterThanOrEqual(3);
+
+			const validateRes = await processMcpRequest(
+				modernRequest(115, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: exampleAspects },
+				}),
+				fixture.memberContext,
+			);
+			const body = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[]; warnings: string[] }>;
+			}>(validateRes);
+			expect(body.isError).toBeUndefined();
+			expect(body.structuredContent?.valid).toBe(true);
+			for (const item of body.structuredContent?.results ?? []) {
+				expect(item.errors).toEqual([]);
+			}
 		});
 	});
 

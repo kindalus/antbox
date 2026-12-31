@@ -8,6 +8,11 @@ import { Logger } from "shared/logger.ts";
 import { APP_NAME, APP_VERSION } from "shared/app_metadata.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { z } from "zod";
+import {
+	loadOntologyPlannerText,
+	ONTOLOGY_PLANNER_DESCRIPTION,
+	ONTOLOGY_PLANNER_SKILL_NAME,
+} from "./ontology_planner_skill.ts";
 
 const JSON_RPC_VERSION = "2.0";
 
@@ -235,14 +240,20 @@ export interface McpPromptMessage {
 	content: McpTextContent;
 }
 
+export type McpPromptRenderResult =
+	| {
+		description: string;
+		messages: McpPromptMessage[];
+	}
+	| {
+		invalidParams: string;
+	};
+
 export interface McpPromptDefinition {
 	name: string;
 	description: string;
 	arguments?: McpPromptArgument[];
-	render: (args: Record<string, string>) => Promise<{
-		description: string;
-		messages: McpPromptMessage[];
-	}>;
+	render: (args: Record<string, string>) => Promise<McpPromptRenderResult>;
 }
 
 export interface McpRequestContext {
@@ -425,7 +436,28 @@ async function readDocResource(
 	};
 }
 
-function parseAntboxUri(uri: string): { kind: "doc" | "node"; id: string } | undefined {
+async function readSkillResource(
+	skillName: string,
+): Promise<JsonRpcError | { uri: string; mimeType: string; text: string }> {
+	if (skillName !== ONTOLOGY_PLANNER_SKILL_NAME) {
+		return {
+			code: JSON_RPC_ERROR.INVALID_PARAMS,
+			message: `Resource not found: antbox://skills/${skillName}`,
+			data: {
+				errorCode: "ResourceNotFound",
+				message: `Skill '${skillName}' is not exposed by MCP`,
+			},
+		};
+	}
+
+	return {
+		uri: `antbox://skills/${encodeURIComponent(ONTOLOGY_PLANNER_SKILL_NAME)}`,
+		mimeType: "text/markdown",
+		text: await loadOntologyPlannerText(),
+	};
+}
+
+function parseAntboxUri(uri: string): { kind: "doc" | "node" | "skill"; id: string } | undefined {
 	try {
 		const parsed = new URL(uri);
 		if (parsed.protocol !== "antbox:") {
@@ -445,6 +477,10 @@ function parseAntboxUri(uri: string): { kind: "doc" | "node"; id: string } | und
 			return { kind: "node", id };
 		}
 
+		if (parsed.hostname === "skills") {
+			return { kind: "skill", id };
+		}
+
 		return undefined;
 	} catch {
 		return undefined;
@@ -460,16 +496,57 @@ const mcpResourceTemplates: McpResourceTemplate[] = [
 	},
 ];
 
-const mcpResources: McpResource[] = DOCS.filter((doc) => MCP_DOC_RESOURCE_UUIDS.has(doc.uuid)).map((
-	doc,
-) => ({
-	uri: `antbox://docs/${encodeURIComponent(doc.uuid)}`,
-	name: doc.uuid,
-	description: doc.description,
-	mimeType: "text/markdown",
-}));
+const mcpResources: McpResource[] = [
+	...DOCS.filter((doc) => MCP_DOC_RESOURCE_UUIDS.has(doc.uuid)).map((doc) => ({
+		uri: `antbox://docs/${encodeURIComponent(doc.uuid)}`,
+		name: doc.uuid,
+		description: doc.description,
+		mimeType: "text/markdown",
+	})),
+	{
+		uri: `antbox://skills/${encodeURIComponent(ONTOLOGY_PLANNER_SKILL_NAME)}`,
+		name: ONTOLOGY_PLANNER_SKILL_NAME,
+		description: ONTOLOGY_PLANNER_DESCRIPTION,
+		mimeType: "text/markdown",
+	},
+];
 
-export const mcpPrompts: McpPromptDefinition[] = [];
+export const mcpPrompts: McpPromptDefinition[] = [
+	{
+		name: ONTOLOGY_PLANNER_SKILL_NAME,
+		description: ONTOLOGY_PLANNER_DESCRIPTION,
+		arguments: [
+			{
+				name: "mode",
+				description: "Optional starting mode: 'new' or 'expand'.",
+				required: false,
+			},
+		],
+		render: async (args) => {
+			const rawMode = args.mode?.trim();
+			if (
+				rawMode !== undefined &&
+				rawMode.length > 0 &&
+				rawMode !== "new" &&
+				rawMode !== "expand"
+			) {
+				return {
+					invalidParams: `Invalid 'mode' argument '${rawMode}': must be 'new' or 'expand'`,
+				};
+			}
+
+			const mode = rawMode === "new" || rawMode === "expand" ? rawMode : undefined;
+			const text = await loadOntologyPlannerText(mode);
+			return {
+				description: ONTOLOGY_PLANNER_DESCRIPTION,
+				messages: [{
+					role: "user",
+					content: { type: "text", text },
+				}],
+			};
+		},
+	},
+];
 
 function toolStructuredErrorResult(payload: Record<string, unknown>): McpToolCallResult {
 	return {
@@ -1119,6 +1196,17 @@ export async function processMcpRequest(
 				}
 
 				const rendered = await prompt.render(params.data.arguments ?? {});
+				if ("invalidParams" in rendered) {
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.INVALID_PARAMS,
+						rendered.invalidParams,
+						{
+							errorCode: "InvalidPromptArguments",
+							message: rendered.invalidParams,
+						},
+					);
+				}
 				return createResultResponse(requestId, rendered);
 			}
 
@@ -1211,6 +1299,8 @@ export async function processMcpRequest(
 
 				const contentOrErr = parsedUri.kind === "doc"
 					? await readDocResource(parsedUri.id)
+					: parsedUri.kind === "skill"
+					? await readSkillResource(parsedUri.id)
 					: await readNodeResource(parsedUri.id, context);
 
 				if ("code" in contentOrErr) {
@@ -1224,7 +1314,7 @@ export async function processMcpRequest(
 
 				return createResultResponse(requestId, {
 					contents: [contentOrErr],
-					...(parsedUri.kind === "doc" ? DOC_READ_CACHE : NODE_READ_CACHE),
+					...(parsedUri.kind === "node" ? NODE_READ_CACHE : DOC_READ_CACHE),
 				});
 			}
 

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, it } from "bdd";
 import { expect } from "expect";
 import { loadSkills, loadSkillsFromDocumentation } from "./skills_loader.ts";
@@ -192,5 +193,15 @@ describe("loadSkillsFromDocumentation", () => {
 			expect(loaded).toBeDefined();
 			expect(loaded?.frontmatter.description).toBe(doc.description);
 		}
+	});
+
+	it("discovers builtin skills including ontology-planner and sdk-consumer", async () => {
+		const builtinDir = fileURLToPath(new URL("./builtin_skills", import.meta.url));
+		const skills = await loadSkills(builtinDir, undefined, {
+			includeDocumentationSkills: false,
+		});
+		const names = skills.map((s) => s.frontmatter.name);
+		expect(names).toContain("ontology-planner");
+		expect(names).toContain("sdk-consumer");
 	});
 });

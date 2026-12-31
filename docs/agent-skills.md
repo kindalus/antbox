@@ -45,6 +45,17 @@ precedence is:
 
 - extra skills > built-in skills > documentation skills
 
+### Built-in skills
+
+Antbox ships with two built-in directory skills under `src/application/ai/builtin_skills/`:
+
+- `sdk-consumer` — TypeScript interface reference for `NodeServiceProxy` and `AspectServiceProxy`
+  when writing `run_code` snippets or custom features.
+- `ontology-planner` — four-phase interactive guide (plus `references/rules.md` and
+  `references/aspect-reference.md`) for designing, validating, uploading, and exporting an Antbox
+  aspect ontology. Also exposed via MCP as the `ontology-planner` prompt and the
+  `antbox://skills/ontology-planner` resource.
+
 ## Skill frontmatter format
 
 Antbox follows the Agent Skills frontmatter format.

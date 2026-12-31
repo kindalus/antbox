@@ -163,11 +163,20 @@ All tool calls use existing Antbox authorization checks.
 Authenticated requests advertise the `prompts` capability and support `prompts/list` and
 `prompts/get`. `prompts/get` requires the `Mcp-Name` header matching `params.name`, accepts optional
 string `arguments`, and returns `{ description, messages: [{ role: "user", content: { type: "text", text } }] }`.
-Unknown prompt names return JSON-RPC error `-32602`.
+Unknown prompt names or invalid prompt arguments return JSON-RPC error `-32602`.
+
+Built-in prompt:
+
+- `ontology-planner` — guides the client model through a four-phase workflow (Mode → Discovery →
+  Negotiation & Inventory → Class-by-class Detail → Summary & Output) to design or expand an Antbox
+  aspect ontology from up to 20 sample documents, validate drafts with `aspects.validate`, and
+  upload (`aspects.upload`) and/or export as OWL/SHACL (`aspects.export`). Accepts optional argument
+  `mode` (`"new"` or `"expand"`). The prompt bundles the `ontology-planner` skill together with its
+  Antbox rules and upload JSON reference.
 
 ## Resources
 
-The following documentation resources are available anonymously:
+The following documentation and skill resources are available anonymously:
 
 - `antbox://docs/llms` — platform context for LLMs
 - `antbox://docs/webdav` — WebDAV usage and protocol details
@@ -176,6 +185,8 @@ The following documentation resources are available anonymously:
 - `antbox://docs/overview` — platform overview
 - `antbox://docs/features` — feature modules, actions, HTTP extensions, automatic triggers, and AI
   tools
+- `antbox://skills/ontology-planner` — full `ontology-planner` skill text and references
+  (`text/markdown`)
 
 Resource template:
 
@@ -241,4 +252,15 @@ curl -sS -X POST "$BASE_URL/mcp" \
   -H "Authorization: Bearer $MCP_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nodes.find\",\"arguments\":{\"filters\":[[\"parent\",\"==\",\"--root--\"]],\"pageSize\":10,\"pageToken\":1},$META}}"
+
+# 6) Get the ontology-planner prompt (requires a valid bearer token)
+curl -sS -X POST "$BASE_URL/mcp" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: prompts/get" \
+  -H "Mcp-Name: ontology-planner" \
+  -H "X-Tenant: $TENANT" \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"ontology-planner\",\"arguments\":{\"mode\":\"new\"},$META}}"
 ```

@@ -1,5 +1,6 @@
-import { createLocalJWKSet, createRemoteJWKSet, type JWTPayload, jwtVerify } from "jose";
+import { createLocalJWKSet, createRemoteJWKSet, errors, type JWTPayload, jwtVerify } from "jose";
 
+import { BUILTIN_USERS } from "domain/configuration/builtin_users.ts";
 import type { UserData } from "domain/configuration/user_data.ts";
 import { Users } from "domain/users_groups/users.ts";
 import { Logger } from "shared/logger.ts";
@@ -8,6 +9,9 @@ import type { ExternalJwksSource } from "./external_login_service.ts";
 import type { UsersService } from "./users_service.ts";
 
 export const MCP_OAUTH_SCOPE = "antbox:mcp";
+
+const MAX_ACCESS_TOKEN_LIFETIME_SECONDS = 3600;
+const IAT_CLOCK_SKEW_SECONDS = 60;
 
 export interface OAuthProtectedResourceMetadata {
 	readonly resource: string;
@@ -34,13 +38,12 @@ export interface McpOAuthServiceOptions {
 export type McpOAuthVerificationResult =
 	| { readonly status: "ok"; readonly user: UserData }
 	| { readonly status: "invalid_token"; readonly reason: string }
-	| { readonly status: "insufficient_scope"; readonly reason: string };
+	| { readonly status: "insufficient_scope"; readonly reason: string }
+	| { readonly status: "jwks_unavailable"; readonly reason: string };
 
-const DISALLOWED_MCP_EMAILS = new Set<string>([
-	Users.ROOT_USER_EMAIL.toLowerCase(),
-	Users.ANONYMOUS_USER_EMAIL.toLowerCase(),
-	Users.API_KEY_USER_EMAIL.toLowerCase(),
-]);
+const DISALLOWED_MCP_EMAILS = new Set(
+	BUILTIN_USERS.map((u) => u.email.toLowerCase()).concat(Users.API_KEY_USER_EMAIL.toLowerCase()),
+);
 
 /**
  * Validates OAuth 2.1 Bearer access tokens for `/mcp` and serves RFC 9728 Protected Resource
@@ -65,9 +68,10 @@ export class McpOAuthService {
 		this.#tenantName = options.tenantName;
 		this.#resource = canonicalizeResourceUrl(options.resource);
 		this.#issuer = canonicalizeResourceUrl(options.issuer);
-		this.#resourceMetadataUrl = `${
-			new URL(this.#resource).origin
-		}/.well-known/oauth-protected-resource/mcp`;
+		const parsedResource = new URL(this.#resource);
+		const resourcePath = parsedResource.pathname === "/" ? "" : parsedResource.pathname;
+		this.#resourceMetadataUrl =
+			`${parsedResource.origin}/.well-known/oauth-protected-resource${resourcePath}`;
 		this.#resolveTenantName = options.resolveTenantName ?? ((claim) => claim);
 	}
 
@@ -110,16 +114,38 @@ export class McpOAuthService {
 		try {
 			const verified = await jwtVerify(token, this.#jwks, {
 				algorithms: ["RS256"],
-				requiredClaims: ["exp"],
+				requiredClaims: ["exp", "iat"],
+				maxTokenAge: `${MAX_ACCESS_TOKEN_LIFETIME_SECONDS}s`,
 			});
 			payload = verified.payload;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "JWT verification failed";
-			Logger.warn("MCP OAuth JWT verification failed", {
+			if (isJwksUnavailableError(error)) {
+				Logger.warn("MCP OAuth JWKS unavailable", {
+					tenant: this.#tenantName,
+					error: message,
+				});
+				return { status: "jwks_unavailable", reason: message };
+			}
+			Logger.debug("MCP OAuth JWT verification failed", {
 				tenant: this.#tenantName,
 				error: message,
 			});
 			return { status: "invalid_token", reason: message };
+		}
+
+		if (
+			typeof payload.exp !== "number" ||
+			typeof payload.iat !== "number" ||
+			payload.exp <= payload.iat ||
+			payload.exp - payload.iat > MAX_ACCESS_TOKEN_LIFETIME_SECONDS
+		) {
+			return { status: "invalid_token", reason: "token lifetime exceeds 3600s" };
+		}
+
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		if (payload.iat > nowSeconds + IAT_CLOCK_SKEW_SECONDS) {
+			return { status: "invalid_token", reason: "iat is in the future" };
 		}
 
 		if (typeof payload.iss !== "string" || payload.iss !== this.#issuer) {
@@ -180,15 +206,27 @@ export class McpOAuthService {
 	}
 }
 
+function isJwksUnavailableError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const code = (error as { code?: unknown }).code;
+	if (code === "ERR_JWKS_TIMEOUT" || code === "ERR_JWKS_INVALID") {
+		return true;
+	}
+	if (code === "ERR_JOSE_GENERIC" && error.message.includes("JSON Web Key Set")) {
+		return true;
+	}
+	return !(error instanceof errors.JOSEError);
+}
+
 function matchesResourceAudience(aud: unknown, expectedResource: string): boolean {
 	if (typeof aud === "string") {
 		return tryCanonicalizeResourceUrl(aud) === expectedResource;
 	}
 	if (Array.isArray(aud)) {
-		return aud.some(
-			(item) =>
-				typeof item === "string" && tryCanonicalizeResourceUrl(item) === expectedResource,
-		);
+		if (aud.length === 0 || !aud.every((item) => typeof item === "string")) {
+			return false;
+		}
+		return aud.some((item) => tryCanonicalizeResourceUrl(item) === expectedResource);
 	}
 	return false;
 }

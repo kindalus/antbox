@@ -285,4 +285,36 @@ describe("TenantConfigurationSchema", () => {
 			);
 		}
 	});
+
+	it("requires mcpOAuth.resource to have path '/mcp' without userinfo, query, fragment, or '//' (A3-2, A3-4)", () => {
+		for (
+			const badResource of [
+				"https://vsco.lightray.example/",
+				"https://vsco.lightray.example/other",
+				"https://vsco.lightray.example/mcp/sub",
+				"https://user@vsco.lightray.example/mcp",
+				"https://vsco.lightray.example/mcp?x=1",
+				"https://vsco.lightray.example/mcp#frag",
+				"https://vsco.lightray.example//mcp",
+			]
+		) {
+			const res = TenantConfigurationSchema.safeParse({
+				...makeTenantConfig(),
+				mcpOAuth: {
+					resource: badResource,
+					issuer: "https://vsco.lightray.example",
+				},
+			});
+			expect(res.success).toBe(false);
+		}
+
+		const ok = TenantConfigurationSchema.safeParse({
+			...makeTenantConfig(),
+			mcpOAuth: {
+				resource: "https://vsco.lightray.example/mcp/",
+				issuer: "https://vsco.lightray.example",
+			},
+		});
+		expect(ok.success).toBe(true);
+	});
 });

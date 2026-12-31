@@ -22,3 +22,9 @@ tokens = 0
 [tenants.ai]
 enabled = false
 defaultModel = ["google/gemini-2.5-flash"]
+
+# Optional OAuth 2.1 resource-server settings for /mcp:
+# [tenants.mcpOAuth]
+# resource = "https://demo.lightray.example/mcp"
+# issuer = "https://demo.lightray.example"
+# jwks = "http://localhost:8099/.well-known/jwks.json"

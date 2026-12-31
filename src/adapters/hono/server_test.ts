@@ -240,22 +240,42 @@ describe("hono server", () => {
 			expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
 			expect(await res.json()).toEqual(expectedBody);
 
-			// Query parameter tenant selection works identically
+			// Query parameter tenant selection works identically, and X-Tenant header takes precedence (A3-5)
 			const byQuery = await fetch(new Request(`http://localhost${path}?x-tenant=vsco`));
 			expect(byQuery.status).toBe(200);
 			expect(await byQuery.json()).toEqual(expectedBody);
 
-			// Tenant without mcpOAuth -> 404
+			const headerWins = await fetch(
+				new Request(`http://localhost${path}?x-tenant=plain`, {
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(headerWins.status).toBe(200);
+			expect(await headerWins.json()).toEqual(expectedBody);
+
+			// Tenant without mcpOAuth -> 404 with Vary: X-Tenant
 			const noOAuth = await fetch(
 				new Request(`http://localhost${path}`, { headers: { "X-Tenant": "plain" } }),
 			);
 			expect(noOAuth.status).toBe(404);
+			expect(noOAuth.headers.get("Vary")).toBe("X-Tenant");
 
-			// Unknown tenant -> 404
+			// Unknown tenant -> 404 with Vary: X-Tenant
 			const unknown = await fetch(
 				new Request(`http://localhost${path}`, { headers: { "X-Tenant": "missing" } }),
 			);
 			expect(unknown.status).toBe(404);
+			expect(unknown.headers.get("Vary")).toBe("X-Tenant");
+
+			// CORS preflight OPTIONS -> 204 (A3-3)
+			const preflight = await fetch(
+				new Request(`http://localhost${path}`, { method: "OPTIONS" }),
+			);
+			expect(preflight.status).toBe(204);
+			expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe("*");
+			expect(preflight.headers.get("Access-Control-Allow-Methods")).toBe("GET, HEAD");
+			expect(preflight.headers.get("Access-Control-Allow-Headers")).toBe("*");
+			expect(preflight.headers.get("Access-Control-Max-Age")).toBe("86400");
 		}
 
 		// CORS wildcard is NOT applied on /mcp

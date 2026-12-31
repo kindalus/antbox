@@ -167,7 +167,8 @@ A notification that the server accepts returns HTTP 202 with no body.
 | Unknown method                                                        | 404  | `-32601`                                  |
 | Invalid `Origin` or missing `antbox:mcp` OAuth scope                  | 403  | — (`WWW-Authenticate` on OAuth scope)     |
 | Request body over `mcpMaxRequestBodyBytes`                            | 413  | —                                         |
-| Invalid or missing bearer token (with `mcpOAuth`)                     | 401  | — (`WWW-Authenticate` with `mcpOAuth`)    |
+| Invalid bearer token, or missing bearer token with `mcpOAuth`         | 401  | — (`WWW-Authenticate` with `mcpOAuth`)    |
+| JWKS endpoint unavailable (`mcpOAuth`)                                | 503  | — (`Retry-After`)                         |
 | Accepted notification                                                 | 202  | no body                                   |
 
 Tool business failures are returned as results with `isError: true`, not as JSON-RPC errors.

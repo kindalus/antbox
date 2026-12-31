@@ -360,6 +360,13 @@ paths:
                         example: POST
             "413":
                description: Request body exceeds the configured request-body limit; rejected before JSON parsing
+            "503":
+               description: OAuth JWKS endpoint temporarily unavailable; includes `Retry-After`
+               headers:
+                  Retry-After:
+                     schema:
+                        type: string
+                        example: "5"
    /.well-known/oauth-protected-resource:
       servers:
          - url: /
@@ -381,13 +388,13 @@ paths:
               required: false
               schema:
                  type: string
-              description: Exact configured tenant name.
+              description: Exact configured tenant name. Takes precedence over the x-tenant query parameter.
             - in: query
               name: x-tenant
               required: false
               schema:
                  type: string
-              description: Exact configured tenant name. Takes precedence over X-Tenant if provided.
+              description: Exact configured tenant name. Used if the X-Tenant header is absent.
          responses:
             "200":
                description: OAuth Protected Resource Metadata for the tenant
@@ -460,13 +467,13 @@ paths:
               required: false
               schema:
                  type: string
-              description: Exact configured tenant name.
+              description: Exact configured tenant name. Takes precedence over the x-tenant query parameter.
             - in: query
               name: x-tenant
               required: false
               schema:
                  type: string
-              description: Exact configured tenant name. Takes precedence over X-Tenant if provided.
+              description: Exact configured tenant name. Used if the X-Tenant header is absent.
          responses:
             "200":
                description: OAuth Protected Resource Metadata for the tenant's MCP endpoint

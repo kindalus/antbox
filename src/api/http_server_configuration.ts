@@ -66,11 +66,16 @@ export const ServerExternalTokensConfigurationSchema = z.object({
 
 const HttpUrlSchema = z.string().trim().min(1).refine(
 	(raw) => tryCanonicalizeResourceUrl(raw) !== undefined,
-	"must be a valid http(s) URL without fragment",
+	"must be a valid http(s) URL without userinfo, query, fragment, or '//' in path",
 );
 
+const McpResourceUrlSchema = HttpUrlSchema.refine((raw) => {
+	const canonical = tryCanonicalizeResourceUrl(raw);
+	return canonical !== undefined && new URL(canonical).pathname === "/mcp";
+}, "resource URL path must be '/mcp'");
+
 export const McpOAuthConfigurationSchema = z.object({
-	resource: HttpUrlSchema,
+	resource: McpResourceUrlSchema,
 	issuer: HttpUrlSchema,
 	jwks: OptionalNonEmptyStringSchema,
 }).strict();

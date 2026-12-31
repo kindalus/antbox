@@ -1,6 +1,7 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import http from "node:http";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { InMemoryEventStoreRepository } from "adapters/inmem/inmem_event_store_repository.ts";
@@ -1329,12 +1330,21 @@ describe("mcp_http_handler", () => {
 
 			const rejectedTokens = [
 				await signOAuthJwt({}, { aud: "antbox" }), // REST API audience
+				await signOAuthJwt({}, { aud: "https://legacy.lightray.example/mcp" }), // other tenant resource
 				await signOAuthJwt({}, { iss: "https://other.example" }), // wrong issuer
 				await signOAuthJwt({ tenant: "legacy" }), // other tenant
 				await signOAuthJwt({ token_use: "id" }), // ID token
 				await signOAuthJwt({}, { exp: Math.floor(Date.now() / 1000) - 30 }), // expired
 				await signOAuthJwt({ email: Users.ROOT_USER_EMAIL }), // root email (Adenda 5)
+				await signOAuthJwt({ email_verified: false }), // unverified email
 				await signOAuthJwt({ email: "ghost@example.com" }), // unknown user
+				await new SignJWT({ email: Users.ROOT_USER_EMAIL }) // root HS256 JWT (urn:antbox)
+					.setProtectedHeader({ alg: "HS256" })
+					.setIssuedAt()
+					.setIssuer("urn:antbox")
+					.setAudience("vsco")
+					.setExpirationTime("1h")
+					.sign(new TextEncoder().encode("test-symmetric-key")),
 				"not-an-api-key-or-jwt",
 			];
 
@@ -1346,13 +1356,47 @@ describe("mcp_http_handler", () => {
 				expect(res.headers.get("WWW-Authenticate")).toBe(expectedInvalidToken);
 			}
 
-			// Missing scope -> 403 insufficient_scope
-			const noScopeToken = await signOAuthJwt({ scope: "openid profile" });
-			const scopeRes = await handler(
-				post({ token: noScopeToken, headers: { "X-Tenant": "vsco" } }),
+			// Missing or prefix-lookalike scope -> 403 insufficient_scope
+			for (const scope of ["openid profile", "antbox:mcpx"]) {
+				const badScopeToken = await signOAuthJwt({ scope });
+				const scopeRes = await handler(
+					post({ token: badScopeToken, headers: { "X-Tenant": "vsco" } }),
+				);
+				expect(scopeRes.status).toBe(403);
+				expect(scopeRes.headers.get("WWW-Authenticate")).toBe(expectedInsufficientScope);
+			}
+
+			// ?access_token= query parameter is ignored (never authenticates)
+			const validToken = await signOAuthJwt();
+			const queryAccessTokenOAuth = await handler(
+				post({
+					url: `http://localhost:7180/mcp?access_token=${encodeURIComponent(validToken)}`,
+					headers: { "X-Tenant": "vsco" },
+				}),
 			);
-			expect(scopeRes.status).toBe(403);
-			expect(scopeRes.headers.get("WWW-Authenticate")).toBe(expectedInsufficientScope);
+			expect(queryAccessTokenOAuth.status).toBe(401);
+			expect(queryAccessTokenOAuth.headers.get("WWW-Authenticate")).toContain(
+				"resource_metadata=",
+			);
+
+			const queryAccessTokenLegacy = await handler(
+				post({
+					method: "tools/list",
+					url: `http://localhost:7180/mcp?access_token=${encodeURIComponent(vsco.apiKey)}`,
+					headers: { "X-Tenant": "legacy" },
+				}),
+			);
+			expect(queryAccessTokenLegacy.status).toBe(404);
+
+			// Invalid Origin is rejected with 403 BEFORE OAuth auth check (no WWW-Authenticate)
+			const badOrigin = await handler(
+				post({
+					origin: "https://evil.example",
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(badOrigin.status).toBe(403);
+			expect(badOrigin.headers.get("WWW-Authenticate")).toBeNull();
 
 			// API key continues working on the same OAuth-enabled tenant
 			const apiKeyRes = await handler(
@@ -1363,6 +1407,41 @@ describe("mcp_http_handler", () => {
 				}),
 			);
 			expect(apiKeyRes.status).toBe(200);
+		});
+
+		it("returns 503 with Retry-After when the OAuth JWKS endpoint is unavailable (A3-7)", async () => {
+			const { vsco, signOAuthJwt } = await createOAuthFixture();
+			const failingServer = http.createServer((_req, res) => {
+				res.writeHead(503);
+				res.end("down");
+			});
+			await new Promise<void>((resolve) => failingServer.listen(0, "127.0.0.1", resolve));
+			const addr = failingServer.address();
+			const port = typeof addr === "object" && addr ? addr.port : 0;
+
+			try {
+				const brokenTenant = {
+					...vsco.tenant,
+					mcpOAuth: new McpOAuthService(
+						vsco.tenant.usersService,
+						{ type: "remote", url: `http://127.0.0.1:${port}/.well-known/jwks.json` },
+						{
+							tenantName: "vsco",
+							resource: "https://vsco.lightray.example/mcp",
+							issuer: "https://vsco.lightray.example",
+						},
+					),
+				} as unknown as AntboxTenant;
+
+				const handler = mcpHttpHandler([brokenTenant]);
+				const validToken = await signOAuthJwt();
+				const res = await handler(post({ token: validToken, headers: { "X-Tenant": "vsco" } }));
+				expect(res.status).toBe(503);
+				expect(res.headers.get("Retry-After")).toBe("5");
+				expect(res.headers.get("WWW-Authenticate")).toBeNull();
+			} finally {
+				await new Promise<void>((resolve) => failingServer.close(() => resolve()));
+			}
 		});
 	});
 });

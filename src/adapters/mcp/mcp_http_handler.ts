@@ -543,7 +543,8 @@ async function readBodyWithinLimit(
  * Authentication profile:
  * - `Authorization: Bearer <access_token>` enables full MCP access when valid
  * - invalid bearer tokens are rejected
- * - requests without a bearer token run in anonymous resource-only mode
+ * - requests without a bearer token run in anonymous resource-only mode, unless the tenant
+ *   configures `mcpOAuth` (then 401 + `WWW-Authenticate`)
  * - `X-Tenant` header or `?x-tenant=` query is optional (defaults to first tenant)
  */
 export function mcpHttpHandler(
@@ -616,6 +617,16 @@ export function mcpHttpHandler(
 				if (oauthResult.status === "ok") {
 					authContext = buildOAuthUserAuthContext(tenant.name, oauthResult.user);
 					toolsEnabled = true;
+				} else if (oauthResult.status === "jwks_unavailable") {
+					return buildJsonResponse(
+						503,
+						createJsonRpcErrorResponse(
+							null,
+							JSON_RPC_ERROR.AUTHENTICATION_FAILED,
+							"Authentication service temporarily unavailable",
+						),
+						{ "Retry-After": "5" },
+					);
 				} else if (oauthResult.status === "insufficient_scope") {
 					return buildJsonResponse(
 						403,

@@ -25,6 +25,7 @@ const FolderValidationSchema = z.object({
 	onDelete: z.array(z.string()).optional(),
 	onEmbeddingsCreated: z.array(z.string()).optional(),
 	onEmbeddingsUpdated: z.array(z.string()).optional(),
+	extractProperties: z.array(z.string()).optional(),
 });
 
 export function FolderMixin<TBase extends Constructor>(Base: TBase) {
@@ -34,6 +35,7 @@ export function FolderMixin<TBase extends Constructor>(Base: TBase) {
 		protected _onDelete: string[] = [];
 		protected _onEmbeddingsCreated: string[] = [];
 		protected _onEmbeddingsUpdated: string[] = [];
+		protected _extractProperties?: string[];
 		protected _group = undefined as unknown as string;
 
 		protected _permissions: Permissions = {
@@ -54,6 +56,7 @@ export function FolderMixin<TBase extends Constructor>(Base: TBase) {
 			this._onDelete = metadata.onDelete ?? [];
 			this._onEmbeddingsCreated = metadata.onEmbeddingsCreated ?? [];
 			this._onEmbeddingsUpdated = metadata.onEmbeddingsUpdated ?? [];
+			this._extractProperties = metadata.extractProperties ?? undefined;
 
 			if (metadata.group) {
 				this._group = metadata.group;
@@ -104,6 +107,10 @@ export function FolderMixin<TBase extends Constructor>(Base: TBase) {
 			return this._onEmbeddingsUpdated;
 		}
 
+		get extractProperties(): string[] | undefined {
+			return this._extractProperties;
+		}
+
 		update(metadata: NodeMetadata): Either<ValidationError, void> {
 			this._group = metadata.group ?? this._group;
 			this._onCreate = metadata.onCreate ?? this._onCreate;
@@ -111,6 +118,9 @@ export function FolderMixin<TBase extends Constructor>(Base: TBase) {
 			this._onDelete = metadata.onDelete ?? this._onDelete;
 			this._onEmbeddingsCreated = metadata.onEmbeddingsCreated ?? this._onEmbeddingsCreated;
 			this._onEmbeddingsUpdated = metadata.onEmbeddingsUpdated ?? this._onEmbeddingsUpdated;
+			if (metadata.extractProperties !== undefined && metadata.extractProperties !== null) {
+				this._extractProperties = metadata.extractProperties;
+			}
 			this._filters = metadata.filters !== undefined
 				? resolveFilters(metadata.filters)
 				: this._filters;
@@ -137,6 +147,9 @@ export function FolderMixin<TBase extends Constructor>(Base: TBase) {
 				onDelete: this._onDelete,
 				onEmbeddingsCreated: this._onEmbeddingsCreated,
 				onEmbeddingsUpdated: this._onEmbeddingsUpdated,
+				...(this._extractProperties !== undefined
+					? { extractProperties: this._extractProperties }
+					: {}),
 				group: this._group,
 				filters: this._filters,
 				permissions: this._permissions,

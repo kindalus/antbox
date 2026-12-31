@@ -124,6 +124,8 @@ const NODE_NON_SCALAR_FIELDS: ReadonlySet<string> = new Set([
 	"onDelete",
 	"onEmbeddingsCreated",
 	"onEmbeddingsUpdated",
+	"extractProperties",
+	"propertiesExtraction",
 	"filters",
 	"articleProperties",
 ]);

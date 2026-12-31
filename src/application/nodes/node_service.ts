@@ -77,6 +77,8 @@ import type { RagDocument } from "domain/ai/rag_document.ts";
 
 interface NodeUpdateOptions {
 	forceEvent?: boolean;
+	/** Internal flag used by PropertyExtractionService to persist `propertiesExtraction`. */
+	allowSystemPropertiesExtraction?: boolean;
 }
 
 interface DeleteSubtreeNode {
@@ -109,7 +111,41 @@ const NodeMetadataInputSchema = z.object({
 	aspects: z.array(z.string()).nullish(),
 	related: z.array(z.string()).nullish(),
 	properties: z.record(z.string(), z.unknown()).nullish(),
+	extractProperties: z.array(z.string()).nullish(),
 });
+
+const MAX_FOLDER_EXTRACT_PROPERTIES = 10;
+
+function normalizeFolderExtractProperties(
+	raw: readonly string[],
+	hierarchy: { has(uuid: string): boolean },
+): Either<BadRequestError, string[]> {
+	if (raw.length > MAX_FOLDER_EXTRACT_PROPERTIES) {
+		return left(
+			new BadRequestError(
+				`extractProperties cannot exceed ${MAX_FOLDER_EXTRACT_PROPERTIES} aspects`,
+			),
+		);
+	}
+	const seen = new Set<string>();
+	const deduped: string[] = [];
+	const unknown: string[] = [];
+	for (const item of raw) {
+		if (seen.has(item)) continue;
+		seen.add(item);
+		if (!hierarchy.has(item)) {
+			unknown.push(item);
+		} else {
+			deduped.push(item);
+		}
+	}
+	if (unknown.length > 0) {
+		return left(
+			new BadRequestError(`Unknown aspect(s) in extractProperties: ${unknown.join(", ")}`),
+		);
+	}
+	return right(deduped);
+}
 
 /** Coordinates node persistence, storage, authorization, validation, and events. */
 export class NodeService {
@@ -289,6 +325,7 @@ export class NodeService {
 		delete metadata.locked;
 		delete metadata.lockedBy;
 		delete metadata.unlockAuthorizedGroups;
+		delete metadata.propertiesExtraction;
 		if (ctx.principal.email !== Users.WORKFLOW_INSTANCE_USER_EMAIL) {
 			delete metadata.workflowInstanceUuid;
 			delete metadata.workflowState;
@@ -369,6 +406,22 @@ export class NodeService {
 
 		if (Nodes.isFolder(nodeOrErr.value) && hasFulltextFilter(nodeOrErr.value.filters)) {
 			return left(new BadRequestError(FULLTEXT_FILTER_ERROR));
+		}
+
+		if (
+			Nodes.isFolder(nodeOrErr.value) &&
+			metadata.extractProperties !== undefined &&
+			metadata.extractProperties !== null
+		) {
+			const normalizedOrErr = normalizeFolderExtractProperties(
+				metadata.extractProperties,
+				hierarchy,
+			);
+			if (normalizedOrErr.isLeft()) {
+				return left(normalizedOrErr.value);
+			}
+			const upd = nodeOrErr.value.update({ extractProperties: normalizedOrErr.value });
+			if (upd.isLeft()) return left(upd.value);
 		}
 
 		if (Nodes.isSmartFolder(nodeOrErr.value)) {
@@ -1294,6 +1347,9 @@ export class NodeService {
 		delete safeMetadata.locked;
 		delete safeMetadata.lockedBy;
 		delete safeMetadata.unlockAuthorizedGroups;
+		if (!options.allowSystemPropertiesExtraction) {
+			delete safeMetadata.propertiesExtraction;
+		}
 		if (safeMetadata.parent != null && safeMetadata.parent !== currentMetadata.parent) {
 			const parent = await this.nodeLookup.getFolder(safeMetadata.parent);
 			if (parent.isLeft()) {
@@ -1333,6 +1389,23 @@ export class NodeService {
 			return left(hierarchyOrErr.value);
 		}
 		const hierarchy = hierarchyOrErr.value;
+
+		if (
+			Nodes.isFolder(nodeOrErr.value) &&
+			metadata.extractProperties !== undefined &&
+			metadata.extractProperties !== null
+		) {
+			const normalizedOrErr = normalizeFolderExtractProperties(
+				metadata.extractProperties,
+				hierarchy,
+			);
+			if (normalizedOrErr.isLeft()) {
+				return left(normalizedOrErr.value);
+			}
+			const upd = nodeOrErr.value.update({ extractProperties: normalizedOrErr.value });
+			if (upd.isLeft()) return left(upd.value);
+			safeMetadata = { ...safeMetadata, extractProperties: normalizedOrErr.value };
+		}
 
 		if (Nodes.isSmartFolder(nodeOrErr.value) && metadata.filters !== undefined) {
 			const sfFilters = nodeOrErr.value.filters;

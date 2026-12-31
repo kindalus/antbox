@@ -1,7 +1,7 @@
 import { type Either, left, right } from "shared/either.ts";
 import { FidGenerator } from "shared/fid_generator.ts";
 import { ValidationError } from "shared/validation_error.ts";
-import { type NodeMetadata } from "./node_metadata.ts";
+import { type NodeMetadata, type PropertiesExtractionSummary } from "./node_metadata.ts";
 import { UuidGenerator } from "shared/uuid_generator.ts";
 import { z } from "zod";
 import { toPropertyError, uuid } from "../validation_schemas.ts";
@@ -34,6 +34,7 @@ export class Node {
 	protected _unlockAuthorizedGroups: string[];
 	protected _workflowInstanceUuid?: string;
 	protected _workflowState?: string;
+	protected _propertiesExtraction?: PropertiesExtractionSummary;
 
 	constructor(metadata: Partial<NodeMetadata> = {} as NodeMetadata) {
 		this.uuid = metadata?.uuid ?? UuidGenerator.generate();
@@ -50,6 +51,7 @@ export class Node {
 		this._unlockAuthorizedGroups = metadata?.unlockAuthorizedGroups ?? [];
 		this._workflowInstanceUuid = metadata.workflowInstanceUuid ?? undefined;
 		this._workflowState = metadata.workflowState ?? undefined;
+		this._propertiesExtraction = metadata.propertiesExtraction;
 
 		this._owner = metadata.owner!;
 
@@ -105,6 +107,9 @@ export class Node {
 		}
 		if (metadata.workflowState !== undefined) {
 			this._workflowState = metadata.workflowState ?? undefined;
+		}
+		if (metadata.propertiesExtraction !== undefined) {
+			this._propertiesExtraction = metadata.propertiesExtraction;
 		}
 
 		if (!this._fid?.length) {
@@ -164,6 +169,18 @@ export class Node {
 		return this._lockedBy;
 	}
 
+	/**
+	 * Records the latest property extraction summary without updating `modifiedTime`.
+	 * Used by system persistence for non-`applied` extraction outcomes.
+	 */
+	setPropertiesExtractionSilent(summary: PropertiesExtractionSummary): void {
+		this._propertiesExtraction = summary;
+	}
+
+	get propertiesExtraction(): PropertiesExtractionSummary | undefined {
+		return this._propertiesExtraction;
+	}
+
 	get unlockAuthorizedGroups(): string[] {
 		return this._unlockAuthorizedGroups;
 	}
@@ -185,6 +202,9 @@ export class Node {
 			unlockAuthorizedGroups: this.unlockAuthorizedGroups,
 			workflowInstanceUuid: this._workflowInstanceUuid,
 			workflowState: this._workflowState,
+			...(this._propertiesExtraction !== undefined
+				? { propertiesExtraction: this._propertiesExtraction }
+				: {}),
 		};
 	}
 

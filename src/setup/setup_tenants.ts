@@ -290,7 +290,10 @@ async function setupTenant(
 		agentsEngine,
 		aspectHierarchy,
 		nodeAspectRules,
+		repository: nodeRepository,
+		usersService,
 	});
+	propertyExtractionService.subscribeToEvents(eventBus);
 	const featuresEngine = new FeaturesEngine({
 		featuresService,
 		nodeService,

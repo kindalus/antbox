@@ -4666,6 +4666,32 @@ components:
             - $ref: "#/components/schemas/FolderNode"
             - $ref: "#/components/schemas/MetaNode"
             - $ref: "#/components/schemas/SmartFolderNode"
+      PropertiesExtractionSummary:
+         type: object
+         readOnly: true
+         required:
+            - status
+            - aspect
+            - time
+         properties:
+            status:
+               type: string
+               enum: [applied, no_match, no_candidates, no_content, failed]
+            reason:
+               type: string
+               enum:
+                  - model_no_match
+                  - validation_failed
+                  - invalid_response
+                  - limit_exceeded
+                  - model_error
+                  - update_failed
+            aspect:
+               type: string
+               nullable: true
+            time:
+               type: string
+               format: date-time
       NodeMetadata:
          type: object
          properties:
@@ -4767,6 +4793,16 @@ components:
                type: array
                items:
                   type: string
+            extractProperties:
+               type: array
+               maxItems: 10
+               items:
+                  type: string
+               description: Ordered candidate aspect UUIDs (at most 10) for automatic property extraction on a folder child's first embedding. Empty array or omitted disables it.
+            propertiesExtraction:
+               $ref: "#/components/schemas/PropertiesExtractionSummary"
+               readOnly: true
+               description: System-managed summary of the most recent property extraction attempt on this node. Ignored if supplied on create or update.
             permissions:
                $ref: "#/components/schemas/Permissions"
             runManually:

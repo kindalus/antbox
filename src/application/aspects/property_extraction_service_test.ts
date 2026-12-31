@@ -18,7 +18,11 @@ import { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import { createRootFolder } from "application/nodes/root_folder.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
+import { UsersService } from "application/security/users_service.ts";
 import type { ChatMessage } from "domain/ai/chat_message.ts";
+import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
+import { EmbeddingUpdatedEvent } from "domain/nodes/embedding_updated_event.ts";
+import { NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
@@ -89,12 +93,15 @@ async function createFixture() {
 				: repository.getById(uuid),
 		aspectHierarchy,
 	);
+	const usersService = new UsersService(configRepo);
 	const agentsEngine = new MockExtractorEngine();
 	const extractionService = new PropertyExtractionService({
 		nodeService,
 		agentsEngine,
 		aspectHierarchy,
 		nodeAspectRules,
+		repository,
+		usersService,
 	});
 
 	const inbox = (await nodeService.create(adminCtx, {
@@ -120,6 +127,7 @@ async function createFixture() {
 		aspectsService,
 		nodeService,
 		nodeAspectRules,
+		usersService,
 		agentsEngine,
 		extractionService,
 		inboxUuid: inbox.uuid,
@@ -1093,5 +1101,397 @@ describe("parseFirstJsonObject and parseModelExtractionResponse", () => {
 		expect(parseModelExtractionResponse('{"aspect": 123, "properties": {}}')).toBeUndefined();
 		expect(parseModelExtractionResponse('{"aspect": "invoice", "properties": []}'))
 			.toBeUndefined();
+	});
+});
+
+async function flushAsyncEvents(): Promise<void> {
+	for (let i = 0; i < 10; i++) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+describe("Folder extractProperties and propertiesExtraction summary (E2)", () => {
+	it("validates extractProperties on folder create/update (unknown, >10, dedupes, empty disables)", async () => {
+		const { aspectsService, nodeService } = await createFixture();
+
+		for (let i = 1; i <= 11; i++) {
+			await aspectsService.createAspect(adminCtx, {
+				uuid: `asp-${String(i).padStart(2, "0")}`,
+				title: `Aspect ${i}`,
+				description: `Desc ${i}`,
+				filters: [],
+				properties: [],
+			});
+		}
+
+		// Unknown aspect on create -> 400
+		const badUnknown = await nodeService.create(adminCtx, {
+			title: "Bad Unknown",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			extractProperties: ["asp-01", "ghost-aspect"],
+		});
+		expect(badUnknown.isLeft()).toBe(true);
+		if (badUnknown.isLeft()) {
+			expect(badUnknown.value).toBeInstanceOf(BadRequestError);
+			expect(badUnknown.value.message).toBe(
+				"Unknown aspect(s) in extractProperties: ghost-aspect",
+			);
+		}
+
+		// > 10 aspects on create -> 400
+		const badTooMany = await nodeService.create(adminCtx, {
+			title: "Bad Too Many",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			extractProperties: Array.from(
+				{ length: 11 },
+				(_, i) => `asp-${String(i + 1).padStart(2, "0")}`,
+			),
+		});
+		expect(badTooMany.isLeft()).toBe(true);
+		expect(badTooMany.value).toBeInstanceOf(BadRequestError);
+
+		// Deduplicates preserving order
+		const created = await nodeService.create(adminCtx, {
+			title: "Inbox Folder",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			extractProperties: ["asp-02", "asp-01", "asp-02"],
+		});
+		expect(created.isRight(), created.isLeft() ? created.value.message : undefined).toBe(true);
+		expect(created.right.extractProperties).toEqual(["asp-02", "asp-01"]);
+
+		// Unknown aspect on update -> 400
+		const badUpdate = await nodeService.update(adminCtx, created.right.uuid, {
+			extractProperties: ["missing-one"],
+		});
+		expect(badUpdate.isLeft()).toBe(true);
+		if (badUpdate.isLeft()) {
+			expect(badUpdate.value).toBeInstanceOf(BadRequestError);
+			expect(badUpdate.value.message).toBe(
+				"Unknown aspect(s) in extractProperties: missing-one",
+			);
+		}
+
+		// Empty array disables extractProperties
+		const cleared = await nodeService.update(adminCtx, created.right.uuid, {
+			extractProperties: [],
+		});
+		expect(cleared.isRight()).toBe(true);
+		expect((await nodeService.get(adminCtx, created.right.uuid)).right.extractProperties).toEqual(
+			[],
+		);
+	});
+
+	it("persists propertiesExtraction on all statuses, strips user-supplied values, and writes non-applied summaries without changing modifiedTime or emitting events", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			bus,
+			agentsEngine,
+			extractionService,
+			inboxUuid,
+		} = await createFixture();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "pdf-doc",
+			title: "PDF Doc",
+			description: "PDF",
+			filters: [["mimetype", "==", "application/pdf"]],
+			properties: [{ name: "code", title: "Code", type: "string", required: true }],
+		});
+
+		// User-supplied propertiesExtraction is stripped on create and update
+		const forged = (await nodeService.create(userCtx, {
+			title: "User Forged",
+			parent: inboxUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			propertiesExtraction: {
+				status: "applied",
+				aspect: "pdf-doc",
+				time: "2020-01-01T00:00:00.000Z",
+			},
+		})).right;
+		expect(forged.propertiesExtraction).toBeUndefined();
+
+		await nodeService.update(userCtx, forged.uuid, {
+			description: "edited",
+			propertiesExtraction: {
+				status: "applied",
+				aspect: "pdf-doc",
+				time: "2020-01-01T00:00:00.000Z",
+			},
+		});
+		expect((await nodeService.get(userCtx, forged.uuid)).right.propertiesExtraction)
+			.toBeUndefined();
+
+		// Non-applied statuses save propertiesExtraction silently (same modifiedTime, no NodeUpdatedEvent)
+		const events: NodeUpdatedEvent[] = [];
+		bus.subscribe(NodeUpdatedEvent.EVENT_ID, {
+			handle: (evt) => {
+				events.push(evt as NodeUpdatedEvent);
+			},
+		});
+
+		// 1. no_content
+		const emptyPdf = (await nodeService.createFile(
+			userCtx,
+			new File(["pdf"], "empty.pdf", { type: "application/pdf" }),
+			{ title: "empty.pdf", parent: inboxUuid },
+		)).right;
+		const emptyBeforeMod = emptyPdf.modifiedTime;
+		await new Promise((r) => setTimeout(r, 15));
+		await extractionService.extract(userCtx, emptyPdf.uuid, ["pdf-doc"]);
+		const emptyAfter = (await nodeService.get(userCtx, emptyPdf.uuid)).right;
+		expect(emptyAfter.modifiedTime).toBe(emptyBeforeMod);
+		expect(emptyAfter.propertiesExtraction).toMatchObject({
+			status: "no_content",
+			aspect: null,
+		});
+		expect(emptyAfter.propertiesExtraction?.reason).toBeUndefined();
+		expect(events).toHaveLength(0);
+
+		// 2. no_candidates (metanode fails pdf filter)
+		await repository.saveContent(forged.uuid, { markdown: "Some content" });
+		const forgedBeforeMod = (await nodeService.get(userCtx, forged.uuid)).right.modifiedTime;
+		await new Promise((r) => setTimeout(r, 15));
+		await extractionService.extract(userCtx, forged.uuid, ["pdf-doc"]);
+		const forgedAfter = (await nodeService.get(userCtx, forged.uuid)).right;
+		expect(forgedAfter.modifiedTime).toBe(forgedBeforeMod);
+		expect(forgedAfter.propertiesExtraction).toMatchObject({
+			status: "no_candidates",
+			aspect: null,
+		});
+		expect(events).toHaveLength(0);
+
+		// 3. no_match (model returns null)
+		await repository.saveContent(emptyPdf.uuid, { markdown: "Not a pdf-doc" });
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({ role: "model", parts: [{ text: '{"aspect":null,"properties":{}}' }] }),
+			);
+		await new Promise((r) => setTimeout(r, 15));
+		await extractionService.extract(userCtx, emptyPdf.uuid, ["pdf-doc"]);
+		const noMatchAfter = (await nodeService.get(userCtx, emptyPdf.uuid)).right;
+		expect(noMatchAfter.modifiedTime).toBe(emptyBeforeMod);
+		expect(noMatchAfter.propertiesExtraction).toMatchObject({
+			status: "no_match",
+			reason: "model_no_match",
+			aspect: null,
+		});
+		expect(events).toHaveLength(0);
+
+		// 4. failed (invalid_response)
+		agentsEngine.handler = () =>
+			Promise.resolve(right({ role: "model", parts: [{ text: "broken" }] }));
+		await new Promise((r) => setTimeout(r, 15));
+		await extractionService.extract(userCtx, emptyPdf.uuid, ["pdf-doc"]);
+		const failedAfter = (await nodeService.get(userCtx, emptyPdf.uuid)).right;
+		expect(failedAfter.modifiedTime).toBe(emptyBeforeMod);
+		expect(failedAfter.propertiesExtraction).toMatchObject({
+			status: "failed",
+			reason: "invalid_response",
+			aspect: null,
+		});
+		expect(events).toHaveLength(0);
+
+		// 5. applied (written in the same update -> emits 1 NodeUpdatedEvent)
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({
+					role: "model",
+					parts: [{
+						text: JSON.stringify({
+							aspect: "pdf-doc",
+							properties: { "pdf-doc:code": "DOC-1" },
+						}),
+					}],
+				}),
+			);
+		await extractionService.extract(userCtx, emptyPdf.uuid, ["pdf-doc"]);
+		const appliedAfter = (await nodeService.get(userCtx, emptyPdf.uuid)).right;
+		expect(appliedAfter.aspects).toEqual(["pdf-doc"]);
+		expect(appliedAfter.propertiesExtraction).toMatchObject({
+			status: "applied",
+			aspect: "pdf-doc",
+		});
+		expect(appliedAfter.propertiesExtraction?.reason).toBeUndefined();
+		expect(events).toHaveLength(1);
+	});
+
+	it("runs automatic extraction on EmbeddingCreatedEvent (inbox + auto-filing), skips EmbeddingUpdated, subfolders, anonymous, deleted aspects, and swallows model failures", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			bus,
+			agentsEngine,
+			extractionService,
+			folderPath,
+		} = await createFixture();
+
+		extractionService.subscribeToEvents(bus);
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "document",
+			title: "Documento",
+			description: "Doc",
+			filters: [],
+			properties: [{ name: "date", title: "Data", type: "date", required: true }],
+		});
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			extends: ["document"],
+			locationPolicy: "create-if-missing",
+			locations: ["/Facturas/{document:date, yyyy}/"],
+			filters: [],
+			properties: [{ name: "amount", title: "Valor", type: "number", required: true }],
+		});
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "ephemeral",
+			title: "Ephemeral",
+			description: "Will be deleted",
+			filters: [],
+			properties: [],
+		});
+
+		const entrada = (await nodeService.create(adminCtx, {
+			title: "Entrada",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			extractProperties: ["ephemeral", "invoice", "document"],
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: ["Read", "Write", "Export"],
+				anonymous: ["Read", "Write", "Export"],
+				advanced: {},
+			},
+		})).right;
+
+		// Deleting an aspect referenced by a folder is allowed; it is skipped with warning at runtime
+		expect((await aspectsService.deleteAspect(adminCtx, "ephemeral")).isRight()).toBe(true);
+
+		// Subfolder of Entrada (without its own extractProperties) -> must NOT trigger extraction
+		const subFolder = (await nodeService.create(adminCtx, {
+			title: "SubFolder",
+			parent: entrada.uuid,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: ["Read", "Write", "Export"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		// Plain folder without extractProperties -> must NOT trigger extraction
+		const plainFolder = (await nodeService.create(adminCtx, {
+			title: "Plain",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+		})).right;
+
+		// 1. Inbox + auto-filing: EmbeddingCreatedEvent classifies as invoice and moves to /Facturas/2026
+		const pdf = (await nodeService.createFile(
+			userCtx,
+			new File(["pdf"], "fatura-1.pdf", { type: "application/pdf" }),
+			{ title: "fatura-1.pdf", parent: entrada.uuid },
+		)).right;
+		await repository.saveContent(pdf.uuid, { markdown: "Factura 2026-08-15 total 900" });
+
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({
+					role: "model",
+					parts: [{
+						text: JSON.stringify({
+							aspect: "invoice",
+							properties: { "document:date": "2026-08-15", "invoice:amount": 900 },
+						}),
+					}],
+				}),
+			);
+
+		bus.publish(new EmbeddingCreatedEvent(userCtx.principal.email, userCtx.tenant, pdf.uuid));
+		await flushAsyncEvents();
+
+		expect(agentsEngine.calls).toHaveLength(1);
+		expect(agentsEngine.calls[0].ctx.principal.email).toBe(userCtx.principal.email);
+		const filed = (await nodeService.get(adminCtx, pdf.uuid)).right;
+		expect(filed.aspects).toEqual(["invoice"]);
+		expect(await folderPath(filed.parent)).toBe("/Facturas/2026");
+		expect(filed.propertiesExtraction).toMatchObject({ status: "applied", aspect: "invoice" });
+
+		// 2. EmbeddingUpdatedEvent must NOT trigger extraction
+		const pdf2 = (await nodeService.createFile(
+			userCtx,
+			new File(["pdf"], "fatura-2.pdf", { type: "application/pdf" }),
+			{ title: "fatura-2.pdf", parent: entrada.uuid },
+		)).right;
+		await repository.saveContent(pdf2.uuid, { markdown: "Factura 2026-08-16 total 100" });
+
+		bus.publish(new EmbeddingUpdatedEvent(userCtx.principal.email, userCtx.tenant, pdf2.uuid));
+		await flushAsyncEvents();
+		expect(agentsEngine.calls).toHaveLength(1);
+
+		// 3. Subfolder and plain folder must NOT trigger extraction
+		const subFile = (await nodeService.createFile(
+			userCtx,
+			new File(["pdf"], "sub.pdf", { type: "application/pdf" }),
+			{ title: "sub.pdf", parent: subFolder.uuid },
+		)).right;
+		await repository.saveContent(subFile.uuid, { markdown: "Sub content" });
+		bus.publish(new EmbeddingCreatedEvent(userCtx.principal.email, userCtx.tenant, subFile.uuid));
+
+		const plainFile = (await nodeService.createFile(
+			adminCtx,
+			new File(["pdf"], "plain.pdf", { type: "application/pdf" }),
+			{ title: "plain.pdf", parent: plainFolder.uuid },
+		)).right;
+		await repository.saveContent(plainFile.uuid, { markdown: "Plain content" });
+		bus.publish(
+			new EmbeddingCreatedEvent(adminCtx.principal.email, adminCtx.tenant, plainFile.uuid),
+		);
+		await flushAsyncEvents();
+		expect(agentsEngine.calls).toHaveLength(1);
+
+		// 4. Anonymous upload must NOT trigger extraction
+		const anonFile = (await nodeService.createFile(
+			anonCtx,
+			new File(["pdf"], "anon.pdf", { type: "application/pdf" }),
+			{ title: "anon.pdf", parent: entrada.uuid },
+		)).right;
+		await repository.saveContent(anonFile.uuid, { markdown: "Anon upload" });
+		bus.publish(
+			new EmbeddingCreatedEvent(Users.ANONYMOUS_USER_EMAIL, anonCtx.tenant, anonFile.uuid),
+		);
+		await flushAsyncEvents();
+		expect(agentsEngine.calls).toHaveLength(1);
+
+		// 5. Model failure only logs and records propertiesExtraction without throwing
+		const failFile = (await nodeService.createFile(
+			userCtx,
+			new File(["pdf"], "fail.pdf", { type: "application/pdf" }),
+			{ title: "fail.pdf", parent: entrada.uuid },
+		)).right;
+		await repository.saveContent(failFile.uuid, { markdown: "Trigger failure" });
+		agentsEngine.handler = () => Promise.resolve(left(new BadRequestError("provider timeout")));
+
+		bus.publish(
+			new EmbeddingCreatedEvent(userCtx.principal.email, userCtx.tenant, failFile.uuid),
+		);
+		await flushAsyncEvents();
+		expect(agentsEngine.calls).toHaveLength(2);
+		const afterFail = (await nodeService.get(adminCtx, failFile.uuid)).right;
+		expect(afterFail.parent).toBe(entrada.uuid);
+		expect(afterFail.propertiesExtraction).toMatchObject({
+			status: "failed",
+			reason: "model_error",
+			aspect: null,
+		});
 	});
 });

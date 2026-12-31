@@ -4,6 +4,7 @@ import type { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import { embeddingMarkdownBody } from "application/nodes/node_markdown.ts";
 import type { NodeService } from "application/nodes/node_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
+import type { UsersService } from "application/security/users_service.ts";
 import type {
 	AspectHierarchySnapshot,
 	EffectiveAspectProperty,
@@ -12,7 +13,9 @@ import { Aspects } from "domain/aspects/aspects.ts";
 import type { AspectData, AspectProperty } from "domain/configuration/aspect_data.ts";
 import { NodeFactory } from "domain/node_factory.ts";
 import type { NodeLike } from "domain/node_like.ts";
-import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
+import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
+import type { NodeMetadata, PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
+import type { NodeRepository } from "domain/nodes/node_repository.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import {
 	PropertyDoesNotMatchRegexError,
@@ -26,6 +29,7 @@ import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
 import { type AntboxError, BadRequestError, ForbiddenError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
+import type { EventBus } from "shared/event_bus.ts";
 import { Logger } from "shared/logger.ts";
 import type { AspectHierarchy } from "./aspect_hierarchy.ts";
 
@@ -100,6 +104,10 @@ export interface PropertyExtractionServiceDeps {
 	readonly agentsEngine?: AgentAnswerExecutor;
 	readonly aspectHierarchy: AspectHierarchy;
 	readonly nodeAspectRules: NodeAspectRules;
+	/** Used to persist `propertiesExtraction` silently without touching modifiedTime or events. */
+	readonly repository?: NodeRepository;
+	/** Used to resolve user groups when running automatic extraction from EmbeddingCreatedEvent. */
+	readonly usersService?: UsersService;
 }
 
 const MAX_BATCH_NODES = 10;
@@ -125,12 +133,117 @@ export class PropertyExtractionService {
 	readonly #agentsEngine?: AgentAnswerExecutor;
 	readonly #aspectHierarchy: AspectHierarchy;
 	readonly #nodeAspectRules: NodeAspectRules;
+	readonly #repository?: NodeRepository;
+	readonly #usersService?: UsersService;
 
 	constructor(deps: PropertyExtractionServiceDeps) {
 		this.#nodeService = deps.nodeService;
 		this.#agentsEngine = deps.agentsEngine;
 		this.#aspectHierarchy = deps.aspectHierarchy;
 		this.#nodeAspectRules = deps.nodeAspectRules;
+		this.#repository = deps.repository;
+		this.#usersService = deps.usersService;
+	}
+
+	/**
+	 * Subscribes to `EmbeddingCreatedEvent` so newly indexed nodes in folders with
+	 * `extractProperties` are classified automatically. Never reacts to `EmbeddingUpdatedEvent`
+	 * (avoiding reindex loops) and never throws to the event bus.
+	 */
+	subscribeToEvents(eventBus: EventBus): void {
+		eventBus.subscribe(EmbeddingCreatedEvent.EVENT_ID, {
+			handle: (evt: EmbeddingCreatedEvent) => this.#handleEmbeddingCreated(evt),
+		});
+	}
+
+	async #handleEmbeddingCreated(evt: EmbeddingCreatedEvent): Promise<void> {
+		try {
+			const userEmail = evt.userEmail?.trim();
+			if (!userEmail || userEmail === Users.ANONYMOUS_USER_EMAIL) {
+				Logger.info(
+					`PropertyExtraction: skipping anonymous upload for node ${evt.payload.uuid}`,
+				);
+				return;
+			}
+
+			const rootCtx: AuthenticationContext = {
+				tenant: evt.tenant,
+				mode: "Action",
+				principal: { email: Users.ROOT_USER_EMAIL, groups: [Groups.ADMINS_GROUP_UUID] },
+			};
+
+			const nodeOrErr = await this.#nodeService.get(rootCtx, evt.payload.uuid);
+			if (nodeOrErr.isLeft()) {
+				return;
+			}
+			const node = nodeOrErr.value;
+
+			if (Nodes.isFolder(node) || Nodes.isSmartFolder(node)) {
+				return;
+			}
+			if (!node.parent || node.parent === Nodes.ROOT_FOLDER_UUID) {
+				return;
+			}
+
+			const parentOrErr = await this.#nodeService.get(rootCtx, node.parent);
+			if (parentOrErr.isLeft() || !Nodes.isFolder(parentOrErr.value)) {
+				return;
+			}
+
+			const targets = parentOrErr.value.extractProperties;
+			if (!targets || targets.length === 0) {
+				return;
+			}
+
+			const groups = await this.#resolveUserGroups(rootCtx, userEmail);
+			if (groups.includes(Groups.ANONYMOUS_GROUP_UUID)) {
+				Logger.info(
+					`PropertyExtraction: skipping anonymous upload for node ${evt.payload.uuid}`,
+				);
+				return;
+			}
+
+			const userCtx: AuthenticationContext = {
+				tenant: evt.tenant,
+				mode: "Action",
+				principal: { email: userEmail, groups },
+			};
+
+			const resultOrErr = await this.extract(userCtx, node.uuid, [...targets], {
+				unknownTargets: "skip",
+			});
+			if (resultOrErr.isLeft()) {
+				Logger.warn(
+					`PropertyExtraction: automatic extraction failed for node ${node.uuid}: ${resultOrErr.value.message}`,
+				);
+			}
+		} catch (error) {
+			Logger.error(
+				`PropertyExtraction: unexpected error handling EmbeddingCreatedEvent for node ${evt.payload.uuid}:`,
+				error,
+			);
+		}
+	}
+
+	async #resolveUserGroups(
+		rootCtx: AuthenticationContext,
+		userEmail: string,
+	): Promise<string[]> {
+		if (userEmail === Users.ROOT_USER_EMAIL) {
+			return [Groups.ADMINS_GROUP_UUID];
+		}
+		if (!this.#usersService) {
+			return [];
+		}
+		const userOrErr = await this.#usersService.getUser(rootCtx, userEmail);
+		if (userOrErr.isLeft()) {
+			return [];
+		}
+		const user = userOrErr.value;
+		const groups = [user.group, ...(user.groups ?? [])].filter(
+			(g): g is string => typeof g === "string" && g.length > 0,
+		);
+		return [...new Set(groups)];
 	}
 
 	/**
@@ -262,6 +375,7 @@ export class PropertyExtractionService {
 				title: node.title,
 				status: "no_candidates",
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -277,6 +391,7 @@ export class PropertyExtractionService {
 					detail: "node cannot carry aspects",
 				})),
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -291,6 +406,7 @@ export class PropertyExtractionService {
 				reason: "update_failed",
 				error: contentsOrErr.value.message,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -302,6 +418,7 @@ export class PropertyExtractionService {
 				title: node.title,
 				status: "no_content",
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -316,6 +433,7 @@ export class PropertyExtractionService {
 				reason: "update_failed",
 				error: nodeCloneOrErr.value.message,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -341,6 +459,7 @@ export class PropertyExtractionService {
 				status: "no_candidates",
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -354,6 +473,7 @@ export class PropertyExtractionService {
 				reason: "model_error",
 				error: "Agents engine not available",
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -399,6 +519,7 @@ export class PropertyExtractionService {
 				error: err.message,
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -413,6 +534,7 @@ export class PropertyExtractionService {
 				reason: "invalid_response",
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -429,6 +551,7 @@ export class PropertyExtractionService {
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -442,6 +565,7 @@ export class PropertyExtractionService {
 				error: `Model selected aspect '${modelChoice}' which is not in the candidate list`,
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -581,15 +705,27 @@ export class PropertyExtractionService {
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
 
 		const chosen = specificCandidates[0];
-		const updateOrErr = await this.#nodeService.update(ctx, node.uuid, {
-			aspects: chosen.aspects,
-			properties: chosen.filled,
-		});
+		const appliedSummary: PropertiesExtractionSummary = {
+			status: "applied",
+			aspect: chosen.aspect,
+			time: new Date().toISOString(),
+		};
+		const updateOrErr = await this.#nodeService.update(
+			ctx,
+			node.uuid,
+			{
+				aspects: chosen.aspects,
+				properties: chosen.filled,
+				propertiesExtraction: appliedSummary,
+			},
+			{ allowSystemPropertiesExtraction: true },
+		);
 		if (updateOrErr.isLeft()) {
 			const res: NodeExtractionResult = {
 				uuid: node.uuid,
@@ -603,6 +739,7 @@ export class PropertyExtractionService {
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
 				truncated,
 			};
+			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
 			return right(res);
 		}
@@ -839,6 +976,38 @@ export class PropertyExtractionService {
 		}
 
 		return { ok: false, reason: direct ? "reference_invalid" : "reference_not_found" };
+	}
+
+	async #saveSummarySilently(
+		uuid: string,
+		result: NodeExtractionResult,
+	): Promise<void> {
+		if (!this.#repository) return;
+		const summary: PropertiesExtractionSummary = {
+			status: result.status,
+			...(result.reason !== undefined ? { reason: result.reason } : {}),
+			aspect: result.status === "applied" ? (result.aspect ?? null) : null,
+			time: new Date().toISOString(),
+		};
+		try {
+			const storedOrErr = await this.#repository.getById(uuid);
+			if (storedOrErr.isLeft()) {
+				Logger.warn(
+					`PropertyExtraction: cannot save summary for node ${uuid}: ${storedOrErr.value.message}`,
+				);
+				return;
+			}
+			const stored = storedOrErr.value;
+			stored.setPropertiesExtractionSilent(summary);
+			const saveOrErr = await this.#repository.update(stored);
+			if (saveOrErr.isLeft()) {
+				Logger.warn(
+					`PropertyExtraction: failed to save summary for node ${uuid}: ${saveOrErr.value.message}`,
+				);
+			}
+		} catch (error) {
+			Logger.warn(`PropertyExtraction: error saving summary for node ${uuid}:`, error);
+		}
 	}
 
 	async #lookupReadableByUuidOrFid(

@@ -42,6 +42,8 @@ export const KNOWN_NODE_FIELDS: ReadonlySet<string> = new Set([
 	"onDelete",
 	"onEmbeddingsCreated",
 	"onEmbeddingsUpdated",
+	"extractProperties",
+	"propertiesExtraction",
 	"filters",
 	"articleProperties",
 	"articleAuthor",

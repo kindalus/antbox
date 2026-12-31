@@ -6,6 +6,13 @@ import {
 	type ArticlePropertiesMap,
 } from "../articles/article_properties.ts";
 
+export interface PropertiesExtractionSummary {
+	readonly status: "applied" | "no_match" | "no_candidates" | "no_content" | "failed";
+	readonly reason?: string;
+	readonly aspect: string | null;
+	readonly time: string;
+}
+
 /**
  * NodeMetadata - Represents the metadata for a node in the system.
  *
@@ -55,6 +62,8 @@ export interface NodeMetadata {
 	workflowInstanceUuid?: string;
 	/** Current state name in the workflow */
 	workflowState?: string;
+	/** System-managed summary of the most recent property extraction attempt */
+	propertiesExtraction?: PropertiesExtractionSummary;
 
 	// ============================================================================
 	// WithAspectMixin FIELDS
@@ -97,6 +106,8 @@ export interface NodeMetadata {
 	onEmbeddingsCreated?: string[];
 	/** Feature UUIDs to run after a child's embeddings are refreshed */
 	onEmbeddingsUpdated?: string[];
+	/** Ordered candidate aspect UUIDs for automatic property extraction on first embedding */
+	extractProperties?: string[];
 
 	// ============================================================================
 	// SmartFolderNode / FolderNode FIELDS

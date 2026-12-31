@@ -28,6 +28,7 @@ All node types share these fields:
 - `tags`
 - `locked`, `lockedBy`, `unlockAuthorizedGroups`
 - `workflowInstanceUuid`, `workflowState`
+- `propertiesExtraction` (output-only system summary of the last property extraction attempt)
 
 Files, folders, meta nodes, and articles also have `aspects`, `properties`, and `related`. Smart
 folders do not: they cannot carry aspects.
@@ -64,6 +65,8 @@ external resources in uploaded documents. These URLs are for reading files, not 
 - `onCreate`, `onUpdate`, `onDelete` (feature action strings)
 - `onEmbeddingsCreated`, `onEmbeddingsUpdated` (feature action strings, after a child's embeddings
   are stored; resolved against its current parent)
+- `extractProperties` (ordered list of up to 10 candidate aspect UUIDs for automatic property
+  extraction on first embedding; `[]` or omitted disables it)
 
 Embedding hooks also accept built-in actions such as
 `call_agent agentUuid=classifier runSync=true prompt='Classify'`. Configure classification on
@@ -551,3 +554,56 @@ Example report:
 
 Possible per-node statuses are `applied`, `no_match`, `no_candidates`, `no_content`, and `failed`.
 A failure on one node does not abort the remaining nodes in the batch.
+
+#### Last Extraction Summary (`propertiesExtraction`)
+
+Every node records a system-managed `propertiesExtraction` summary of the most recent manual or
+automatic extraction attempt:
+
+```json
+{
+	"status": "no_match",
+	"reason": "model_no_match",
+	"aspect": null,
+	"time": "2026-12-31T01:20:00.000Z"
+}
+```
+
+Users cannot set `propertiesExtraction` on create or update (it is stripped like other system
+fields). When `status` is `applied`, it is stored in the same update as the extracted `aspects` and
+`properties`. For all other statuses, it is written directly to the repository as system without
+changing `modifiedTime` and without publishing a `NodeUpdatedEvent` (so the node is not reindexed,
+re-filed, or marked modified).
+
+#### Automatic Folder Extraction (`extractProperties`)
+
+A folder can declare `extractProperties`: an ordered list of up to 10 candidate aspect UUIDs
+(duplicates are removed preserving order; unknown aspects are rejected with `400` on folder create
+or update; `[]` or omitted disables it).
+
+```json
+{
+	"uuid": "entrada",
+	"title": "Entrada",
+	"mimetype": "application/vnd.antbox.folder",
+	"parent": "--root--",
+	"extractProperties": ["invoice", "receipt", "document"]
+}
+```
+
+- **When it runs:** when `EmbeddingCreatedEvent` is published (a node's first indexing) and the
+  node's **direct parent folder** has a non-empty `extractProperties` list.
+- **When it does not run:** on `EmbeddingUpdatedEvent` (preventing reindex loops), during
+  reindexing (which publishes no events), for folders or smart folders, for nodes in subfolders,
+  or for anonymous uploads (skipped with an info log; privileges are never elevated to the folder
+  owner).
+- **Deleted aspects & errors:** deleting an aspect referenced by a folder is allowed; unknown
+  targets are skipped with a warning during automatic extraction. Model or runtime failures are
+  logged without affecting the upload.
+- **Inbox pattern with auto-filing:** uploading a PDF to `/Entrada` (configured with
+  `extractProperties: ["invoice", "receipt", "document"]`) indexes it, classifies it as `invoice`,
+  fills its properties, and moves it automatically to `/Facturas/2026/...` via `invoice`'s
+  `locations`. Documents that match no candidate stay in `/Entrada` with their
+  `propertiesExtraction` summary explaining why.
+- **Cost:** each newly indexed document in a configured folder consumes one AI model call against
+  the tenant's token limit.

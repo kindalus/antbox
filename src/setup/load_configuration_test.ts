@@ -354,5 +354,26 @@ describe("loadConfiguration", () => {
 		}, async (dir) => {
 			await expect(loadConfiguration(dir)).rejects.toThrow("mcpOAuth");
 		});
+
+		await withConfigDir({
+			tenants: [
+				{
+					...tenant("vsco"),
+					mcpOAuth: {
+						resource: "https://shared.lightray.example/mcp",
+						issuer: "https://shared.lightray.example",
+					},
+				},
+				{
+					...tenant("acme"),
+					mcpOAuth: {
+						resource: "HTTPS://SHARED.LIGHTRAY.EXAMPLE:443/mcp/",
+						issuer: "https://shared.lightray.example",
+					},
+				},
+			],
+		}, async (dir) => {
+			await expect(loadConfiguration(dir)).rejects.toThrow("duplicate mcpOAuth.resource");
+		});
 	});
 });

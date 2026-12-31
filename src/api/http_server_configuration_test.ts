@@ -258,4 +258,31 @@ describe("TenantConfigurationSchema", () => {
 			'database = ["<postgres|sqlite|mongodb|inmem>", ...]',
 		);
 	});
+
+	it("rejects duplicate canonical mcpOAuth.resource across tenants (A2-5)", () => {
+		const result = TenantsConfigurationSchema.safeParse([
+			{
+				...makeTenantConfig(),
+				name: "tenant-a",
+				mcpOAuth: {
+					resource: "https://vsco.lightray.example/mcp",
+					issuer: "https://vsco.lightray.example",
+				},
+			},
+			{
+				...makeTenantConfig(),
+				name: "tenant-b",
+				mcpOAuth: {
+					resource: "HTTPS://VSCO.LIGHTRAY.EXAMPLE:443/mcp/",
+					issuer: "https://vsco.lightray.example",
+				},
+			},
+		]);
+		expect(result.success).toBe(false);
+		if (!result.success) {
+			expect(result.error.issues[0].message).toContain(
+				"duplicate mcpOAuth.resource 'https://vsco.lightray.example/mcp'",
+			);
+		}
+	});
 });

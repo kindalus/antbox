@@ -1,10 +1,10 @@
 import { Logger } from "shared/logger.ts";
+import { canonicalizeResourceUrl } from "shared/resource_url.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 
 import type { AntboxTenant } from "api/antbox_tenant.ts";
 import { resolveTenantByName } from "api/get_tenant.ts";
 import {
-	canonicalizeResourceUrl,
 	type ExternalTokensConfiguration,
 	type ModuleConfiguration,
 	RootPasswordSchema,

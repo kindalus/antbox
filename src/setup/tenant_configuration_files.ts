@@ -6,6 +6,7 @@ import { isAlreadyExistsError, isNotFoundError } from "shared/fs_errors.ts";
 import {
 	type TenantConfiguration,
 	TenantConfigurationSchema,
+	TenantsConfigurationSchema,
 } from "api/http_server_configuration.ts";
 import { Logger } from "shared/logger.ts";
 
@@ -63,6 +64,15 @@ export async function readTenantConfigurationState(
 
 	if (effectiveTenants.length === 0) {
 		throw configurationError(configPath, "at least one tenant is required");
+	}
+
+	const tenantsValidation = TenantsConfigurationSchema.safeParse(effectiveTenants);
+	if (!tenantsValidation.success) {
+		const details = tenantsValidation.error.issues.map((issue) => {
+			const field = issue.path.length ? `${issue.path.join(".")}: ` : "";
+			return `${field}${issue.message}`;
+		}).join("; ");
+		throw configurationError(configPath, details);
 	}
 
 	const adminTenantName = effectiveTenants.some((tenant) => tenant.name === "default")

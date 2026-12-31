@@ -11,6 +11,7 @@ import type { UserData } from "domain/configuration/user_data.ts";
 import { type AntboxError, BadRequestError, UnauthorizedError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import { Logger } from "shared/logger.ts";
+import { tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
 import { UsersService } from "./users_service.ts";
 
 export interface ExternalLoginResult {
@@ -75,7 +76,7 @@ export class ExternalLoginService {
 		const forbidden = new Set<string>();
 		for (const resource of validation.forbiddenAudiences ?? []) {
 			forbidden.add(resource);
-			const canonical = tryCanonicalizeUrl(resource);
+			const canonical = tryCanonicalizeResourceUrl(resource);
 			if (canonical) forbidden.add(canonical);
 		}
 		this.#forbiddenAudiences = forbidden;
@@ -183,7 +184,7 @@ export class ExternalLoginService {
 
 		if (this.#forbiddenAudiences.size > 0 && tokenAudiences) {
 			for (const aud of tokenAudiences) {
-				const canonical = tryCanonicalizeUrl(aud);
+				const canonical = tryCanonicalizeResourceUrl(aud);
 				if (
 					this.#forbiddenAudiences.has(aud) ||
 					(canonical !== undefined && this.#forbiddenAudiences.has(canonical))
@@ -235,18 +236,6 @@ function extractAudiences(aud: unknown): string[] | undefined {
 		return result;
 	}
 	return undefined;
-}
-
-function tryCanonicalizeUrl(raw: string): string | undefined {
-	try {
-		const parsed = new URL(raw.trim());
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-		if (parsed.hash) return undefined;
-		const pathname = parsed.pathname.replace(/\/+$/, "");
-		return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
-	} catch {
-		return undefined;
-	}
 }
 
 function extractIdentity(payload: JWTPayload): ExternalIdentity {

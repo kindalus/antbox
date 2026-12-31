@@ -156,6 +156,8 @@ requireTenantClaim = false
   issuer checking (current compatibility mode).
 - **`audiences`**: when non-empty, `aud` (string or string array) must contain one of the listed
   values. Empty or omitted skips audience checking.
+- In a tenant override, an omitted field inherits the server value; an explicit empty array disables
+  that check for the tenant.
 - **`token_use`**: when present, must be `"access"` (or omitted). ID tokens (`token_use: "id"`) and
   other token types are always rejected.
 - **`tenant`**: whenever the token carries a `tenant` claim (even if `requireTenantClaim = false`),

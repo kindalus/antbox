@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { type ModelSelection, ModelSelectionSchema } from "domain/ai/model_selection.ts";
 import type { TenantLimits } from "domain/metrics/tenant_limits.ts";
+import { canonicalizeResourceUrl, tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
+
+export { canonicalizeResourceUrl, tryCanonicalizeResourceUrl };
 
 export const ModuleConfigurationSchema = z.tuple([z.string()]).rest(z.string());
 
@@ -60,26 +63,6 @@ export const ExternalTokensConfigurationSchema = z.object({
 export const ServerExternalTokensConfigurationSchema = z.object({
 	externalTokens: ExternalTokensConfigurationSchema.optional(),
 });
-
-export function tryCanonicalizeResourceUrl(raw: string): string | undefined {
-	try {
-		const parsed = new URL(raw.trim());
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-		if (parsed.hash) return undefined;
-		const pathname = parsed.pathname.replace(/\/+$/, "");
-		return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
-	} catch {
-		return undefined;
-	}
-}
-
-export function canonicalizeResourceUrl(raw: string): string {
-	const canonical = tryCanonicalizeResourceUrl(raw);
-	if (!canonical) {
-		throw new Error(`Invalid resource URL: ${raw}`);
-	}
-	return canonical;
-}
 
 const HttpUrlSchema = z.string().trim().min(1).refine(
 	(raw) => tryCanonicalizeResourceUrl(raw) !== undefined,
@@ -231,6 +214,7 @@ export const TenantConfigurationSchema = refuseLegacyDatabaseKeys.pipe(TenantObj
 export const TenantsConfigurationSchema = z.array(TenantConfigurationSchema).min(1).superRefine(
 	(tenants, ctx) => {
 		const names = new Set<string>();
+		const mcpResources = new Map<string, string>();
 		for (const [index, tenant] of tenants.entries()) {
 			if (names.has(tenant.name)) {
 				ctx.addIssue({
@@ -240,6 +224,21 @@ export const TenantsConfigurationSchema = z.array(TenantConfigurationSchema).min
 				});
 			}
 			names.add(tenant.name);
+
+			if (tenant.mcpOAuth?.resource) {
+				const canonical = canonicalizeResourceUrl(tenant.mcpOAuth.resource);
+				const owner = mcpResources.get(canonical);
+				if (owner !== undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						path: [index, "mcpOAuth", "resource"],
+						message:
+							`duplicate mcpOAuth.resource '${canonical}' (already used by tenant '${owner}')`,
+					});
+				} else {
+					mcpResources.set(canonical, tenant.name);
+				}
+			}
 		}
 	},
 );

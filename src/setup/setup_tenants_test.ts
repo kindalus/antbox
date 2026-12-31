@@ -454,19 +454,81 @@ describe("setupTenants", () => {
 				true,
 			);
 
-			// Token with vsco's MCP resource audience is rejected even on acme's REST API
-			const mcpToken = await new SignJWT({
-				email: "ana@example.com",
-				tenant: "acme",
-				token_use: "access",
-			})
+			// acme inherits server issuers/audiences and enforces its requireTenantClaim: true override (A2-3)
+			const evilIssuerToken = await new SignJWT({ email: "ana@example.com", tenant: "acme" })
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuedAt()
+				.setIssuer("evil")
+				.setAudience("antbox")
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			expect((await acme.externalLoginService.resolvePrincipal(evilIssuerToken)).isLeft()).toBe(
+				true,
+			);
+
+			const noTenantToken = await new SignJWT({ email: "ana@example.com" })
 				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
 				.setIssuedAt()
 				.setIssuer("lightray")
-				.setAudience("https://vsco.lightray.example/mcp")
+				.setAudience("antbox")
 				.setExpirationTime("1h")
 				.sign(privateKey);
-			expect((await acme.externalLoginService.resolvePrincipal(mcpToken)).isLeft()).toBe(true);
+			expect((await acme.externalLoginService.resolvePrincipal(noTenantToken)).isLeft()).toBe(
+				true,
+			);
+
+			// Token with vsco's MCP resource audience (including non-canonical uppercase/port/slash) is rejected on acme's REST API
+			for (
+				const aud of [
+					"https://vsco.lightray.example/mcp",
+					"HTTPS://VSCO.LIGHTRAY.EXAMPLE:443/mcp/",
+				]
+			) {
+				const mcpToken = await new SignJWT({
+					email: "ana@example.com",
+					tenant: "acme",
+					token_use: "access",
+				})
+					.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+					.setIssuedAt()
+					.setIssuer("lightray")
+					.setAudience(aud)
+					.setExpirationTime("1h")
+					.sign(privateKey);
+				expect((await acme.externalLoginService.resolvePrincipal(mcpToken)).isLeft()).toBe(
+					true,
+				);
+			}
+
+			// Tenant override with issuers: [] disables issuer check for that tenant (A2-3)
+			const [openTenant] = await setupTenants({
+				rootPasswd: "global-root",
+				key: "c2VydmVyLXNlY3JldA==",
+				jwks: jwksPath,
+				externalTokens: { issuers: ["lightray"], audiences: ["antbox"] },
+				tenants: [{
+					...createTenantConfig("open"),
+					externalTokens: { issuers: [] },
+				}],
+			});
+			const openUser = await openTenant.usersService.createUser(createAdminContext("open"), {
+				email: "ana@example.com",
+				title: "Ana Silva",
+				group: "editors",
+				groups: ["editors"],
+				hasWhatsapp: false,
+				active: true,
+			});
+			expect(openUser.isRight()).toBe(true);
+			const anyIssuerToken = await new SignJWT({ email: "ana@example.com", tenant: "open" })
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuedAt()
+				.setIssuer("other-idp")
+				.setAudience("antbox")
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			expect((await openTenant.externalLoginService.resolvePrincipal(anyIssuerToken)).isRight())
+				.toBe(true);
 
 			// vsco has mcpOAuth wired using server jwks fallback; acme does not
 			expect(vsco.mcpOAuth).toBeDefined();

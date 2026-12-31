@@ -4,6 +4,12 @@ rootPasswd = "demo"
 key = "../antbox.key"
 jwks = "../antbox.jwks"
 
+# Optional validation of external JWT claims (overridable per tenant under [tenants.externalTokens]):
+# [externalTokens]
+# issuers = ["lightray"]
+# audiences = ["antbox"]
+# requireTenantClaim = false
+
 [[tenants]]
 name = "demo"
 storage = ["flat_file/flat_file_storage_provider.ts", "./data/storage"]

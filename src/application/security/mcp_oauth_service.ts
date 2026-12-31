@@ -1,12 +1,9 @@
 import { createLocalJWKSet, createRemoteJWKSet, type JWTPayload, jwtVerify } from "jose";
 
-import {
-	canonicalizeResourceUrl,
-	tryCanonicalizeResourceUrl,
-} from "api/http_server_configuration.ts";
 import type { UserData } from "domain/configuration/user_data.ts";
 import { Users } from "domain/users_groups/users.ts";
 import { Logger } from "shared/logger.ts";
+import { canonicalizeResourceUrl, tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
 import type { ExternalJwksSource } from "./external_login_service.ts";
 import type { UsersService } from "./users_service.ts";
 
@@ -185,13 +182,12 @@ export class McpOAuthService {
 
 function matchesResourceAudience(aud: unknown, expectedResource: string): boolean {
 	if (typeof aud === "string") {
-		return aud === expectedResource || tryCanonicalizeResourceUrl(aud) === expectedResource;
+		return tryCanonicalizeResourceUrl(aud) === expectedResource;
 	}
 	if (Array.isArray(aud)) {
 		return aud.some(
 			(item) =>
-				typeof item === "string" &&
-				(item === expectedResource || tryCanonicalizeResourceUrl(item) === expectedResource),
+				typeof item === "string" && tryCanonicalizeResourceUrl(item) === expectedResource,
 		);
 	}
 	return false;

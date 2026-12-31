@@ -780,4 +780,121 @@ describe("aspects_handlers", () => {
 			expect(ctrlBaseIriPost.status).toBe(400);
 		});
 	});
+
+	describe("HTTP batch array upload", () => {
+		function batchUploadRequest(
+			payload: unknown,
+			authHeader = "ApiKey admin-secret",
+		): Request {
+			const formData = new FormData();
+			formData.set(
+				"file",
+				new File([JSON.stringify(payload)], "aspects.json", {
+					type: "application/json",
+				}),
+			);
+			return new Request("http://localhost/v2/aspects/-/upload", {
+				method: "POST",
+				headers: { Authorization: authHeader },
+				body: formData,
+			});
+		}
+
+		it("validates and saves a JSON array of aspects in topological order (parents before children)", async () => {
+			const service = new AspectsService(new InMemoryConfigurationRepository());
+			const tenant = makeTenant(service);
+			const upload = createOrReplaceHandler([tenant]);
+			const get = getHandler([tenant]);
+
+			// Child listed before parent to verify topological ordering
+			const res = await upload(batchUploadRequest([
+				{
+					uuid: "invoice",
+					title: "Factura",
+					description: "Commercial invoice.",
+					extends: ["document"],
+					properties: [
+						{ name: "total", title: "Total", type: "number", required: true },
+					],
+				},
+				{
+					uuid: "document",
+					title: "Documento",
+					description: "Base document.",
+					properties: [
+						{ name: "date", title: "Data", type: "date", required: true },
+					],
+				},
+			]));
+
+			expect(res.status).toBe(200);
+			const body = await res.json() as {
+				saved: string[];
+				warnings: Record<string, string[]>;
+			};
+			expect(body.saved).toEqual(["document", "invoice"]);
+			expect(body.warnings).toEqual({});
+
+			const childRes = await get(
+				new Request("http://localhost/v2/aspects/invoice", {
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"x-params": JSON.stringify({ uuid: "invoice" }),
+					},
+				}),
+			);
+			expect(childRes.status).toBe(200);
+			const child = await childRes.json() as { extends?: string[] };
+			expect(child.extends).toEqual(["document"]);
+		});
+
+		it("rejects invalid batch arrays with 400 without saving any aspect", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const service = new AspectsService(configRepo);
+			const tenant = makeTenant(service);
+			const upload = createOrReplaceHandler([tenant]);
+
+			const res = await upload(batchUploadRequest([
+				{
+					uuid: "valid-base",
+					title: "Valid Base",
+					description: "Valid aspect.",
+					properties: [],
+				},
+				{
+					uuid: "broken-child",
+					title: "Broken Child",
+					description: "Missing parent.",
+					extends: ["does-not-exist"],
+					properties: [],
+				},
+			]));
+
+			expect(res.status).toBe(400);
+			const body = await res.json() as { errorCode: string; results: unknown[] };
+			expect(body.errorCode).toBe("ValidationError");
+			expect(Array.isArray(body.results)).toBe(true);
+
+			const stored = await configRepo.list("aspects");
+			expect(stored.isRight()).toBe(true);
+			expect(stored.right).toEqual([]);
+		});
+
+		it("rejects empty arrays with 400 and non-admin batch uploads with 403", async () => {
+			const service = new AspectsService(new InMemoryConfigurationRepository());
+			const tenant = makeTenant(service);
+			const upload = createOrReplaceHandler([tenant]);
+
+			const emptyRes = await upload(batchUploadRequest([]));
+			expect(emptyRes.status).toBe(400);
+
+			const nonAdminRes = await upload(
+				batchUploadRequest(
+					[{ uuid: "document", title: "Documento", description: "Base", properties: [] }],
+					"ApiKey user-secret",
+				),
+			);
+			expect(nonAdminRes.status).toBe(403);
+		});
+	});
 });

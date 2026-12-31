@@ -1245,9 +1245,9 @@ paths:
       post:
          tags:
             - aspects
-         summary: Create or replace an aspect
+         summary: Create or replace one or more aspects
          operationId: createAspect
-         description: 'Upload an aspect JSON file as multipart/form-data in the `file` field. If the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Changing `extends` validates existing nodes that carry the aspect or its descendants against same-branch conflicts and ancestor rules; property-only changes do not re-validate existing nodes. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Duplicate property names, invalid `validationRegex`, `validationList` values failing `validationRegex`, invalid `defaultValue`, invalid `target`/`minItems`/`maxItems`/`onDelete` constraints, missing/cyclic `extends`, invalid or loosening `refinements`, contradictory `filters` (including across ancestors), invalid BCP 47 `labels` keys, empty vocabulary values, or duplicate `aliases` are rejected with 400. Non-blocking issues (missing aspect `description`, unknown `target` aspect, shadowing an inherited property name, inherited `defaultValue` failing refinements, or unknown filter keys in `filters`/`validationFilters`/`refinements`) are returned in the optional `warnings` array of the 200 response and are not persisted.'
+         description: 'Upload a JSON file as multipart/form-data in the `file` field containing either a single aspect object or an array of 1 to 200 aspect objects. For a single object, if the payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. For an array, every item must declare an explicit `uuid`; the server validates the complete set against existing aspects and saves parents before children in topological order (non-atomic: stops on the first save failure and returns `PartialUploadError` with `saved` and `failed`). Admin only. When an aspect with that uuid already exists, it is replaced entirely (there is no separate update endpoint) and its `createdTime` and `modifiedTime` are reset. Changing `extends` validates existing nodes that carry the aspect or its descendants against same-branch conflicts and ancestor rules; property-only changes do not re-validate existing nodes. Only the fields of the Aspect and AspectProperty schemas are stored; other keys are dropped. Duplicate property names, invalid `validationRegex`, `validationList` values failing `validationRegex`, invalid `defaultValue`, invalid `target`/`minItems`/`maxItems`/`onDelete` constraints, missing/cyclic `extends`, invalid or loosening `refinements`, contradictory `filters` (including across ancestors), invalid BCP 47 `labels` keys, empty vocabulary values, or duplicate `aliases` are rejected with 400. Non-blocking issues (missing aspect `description`, unknown `target` aspect, shadowing an inherited property name, inherited `defaultValue` failing refinements, or unknown filter keys in `filters`/`validationFilters`/`refinements`) are returned in the optional `warnings` field of the 200 response and are not persisted.'
          requestBody:
             required: true
             content:
@@ -1256,11 +1256,19 @@ paths:
                      $ref: "#/components/schemas/CreateAspectRequest"
          responses:
             "200":
-               description: Aspect created or replaced
+               description: Aspect created or replaced (single object) or batch of aspects saved (JSON array)
                content:
                   application/json:
                      schema:
-                        $ref: "#/components/schemas/AspectUploadResponse"
+                        oneOf:
+                           - $ref: "#/components/schemas/AspectUploadResponse"
+                           - $ref: "#/components/schemas/AspectBatchUploadResponse"
+            "400":
+               description: Invalid aspect payload or batch validation failure (no aspects saved)
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    "/aspects/{uuid}":
@@ -4184,7 +4192,7 @@ components:
                minimum: 2
                description: Tighter maximum array length (<= parent's effective maxItems)
       AspectUploadResponse:
-         description: Saved aspect returned by upload, with optional non-persisted upload warnings.
+         description: Saved aspect returned by single-aspect upload, with optional non-persisted upload warnings.
          allOf:
             - $ref: "#/components/schemas/Aspect"
             - type: object
@@ -4194,6 +4202,25 @@ components:
                     description: Present only when the uploaded aspect triggered non-blocking warnings (never persisted)
                     items:
                        type: string
+      AspectBatchUploadResponse:
+         type: object
+         description: Result of uploading a JSON array of aspects (validated as a set and saved in topological order).
+         required:
+            - saved
+            - warnings
+         properties:
+            saved:
+               type: array
+               description: Aspect UUIDs saved in topological order (parents before children)
+               items:
+                  type: string
+            warnings:
+               type: object
+               description: Non-blocking warnings grouped by aspect UUID (never persisted)
+               additionalProperties:
+                  type: array
+                  items:
+                     type: string
       RefileItem:
          type: object
          required:
@@ -4244,14 +4271,14 @@ components:
                   $ref: "#/components/schemas/RefileItem"
       CreateAspectRequest:
          type: object
-         description: Multipart upload for creating an aspect. Send a JSON file in the `file` field containing the `Aspect` fields (excluding `createdTime` and `modifiedTime`). If the JSON payload omits `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`.
+         description: Multipart upload for creating or replacing one aspect (JSON object) or a batch of 1 to 200 aspects (JSON array) in the `file` field. For a single object without `uuid`, the server uses the uploaded file name without the last extension and replaces spaces with `-`. For a JSON array, each aspect must include `uuid`.
          required:
             - file
          properties:
             file:
                type: string
                format: binary
-               description: JSON aspect definition file uploaded as multipart/form-data.
+               description: JSON file containing an aspect object or an array of aspect objects uploaded as multipart/form-data.
       ChatOptions:
          type: object
          properties:

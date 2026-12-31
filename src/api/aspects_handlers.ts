@@ -107,9 +107,15 @@ export function exportHandler(tenants: AntboxTenant[]): HttpHandler {
 	);
 }
 
-export async function parseAspectUpload(
+const MAX_BATCH_ASPECTS = 200;
+
+export type ParsedAspectUploadPayload =
+	| { readonly kind: "single"; readonly data: CreateAspectData }
+	| { readonly kind: "batch"; readonly drafts: readonly unknown[] };
+
+export async function parseAspectUploadPayload(
 	req: Request,
-): Promise<Either<AntboxError, CreateAspectData>> {
+): Promise<Either<AntboxError, ParsedAspectUploadPayload>> {
 	let formData: FormData;
 
 	try {
@@ -124,17 +130,31 @@ export async function parseAspectUpload(
 	}
 
 	try {
-		const rawPayload = JSON.parse(await fileOrErr.value.text()) as Record<string, unknown>;
-		if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
-			return left(new BadRequestError("Aspect file must contain a JSON object"));
+		const rawPayload = JSON.parse(await fileOrErr.value.text()) as unknown;
+		if (Array.isArray(rawPayload)) {
+			if (rawPayload.length === 0 || rawPayload.length > MAX_BATCH_ASPECTS) {
+				return left(
+					new BadRequestError(
+						`Aspect array must contain between 1 and ${MAX_BATCH_ASPECTS} aspects`,
+					),
+				);
+			}
+			return right({ kind: "batch", drafts: rawPayload });
 		}
 
-		if (rawPayload.uuid !== undefined && typeof rawPayload.uuid !== "string") {
+		if (!rawPayload || typeof rawPayload !== "object") {
+			return left(
+				new BadRequestError("Aspect file must contain a JSON object or an array of aspects"),
+			);
+		}
+
+		const record = rawPayload as Record<string, unknown>;
+		if (record.uuid !== undefined && typeof record.uuid !== "string") {
 			return left(new BadRequestError("uuid must be a string"));
 		}
 
 		const uuidOrErr = resolveUploadUuid(
-			rawPayload.uuid,
+			record.uuid,
 			fileOrErr.value.name,
 			"-",
 			"aspect",
@@ -143,10 +163,26 @@ export async function parseAspectUpload(
 			return left(uuidOrErr.value);
 		}
 
-		return right(extractCreateAspectData(rawPayload, uuidOrErr.value));
+		return right({
+			kind: "single",
+			data: extractCreateAspectData(record, uuidOrErr.value),
+		});
 	} catch (error) {
 		return left(new BadRequestError(`Failed to parse aspect: ${(error as Error).message}`));
 	}
+}
+
+export async function parseAspectUpload(
+	req: Request,
+): Promise<Either<AntboxError, CreateAspectData>> {
+	const parsedOrErr = await parseAspectUploadPayload(req);
+	if (parsedOrErr.isLeft()) {
+		return left(parsedOrErr.value);
+	}
+	if (parsedOrErr.value.kind !== "single") {
+		return left(new BadRequestError("Aspect file must contain a JSON object"));
+	}
+	return right(parsedOrErr.value.data);
 }
 
 export function createOrReplaceHandler(tenants: AntboxTenant[]): HttpHandler {
@@ -154,15 +190,66 @@ export function createOrReplaceHandler(tenants: AntboxTenant[]): HttpHandler {
 		tenants,
 		async (req: Request): Promise<Response> => {
 			const service = getTenant(req, tenants).aspectsService;
-			const metadataOrErr = await parseAspectUpload(req);
-			if (metadataOrErr.isLeft()) {
-				return processError(metadataOrErr.value);
+			const authCtx = getAuthenticationContext(req);
+			const payloadOrErr = await parseAspectUploadPayload(req);
+			if (payloadOrErr.isLeft()) {
+				return processError(payloadOrErr.value);
 			}
 
-			return service
-				.createAspect(getAuthenticationContext(req), metadataOrErr.value)
-				.then(processServiceResult)
-				.catch(processError);
+			if (payloadOrErr.value.kind === "single") {
+				return service
+					.createAspect(authCtx, payloadOrErr.value.data)
+					.then(processServiceResult)
+					.catch(processError);
+			}
+
+			const uploadOrErr = await service.uploadDraft(authCtx, payloadOrErr.value.drafts);
+			if (uploadOrErr.isLeft()) {
+				return processError(uploadOrErr.value);
+			}
+
+			const outcome = uploadOrErr.value;
+			if (!outcome.ok) {
+				if (outcome.kind === "validation") {
+					return new Response(
+						JSON.stringify({
+							errorCode: "ValidationError",
+							message: "Aspect draft validation failed; no aspects were saved",
+							results: outcome.results,
+						}),
+						{
+							status: 400,
+							headers: { "Content-Type": "application/json" },
+						},
+					);
+				}
+
+				return new Response(
+					JSON.stringify({
+						errorCode: "PartialUploadError",
+						message:
+							`Failed to save aspect '${outcome.failed.uuid}': ${outcome.failed.error}`,
+						saved: outcome.saved,
+						failed: outcome.failed,
+						warnings: outcome.warnings,
+					}),
+					{
+						status: 500,
+						headers: { "Content-Type": "application/json" },
+					},
+				);
+			}
+
+			return new Response(
+				JSON.stringify({
+					saved: outcome.saved,
+					warnings: outcome.warnings,
+				}),
+				{
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
 		},
 	);
 }

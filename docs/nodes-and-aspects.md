@@ -169,7 +169,7 @@ applied to nodes. They have no node mimetype and are not returned by node search
 | --------------------------------- | ------ | ------------------------------------------------- |
 | `GET /v2/aspects`                 | all    | List built-in and custom aspects, sorted by title |
 | `GET /v2/aspects/{uuid}`          | all    | Get one aspect                                    |
-| `POST /v2/aspects/-/upload`       | admin  | Create or replace an aspect from a JSON file      |
+| `POST /v2/aspects/-/upload`       | admin  | Create or replace one aspect (JSON object) or a batch (JSON array) |
 | `DELETE /v2/aspects/{uuid}`       | admin  | Delete an aspect                                  |
 | `GET /v2/aspects/{uuid}/-/export` | all    | Download the aspect as `<uuid>.json`              |
 | `GET /v2/aspects/-/export`        | all    | Export stored aspects as OWL or SHACL (Turtle)    |

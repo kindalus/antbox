@@ -16,7 +16,8 @@ import { WorkflowsService } from "./workflows_service.ts";
 import { WorkflowInstancesService } from "./workflow_instances_service.ts";
 import { WorkflowInstancesEngine } from "./workflow_instances_engine.ts";
 import type { NodeLike } from "domain/node_like.ts";
-import { UnknownError } from "shared/antbox_error.ts";
+import { AspectsService } from "application/aspects/aspects_service.ts";
+import { BadRequestError, ForbiddenError, UnknownError } from "shared/antbox_error.ts";
 import { left, right } from "shared/either.ts";
 
 class FailingNodeRepository extends InMemoryNodeRepository {
@@ -562,5 +563,107 @@ describe("WorkflowInstancesEngine integration", () => {
 		expect(node.title).toBe("Reviewed");
 		expect(node.locked).toBe(false);
 		expect(node.workflowInstanceUuid).toBeUndefined();
+	});
+
+	it("enforces participant Read and Write permissions on dynamic $uuid= anchors during workflow updateNode (U1-2)", async () => {
+		const { engine, nodeService, configRepo, file, workflow } = await harness();
+		const aspectsService = new AspectsService(configRepo);
+
+		const readOnlyAnchor = (await nodeService.create(admin, {
+			title: "ReadOnly Anchor",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: ["Read"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+		const secretAnchor = (await nodeService.create(admin, {
+			title: "Secret Anchor",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: [],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+		const writableAnchor = (await nodeService.create(admin, {
+			title: "Writable Anchor",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: ["Read", "Write"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		const createdAspect = await aspectsService.createAspect(admin, {
+			uuid: "wf-anchored",
+			title: "Workflow Anchored",
+			description: "Aspect anchored on dynamic folder uuid",
+			locationPolicy: "create-if-missing",
+			locations: ["$uuid={wf-anchored:folder}/Filed/"],
+			filters: [],
+			properties: [{ name: "folder", title: "Folder", type: "uuid", required: true }],
+		});
+		expect(createdAspect.isRight()).toBe(true);
+
+		const started = await engine.startWorkflow(editor, file.uuid, workflow.uuid);
+		if (started.isLeft()) throw started.value;
+		const originalParent = file.parent;
+
+		// Participant without Write on anchor -> 403 ForbiddenError and nothing created
+		const noWriteRes = await engine.updateNode(editor, started.value.uuid, {
+			aspects: ["wf-anchored"],
+			properties: { "wf-anchored:folder": readOnlyAnchor.uuid },
+		});
+		expect(noWriteRes.isLeft()).toBe(true);
+		if (noWriteRes.isLeft()) {
+			expect(noWriteRes.value).toBeInstanceOf(ForbiddenError);
+			expect(noWriteRes.value.message).toContain("anchor folder is not writable");
+		}
+		expect((await nodeService.get(admin, file.uuid)).right.parent).toBe(originalParent);
+		expect((await nodeService.list(admin, readOnlyAnchor.uuid)).right).toEqual([]);
+
+		// Participant without Read on anchor vs nonexistent UUID -> identical "not found" error
+		const noReadRes = await engine.updateNode(editor, started.value.uuid, {
+			aspects: ["wf-anchored"],
+			properties: { "wf-anchored:folder": secretAnchor.uuid },
+		});
+		const missingUuid = "missing-wf-anchor-999";
+		const missingRes = await engine.updateNode(editor, started.value.uuid, {
+			aspects: ["wf-anchored"],
+			properties: { "wf-anchored:folder": missingUuid },
+		});
+		expect(noReadRes.isLeft()).toBe(true);
+		expect(missingRes.isLeft()).toBe(true);
+		if (noReadRes.isLeft() && missingRes.isLeft()) {
+			expect(noReadRes.value).toBeInstanceOf(BadRequestError);
+			expect(missingRes.value).toBeInstanceOf(BadRequestError);
+			expect(noReadRes.value.message).toBe(`anchor '${secretAnchor.uuid}' not found`);
+			expect(missingRes.value.message).toBe(`anchor '${missingUuid}' not found`);
+			expect(noReadRes.value.message.replace(secretAnchor.uuid, "<uuid>")).toBe(
+				missingRes.value.message.replace(missingUuid, "<uuid>"),
+			);
+		}
+		expect((await nodeService.get(admin, file.uuid)).right.parent).toBe(originalParent);
+		expect((await nodeService.list(admin, secretAnchor.uuid)).right).toEqual([]);
+
+		// Participant with Read+Write on anchor -> succeeds and files into Writable Anchor/Filed
+		const okRes = await engine.updateNode(editor, started.value.uuid, {
+			aspects: ["wf-anchored"],
+			properties: { "wf-anchored:folder": writableAnchor.uuid },
+		});
+		expect(okRes.isRight()).toBe(true);
+		const filedNode = (await nodeService.get(admin, file.uuid)).right;
+		const filedParent = (await nodeService.get(admin, filedNode.parent)).right;
+		expect(filedParent.title).toBe("Filed");
+		expect(filedParent.parent).toBe(writableAnchor.uuid);
 	});
 });

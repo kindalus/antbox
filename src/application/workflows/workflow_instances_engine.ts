@@ -572,11 +572,13 @@ export class WorkflowInstancesEngine {
 		const canonical = await this.#canonicalizeInstanceNode(authCtx, instance);
 		if (canonical.isLeft()) return left(canonical.value);
 
-		// Call node service with workflow-instance credentials
+		// Call node service with workflow-instance credentials, keeping the real participant context
+		// for dynamic `$uuid={aspect:prop}` anchor and referenced-node permission checks.
 		return await this.#nodeService.update(
 			workflowInstanceCtx,
 			canonical.value.nodeUuid,
 			contentMetadata,
+			{ anchorAuthCtx: authCtx },
 		);
 	}
 

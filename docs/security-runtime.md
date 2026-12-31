@@ -105,6 +105,11 @@ isolated service that does not hold these secrets, and do not share a container,
 with data that dynamic code must not see. Until then, treat anyone who can upload a feature as an
 operator.
 
+Privilege-elevated `runAs` features running as an admin user also execute node operations under
+that admin's permissions — including dynamic `$uuid={aspect:prop}` anchor filing and referenced
+node reads in aspect locations. Revisiting `runAs` with a stricter privilege model is tracked as
+deferred hardening.
+
 ## Debugging without a shell
 
 There is no `sh` to exec into. Use the Bun binary directly, with the same volumes if you need to

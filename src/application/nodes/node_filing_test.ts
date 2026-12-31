@@ -1257,17 +1257,29 @@ describe("Aspect locations (auto-filing and refile)", () => {
 				properties: [{ name: "folder", title: "Folder", type: "uuid", required: true }],
 			});
 
-			// Unreadable anchor -> same "not found" message as nonexistent
+			// Unreadable anchor and nonexistent anchor -> identical "not found" error on create (U1-6)
 			const unreadableErr = await nodeService.create(userCtx, {
 				title: "Try Secret",
 				mimetype: Nodes.META_NODE_MIMETYPE,
 				aspects: ["dyn-anchor-doc"],
 				properties: { "dyn-anchor-doc:folder": secretFolder.uuid },
 			});
+			const missingUuid = "missing-anchor-9999";
+			const missingErr = await nodeService.create(userCtx, {
+				title: "Try Missing",
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["dyn-anchor-doc"],
+				properties: { "dyn-anchor-doc:folder": missingUuid },
+			});
 			expect(unreadableErr.isLeft()).toBe(true);
-			if (unreadableErr.isLeft()) {
-				expect(unreadableErr.value.message).toContain(
-					`anchor '${secretFolder.uuid}' not found`,
+			expect(missingErr.isLeft()).toBe(true);
+			if (unreadableErr.isLeft() && missingErr.isLeft()) {
+				expect(unreadableErr.value).toBeInstanceOf(BadRequestError);
+				expect(missingErr.value).toBeInstanceOf(BadRequestError);
+				expect(unreadableErr.value.message).toBe(`anchor '${secretFolder.uuid}' not found`);
+				expect(missingErr.value.message).toBe(`anchor '${missingUuid}' not found`);
+				expect(unreadableErr.value.message.replace(secretFolder.uuid, "<uuid>")).toBe(
+					missingErr.value.message.replace(missingUuid, "<uuid>"),
 				);
 			}
 
@@ -1429,6 +1441,31 @@ describe("Aspect locations (auto-filing and refile)", () => {
 				expect(descCycle.value.message).toContain("Cannot move a folder into itself");
 			}
 			expect((await nodeService.list(adminCtx, childB.uuid)).right).toEqual([]);
+
+			// Absolute create-if-missing template targeting a subfolder inside the folder itself ->
+			// rejected before creating "Sub" (U1-3)
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "abs-cycle-folder",
+				title: "Absolute Cycle Folder",
+				description: "Absolute template cycle check",
+				locationPolicy: "create-if-missing",
+				locations: ["/SelfRoot/Sub/"],
+				filters: [["mimetype", "==", Nodes.FOLDER_MIMETYPE]],
+				properties: [],
+			});
+			const selfRoot = (await nodeService.create(adminCtx, {
+				title: "SelfRoot",
+				parent: Nodes.ROOT_FOLDER_UUID,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+			})).right;
+			const absCycle = await nodeService.update(adminCtx, selfRoot.uuid, {
+				aspects: ["abs-cycle-folder"],
+			});
+			expect(absCycle.isLeft()).toBe(true);
+			if (absCycle.isLeft()) {
+				expect(absCycle.value.message).toContain("Cannot move a folder into itself");
+			}
+			expect((await nodeService.list(adminCtx, selfRoot.uuid)).right).toEqual([]);
 		});
 
 		it("enforces A3 (already-authorized updates vs real changes failing fast without fallback)", async () => {
@@ -1722,6 +1759,224 @@ describe("Aspect locations (auto-filing and refile)", () => {
 			const updated = (await nodeService.get(adminCtx, existing.uuid)).right;
 			expect(updated.description).toBe("Edit after refile");
 			expect(updated.parent).toBe(anchorSub.uuid);
+		});
+
+		it("blocks U1-1 privilege escalation via aspect switch or newly published location while node already sits in a subfolder of the anchor", async () => {
+			const { aspectsService, nodeService } = await createHarness();
+
+			// Victim: Read only for userCtx; Victim/Mine: Read+Write for userCtx
+			const victim = (await nodeService.create(adminCtx, {
+				title: "Victim",
+				parent: Nodes.ROOT_FOLDER_UUID,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+				permissions: {
+					group: ["Read", "Write", "Export"],
+					authenticated: ["Read"],
+					anonymous: [],
+					advanced: {},
+				},
+			})).right;
+			const mine = (await nodeService.create(adminCtx, {
+				title: "Mine",
+				parent: victim.uuid,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+				permissions: {
+					group: ["Read", "Write", "Export"],
+					authenticated: ["Read", "Write"],
+					anonymous: [],
+					advanced: {},
+				},
+			})).right;
+
+			// Scenario 1: base-ref (no locations) -> child-ref extends base-ref with anchored create-if-missing
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "base-ref",
+				title: "Base Ref",
+				description: "Base aspect without locations",
+				filters: [],
+				properties: [{ name: "anchor", title: "Anchor", type: "uuid", required: true }],
+			});
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "child-ref",
+				title: "Child Ref",
+				description: "Child aspect with anchored location",
+				extends: ["base-ref"],
+				locationPolicy: "create-if-missing",
+				locations: ["$uuid={child-ref:anchor}/Stolen/"],
+				filters: [],
+				properties: [],
+			});
+
+			const node1 = (await nodeService.create(userCtx, {
+				title: "In Mine",
+				parent: mine.uuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["base-ref"],
+				properties: { "base-ref:anchor": victim.uuid },
+			})).right;
+
+			const escalateRes = await nodeService.update(userCtx, node1.uuid, {
+				aspects: ["child-ref"],
+			});
+			expect(escalateRes.isLeft()).toBe(true);
+			if (escalateRes.isLeft()) {
+				expect(escalateRes.value).toBeInstanceOf(ForbiddenError);
+				expect(escalateRes.value.message).toContain("anchor folder is not writable");
+			}
+			expect((await nodeService.get(adminCtx, node1.uuid)).right.parent).toBe(mine.uuid);
+			const victimChildrenAfter1 = (await nodeService.list(adminCtx, victim.uuid)).right;
+			expect(victimChildrenAfter1.map((c) => c.title)).toEqual(["Mine"]);
+
+			// Scenario 2: admin publishes an anchored location on an aspect whose node already sits
+			// in a subfolder of the anchor with the anchor property already stored -> real change
+			// until refile
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "later-anchored",
+				title: "Later Anchored",
+				description: "Aspect that gains an anchored location later",
+				filters: [],
+				properties: [{ name: "anchor", title: "Anchor", type: "uuid", required: true }],
+			});
+			const node2 = (await nodeService.create(userCtx, {
+				title: "Already Inside Subfolder",
+				parent: mine.uuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["later-anchored"],
+				properties: { "later-anchored:anchor": victim.uuid },
+			})).right;
+
+			// Admin publishes anchored location with create-if-missing
+			const pubRes = await aspectsService.createAspect(adminCtx, {
+				uuid: "later-anchored",
+				title: "Later Anchored",
+				description: "Aspect that gains an anchored location later",
+				locationPolicy: "create-if-missing",
+				locations: ["$uuid={later-anchored:anchor}/Stolen/"],
+				filters: [],
+				properties: [{ name: "anchor", title: "Anchor", type: "uuid", required: true }],
+			});
+			expect(pubRes.isRight()).toBe(true);
+
+			// Before refile: editing description must be rejected with 403 and must NOT create Victim/Stolen
+			const preRefileEdit = await nodeService.update(userCtx, node2.uuid, {
+				description: "Try before refile",
+			});
+			expect(preRefileEdit.isLeft()).toBe(true);
+			if (preRefileEdit.isLeft()) {
+				expect(preRefileEdit.value).toBeInstanceOf(ForbiddenError);
+				expect(preRefileEdit.value.message).toContain("anchor folder is not writable");
+			}
+			expect((await nodeService.get(adminCtx, node2.uuid)).right.parent).toBe(mine.uuid);
+			expect((await nodeService.list(adminCtx, victim.uuid)).right.map((c) => c.title))
+				.toEqual(["Mine"]);
+
+			// Admin runs refile -> creates Victim/Stolen and moves node2 into it
+			const refileRes = await nodeService.refileAspect(adminCtx, "later-anchored", false);
+			expect(refileRes.isRight()).toBe(true);
+			expect(refileRes.right.moved).toBe(1);
+			const movedNode2 = (await nodeService.get(adminCtx, node2.uuid)).right;
+			const stolenFolder = (await nodeService.get(adminCtx, movedNode2.parent)).right;
+			expect(stolenFolder.title).toBe("Stolen");
+			expect(stolenFolder.parent).toBe(victim.uuid);
+
+			// Grant userCtx Write on Victim/Stolen (still Read-only on Victim) -> edit now succeeds
+			const grantWrite = await nodeService.update(adminCtx, stolenFolder.uuid, {
+				permissions: {
+					group: ["Read", "Write", "Export"],
+					authenticated: ["Read", "Write"],
+					anonymous: [],
+					advanced: {},
+				},
+			});
+			expect(grantWrite.isRight()).toBe(true);
+
+			const postRefileEdit = await nodeService.update(userCtx, node2.uuid, {
+				description: "Edit after refile",
+			});
+			expect(postRefileEdit.isRight()).toBe(true);
+			expect((await nodeService.get(adminCtx, node2.uuid)).right.description).toBe(
+				"Edit after refile",
+			);
+		});
+
+		it("excludes descendants with own locations from A4 refile warning count (U1-5)", async () => {
+			const { aspectsService, nodeService } = await createHarness();
+
+			const anchorFolder = (await nodeService.create(adminCtx, {
+				title: "U15 Anchor",
+				parent: Nodes.ROOT_FOLDER_UUID,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+			})).right;
+			const customFolder = (await nodeService.create(adminCtx, {
+				title: "CustomDest",
+				parent: Nodes.ROOT_FOLDER_UUID,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+			})).right;
+			const inboxFolder = (await nodeService.create(adminCtx, {
+				title: "U15 Inbox",
+				parent: Nodes.ROOT_FOLDER_UUID,
+				mimetype: Nodes.FOLDER_MIMETYPE,
+			})).right;
+
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "u15-parent",
+				title: "U15 Parent",
+				description: "Parent without locations initially",
+				filters: [],
+				properties: [{ name: "anchor", title: "Anchor", type: "uuid", required: true }],
+			});
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "u15-child-inherit",
+				title: "U15 Child Inherit",
+				description: "Inherits parent locations",
+				extends: ["u15-parent"],
+				filters: [],
+				properties: [],
+			});
+			await aspectsService.createAspect(adminCtx, {
+				uuid: "u15-child-override",
+				title: "U15 Child Override",
+				description: "Overrides with its own locations",
+				extends: ["u15-parent"],
+				locationPolicy: "existing",
+				locations: ["/CustomDest/"],
+				filters: [],
+				properties: [],
+			});
+
+			await nodeService.create(adminCtx, {
+				title: "Inherited Node",
+				parent: inboxFolder.uuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["u15-child-inherit"],
+				properties: { "u15-parent:anchor": anchorFolder.uuid },
+			});
+			const overrideNode = (await nodeService.create(adminCtx, {
+				title: "Override Node",
+				parent: inboxFolder.uuid,
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["u15-child-override"],
+				properties: { "u15-parent:anchor": anchorFolder.uuid },
+			})).right;
+			expect(overrideNode.parent).toBe(customFolder.uuid);
+
+			const draftRes = await aspectsService.validateDraft(adminCtx, [
+				{
+					uuid: "u15-parent",
+					title: "U15 Parent",
+					description: "Parent gains anchored location",
+					locationPolicy: "existing",
+					locations: ["$uuid={u15-parent:anchor}/"],
+					filters: [],
+					properties: [{ name: "anchor", title: "Anchor", type: "uuid", required: true }],
+				},
+			]);
+			expect(draftRes.isRight()).toBe(true);
+			expect(
+				draftRes.right.results[0].warnings.some(
+					(w) => w.includes("1 existing node(s)") && w.includes("/-/refile"),
+				),
+			).toBe(true);
 		});
 	});
 });

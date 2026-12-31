@@ -456,16 +456,22 @@ optional `locationPolicy` (`"existing"`, default, or `"create-if-missing"`):
   - **Dynamic anchors (`$uuid={aspect:prop}/`):**
     - When the anchor property is empty, the template is skipped and evaluation continues to the
       next location (always add a literal fallback at the end of `locations`).
-    - **Already-authorized update:** on an update where the anchor property value did not change
-      **and** the node's current `parent` is already the anchor folder or a descendant of it, the
-      anchor is read as system and `Write` on the anchor is not required (so editing descriptions
-      or changing relative segments/titles inside the same anchor continues to work).
-    - **Real anchor change:** on create, copy/duplicate, when the anchor property value changes, or
-      when the node is not yet inside the anchor (such as adding the aspect to an existing node or
-      editing an existing node before a refile), the caller must have both `Read` and `Write` on
-      the anchor folder. If the anchor is missing or unreadable (identical `anchor '<uuid>' not
-      found` error), not a normal `FolderNode`, or not writable (`403 Forbidden`), the request
-      fails immediately without falling through to later locations.
+    - **Already-authorized update:** on an update where the same effective anchored location
+      already applied to the node, the anchor property value did not change, **and** the node
+      already resides at the folder resolved by that location under the anchor, the anchor is read
+      as system and `Write` on the anchor is not required (so editing descriptions or changing
+      relative segments/titles inside the same anchor continues to work).
+    - **Real anchor change:** on create, copy/duplicate, when the anchor property value changes,
+      when an anchored location did not previously apply to the node, or when the node does not yet
+      reside at the location's folder under the anchor (such as adding the aspect to an existing
+      node or editing an existing node before a refile), the caller must have both `Read` and
+      `Write` on the anchor folder. If the anchor is missing or unreadable (identical
+      `anchor '<uuid>' not found` error), not a normal `FolderNode`, or not writable (`403
+      Forbidden`), the request fails immediately without falling through to later locations.
+    - **Readability pre-check across all anchored templates:** on create and real-change updates,
+      an unreadable value in any dynamic anchor property rejects the request with
+      `anchor '<uuid>' not found`, even if an earlier location in `locations` would have applied
+      (this prevents existence-oracle probing across anchor properties).
     - Admin `refile` always reads as system without checking `Write`.
   - **Re-filing existing nodes after publishing an anchored location:** existing nodes that live
     outside the anchor count as a real anchor change until moved, so users without `Write` on the

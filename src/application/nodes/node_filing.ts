@@ -46,11 +46,13 @@ export interface FilingDependencies {
 	 */
 	readonly getReferencedNode?: (uuid: string) => Promise<Either<AntboxError, NodeLike>>;
 	/**
-	 * Snapshot of the node's metadata before an update. When present, dynamic `$uuid={aspect:prop}`
-	 * anchors whose value did not change and whose current parent is already inside that anchor
-	 * folder are treated as already authorized (read as system, no Write check on the anchor).
+	 * Snapshot of the node before an update. When present, dynamic `$uuid={aspect:prop}` anchors
+	 * are treated as already authorized (read as system, no Write check on the anchor) only when
+	 * the same effective anchored location already applied to the node, the anchor value did not
+	 * change, and the node already resides at the folder resolved by that location under the
+	 * anchor.
 	 */
-	readonly previousNodeMetadata?: NodeMetadata;
+	readonly previousNode?: NodeLike;
 	/**
 	 * Optional Write check on dynamic anchor folders (`$uuid={aspect:prop}`). Set in user-initiated
 	 * create/update so users cannot file into folders they cannot write to; omitted in admin refile.
@@ -217,7 +219,7 @@ export async function precheckDynamicAnchorReadability(
 	hierarchy: AspectHierarchySnapshot,
 	deps: Pick<
 		FilingDependencies,
-		"getNode" | "getReferencedNode" | "canWriteAnchor" | "previousNodeMetadata"
+		"getNode" | "getReferencedNode" | "canWriteAnchor" | "previousNode"
 	>,
 ): Promise<Either<AntboxError, void>> {
 	if (!deps.canWriteAnchor) {
@@ -235,19 +237,17 @@ export async function precheckDynamicAnchorReadability(
 		const anchorUuid = rawVal.trim();
 		if (SYSTEM_UUID_PATTERN.test(anchorUuid)) continue;
 
-		const prevVal = deps.previousNodeMetadata
-			? readAspectPropertyFromMetadata(
-				deps.previousNodeMetadata,
-				aspectUuid,
-				propName,
-				hierarchy,
-			)
-			: undefined;
-		const sameAnchorValue = typeof prevVal === "string" && prevVal.trim() === anchorUuid;
-		const alreadyInside = sameAnchorValue &&
-			deps.previousNodeMetadata !== undefined &&
-			(await isInsideFolder(deps.previousNodeMetadata.parent, anchorUuid, deps.getNode));
-		if (alreadyInside) continue;
+		const alreadyAuthorized = await isDynamicAnchorAlreadyAuthorized(
+			deps.previousNode,
+			locations,
+			rawTemplate,
+			aspectUuid,
+			propName,
+			anchorUuid,
+			hierarchy,
+			deps.getNode,
+		);
+		if (alreadyAuthorized) continue;
 
 		const readableOrErr = await readRefNode(anchorUuid);
 		if (readableOrErr.isLeft()) {
@@ -308,24 +308,17 @@ export async function resolveFilingTarget(
 				anchorUuid = rawAnchorVal.trim();
 
 				if (deps.canWriteAnchor) {
-					const prevVal = deps.previousNodeMetadata
-						? readAspectPropertyFromMetadata(
-							deps.previousNodeMetadata,
-							template.anchor.aspectUuid,
-							template.anchor.propName,
-							hierarchy,
-						)
-						: undefined;
-					const sameAnchorValue = typeof prevVal === "string" &&
-						prevVal.trim() === anchorUuid;
-					const alreadyInsideAnchor = sameAnchorValue &&
-						deps.previousNodeMetadata !== undefined &&
-						(await isInsideFolder(
-							deps.previousNodeMetadata.parent,
-							anchorUuid,
-							deps.getNode,
-						));
-					isDynamicRealChange = !alreadyInsideAnchor;
+					const alreadyAuthorized = await isDynamicAnchorAlreadyAuthorized(
+						deps.previousNode,
+						locations,
+						rawTemplate,
+						template.anchor.aspectUuid,
+						template.anchor.propName,
+						anchorUuid,
+						hierarchy,
+						deps.getNode,
+					);
+					isDynamicRealChange = !alreadyAuthorized;
 				}
 			}
 
@@ -471,6 +464,11 @@ export async function resolveFilingTarget(
 				deps.folderCache,
 			);
 			if (existing) {
+				if (Nodes.isFolder(node) && existing.uuid === node.uuid) {
+					return left(
+						new BadRequestError("Cannot move a folder into itself or its descendants"),
+					);
+				}
 				currentFolder = existing;
 				resolvedTitles.push(existing.title);
 				continue;
@@ -1098,41 +1096,137 @@ function readAspectPropertyValue(
 	return node.properties[key];
 }
 
-function readAspectPropertyFromMetadata(
-	metadata: NodeMetadata,
-	aspectUuid: string,
-	propName: string,
+async function isDynamicAnchorAlreadyAuthorized(
+	previousNode: NodeLike | undefined,
+	locations: EffectiveAspectLocations,
+	rawTemplate: string,
+	anchorAspectUuid: string,
+	anchorPropName: string,
+	anchorUuid: string,
 	hierarchy: AspectHierarchySnapshot,
-): unknown {
-	const props = metadata.properties;
-	if (!props) return undefined;
-	const resolution = hierarchy.resolvePropertyKey(aspectUuid, propName);
-	if (resolution.status === "ambiguous") return undefined;
-	const key = resolution.status === "inherited" ? resolution.key : `${aspectUuid}:${propName}`;
-	return props[key];
-}
-
-async function isInsideFolder(
-	parentUuid: string,
-	ancestorUuid: string,
 	getNode: (uuid: string) => Promise<Either<AntboxError, NodeLike>>,
 ): Promise<boolean> {
-	let current = parentUuid;
+	if (!previousNode || !Nodes.hasAspects(previousNode)) {
+		return false;
+	}
+
+	const prevAspects = previousNode.aspects ?? [];
+	const prevLocOrErr = prevAspects.length > 0
+		? hierarchy.effectiveLocationsForAspects(prevAspects)
+		: right(undefined);
+	if (prevLocOrErr.isLeft() || !prevLocOrErr.value) {
+		return false;
+	}
+
+	const prevLoc = prevLocOrErr.value;
+	if (prevLoc.definedBy !== locations.definedBy || !prevLoc.locations.includes(rawTemplate)) {
+		return false;
+	}
+
+	const prevVal = readAspectPropertyValue(
+		previousNode,
+		anchorAspectUuid,
+		anchorPropName,
+		hierarchy,
+	);
+	if (typeof prevVal !== "string" || prevVal.trim() !== anchorUuid) {
+		return false;
+	}
+
+	const relPath = await relativeFolderPathFromAnchor(previousNode.parent, anchorUuid, getNode);
+	if (relPath === undefined) {
+		return false;
+	}
+
+	const matchesTemplate = async (
+		candidateRaw: string,
+	): Promise<{ evaluated: boolean; matched: boolean }> => {
+		const parsed = parseLocationTemplate(candidateRaw);
+		if (parsed.isLeft() || parsed.value.anchor?.kind !== "property") {
+			return { evaluated: false, matched: false };
+		}
+		const candAnchorVal = readAspectPropertyValue(
+			previousNode,
+			parsed.value.anchor.aspectUuid,
+			parsed.value.anchor.propName,
+			hierarchy,
+		);
+		if (typeof candAnchorVal !== "string" || candAnchorVal.trim() !== anchorUuid) {
+			return { evaluated: false, matched: false };
+		}
+
+		const expectedTitles: string[] = [];
+		for (const segment of parsed.value.folderSegments) {
+			const evaluated = await evaluateSegment(
+				segment,
+				previousNode,
+				undefined,
+				hierarchy,
+				getNode,
+			);
+			if (!evaluated.ok) {
+				return { evaluated: false, matched: false };
+			}
+			expectedTitles.push(evaluated.value.normalize("NFC"));
+		}
+
+		const matched = expectedTitles.length === relPath.length &&
+			expectedTitles.every((title, i) => title === relPath[i]);
+		return { evaluated: true, matched };
+	};
+
+	const primary = await matchesTemplate(rawTemplate);
+	if (primary.matched) {
+		return true;
+	}
+
+	// If this template already evaluated to a different folder under create-if-missing, the node was
+	// not previously filed by this template (e.g. a newly published anchored location while the node
+	// happens to live in another subfolder of the anchor). Under "existing" or when this template's
+	// dynamic folder segments did not evaluate on the previous node, also check sibling templates
+	// anchored to the same folder UUID.
+	if (primary.evaluated && locations.locationPolicy !== "existing") {
+		return false;
+	}
+
+	for (const siblingRaw of prevLoc.locations) {
+		if (siblingRaw === rawTemplate) continue;
+		const sibling = await matchesTemplate(siblingRaw);
+		if (sibling.matched) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+async function relativeFolderPathFromAnchor(
+	parentUuid: string,
+	anchorUuid: string,
+	getNode: (uuid: string) => Promise<Either<AntboxError, NodeLike>>,
+): Promise<string[] | undefined> {
+	if (parentUuid === anchorUuid) {
+		return [];
+	}
+
+	const titles: string[] = [];
 	const visited = new Set<string>();
+	let current = parentUuid;
 
 	while (current && current !== Nodes.ROOT_FOLDER_UUID && !visited.has(current)) {
-		if (current === ancestorUuid) {
-			return true;
+		if (current === anchorUuid) {
+			return titles;
 		}
 		visited.add(current);
 		const nodeOrErr = await getNode(current);
 		if (nodeOrErr.isLeft()) {
-			return false;
+			return undefined;
 		}
+		titles.unshift(nodeOrErr.value.title.normalize("NFC"));
 		current = nodeOrErr.value.parent;
 	}
 
-	return current === ancestorUuid;
+	return current === anchorUuid ? titles : undefined;
 }
 
 function folderCacheKey(parentUuid: string, titleNfc: string): string {

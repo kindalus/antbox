@@ -738,10 +738,25 @@ export class AspectsService {
 			return undefined;
 		}
 
-		const affectedAspects = candidateHierarchy.selfAndDescendantsOf(aspectUuid);
+		const allAffected = candidateHierarchy.selfAndDescendantsOf(aspectUuid);
+		const affectedAspects = allAffected.filter(
+			(uuid) => candidateHierarchy.effectiveLocationsOf(uuid)?.definedBy === nextLoc.definedBy,
+		);
+		if (affectedAspects.length === 0) {
+			return undefined;
+		}
+		const excludedAspects = allAffected.filter(
+			(uuid) => candidateHierarchy.effectiveLocationsOf(uuid)?.definedBy !== nextLoc.definedBy,
+		);
+		const filters: NodeFilters = excludedAspects.length > 0
+			? [
+				["aspects", "contains-any", affectedAspects],
+				["aspects", "contains-none", excludedAspects],
+			]
+			: [["aspects", "contains-any", affectedAspects]];
 		const countOrErr = await this.#countNodes(
 			ctx,
-			[["aspects", "contains-any", affectedAspects]],
+			filters,
 			candidateHierarchy,
 		);
 		if (countOrErr.isLeft() || countOrErr.value === 0) {

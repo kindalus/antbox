@@ -76,10 +76,16 @@ import { embeddingMarkdownBody, toEmbeddingMarkdown } from "./node_markdown.ts";
 import { Logger } from "shared/logger.ts";
 import type { RagDocument } from "domain/ai/rag_document.ts";
 
-interface NodeUpdateOptions {
+export interface NodeUpdateOptions {
 	forceEvent?: boolean;
 	/** Internal flag used by PropertyExtractionService to persist `propertiesExtraction`. */
 	allowSystemPropertiesExtraction?: boolean;
+	/**
+	 * Real caller context used for dynamic `$uuid={aspect:prop}` anchor and referenced-node
+	 * permission checks when `update` runs under an elevated internal context (such as a workflow
+	 * instance).
+	 */
+	anchorAuthCtx?: AuthenticationContext;
 }
 
 interface DeleteSubtreeNode {
@@ -338,9 +344,14 @@ export class NodeService {
 		);
 	}
 
-	#filingDeps(ctx: AuthenticationContext, systemRead: boolean): FilingDependencies {
-		const isAnonymous = ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
-			ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID);
+	#filingDeps(
+		ctx: AuthenticationContext,
+		systemRead: boolean,
+		anchorAuthCtx?: AuthenticationContext,
+	): FilingDependencies {
+		const effectiveCtx = anchorAuthCtx ?? ctx;
+		const isAnonymous = effectiveCtx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
+			effectiveCtx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID);
 
 		return {
 			repository: this.context.repository,
@@ -351,17 +362,19 @@ export class NodeService {
 			getNode: (uuid) => this.nodeLookup.get(uuid),
 			getReferencedNode: systemRead
 				? (uuid) => this.nodeLookup.get(uuid)
-				: (uuid) => this.#getReadableNode(ctx, uuid),
+				: (uuid) => this.#getReadableNode(effectiveCtx, uuid),
 			...(!systemRead
 				? {
 					canWriteAnchor: (folder: FolderNode) =>
-						this.authorizationService.isPrincipalAllowedTo(ctx, folder, "Write").isRight(),
+						this.authorizationService.isPrincipalAllowedTo(effectiveCtx, folder, "Write")
+							.isRight(),
 				}
 				: {}),
 			...(!systemRead && isAnonymous
 				? {
 					canWriteDestination: (folder: FolderNode) =>
-						this.authorizationService.isPrincipalAllowedTo(ctx, folder, "Write").isRight(),
+						this.authorizationService.isPrincipalAllowedTo(effectiveCtx, folder, "Write")
+							.isRight(),
 				}
 				: {}),
 			checkChildFilters: (folder, node) => this.#childFiltersSatisfiedBy(folder, node),
@@ -1383,7 +1396,8 @@ export class NodeService {
 			return left(nodeOrErr.value);
 		}
 
-		const currentMetadata = nodeOrErr.value.metadata;
+		const currentNode = nodeOrErr.value;
+		const currentMetadata = currentNode.metadata;
 
 		// Get current parent for permission check
 		const currentParentOrErr = await this.nodeLookup.getFolder(
@@ -1495,7 +1509,10 @@ export class NodeService {
 				nodeOrErr.value,
 				preLocationsOrErr.value,
 				hierarchy,
-				{ ...this.#filingDeps(ctx, false), previousNodeMetadata: currentMetadata },
+				{
+					...this.#filingDeps(ctx, false, options.anchorAuthCtx),
+					previousNode: currentNode,
+				},
 			);
 			if (precheckOrErr.isLeft()) {
 				return left(precheckOrErr.value);
@@ -1564,7 +1581,10 @@ export class NodeService {
 				effectiveLocations,
 				hierarchy,
 				false,
-				{ ...this.#filingDeps(ctx, false), previousNodeMetadata: currentMetadata },
+				{
+					...this.#filingDeps(ctx, false, options.anchorAuthCtx),
+					previousNode: currentNode,
+				},
 			);
 			if (resolvedOrErr.isLeft()) {
 				return left(resolvedOrErr.value);

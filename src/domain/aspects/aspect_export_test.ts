@@ -141,6 +141,7 @@ describe("aspect_export", () => {
 		const snapshot = new AspectHierarchySnapshot(sampleAspects());
 
 		const owl = exportAspectsAsOwl(snapshot, { baseIri: "https://example.org/onto/" });
+		expect(owl).toContain("<https://example.org/onto/> a owl:Ontology .");
 		expect(owl).toContain("<https://example.org/onto/aspect/invoice> a owl:Class ;");
 		expect(owl).toContain(
 			"<https://example.org/onto/property/invoice/customer> a owl:ObjectProperty ;",
@@ -157,6 +158,86 @@ describe("aspect_export", () => {
 		expect(validateBaseIri("not-a-uri")).toBeDefined();
 		expect(validateBaseIri("https://example.org/bad space/")).toBeDefined();
 		expect(validateBaseIri("https://example.org/bad<iri>")).toBeDefined();
+		expect(validateBaseIri("https://example.org/\x00")).toBeDefined();
+		expect(validateBaseIri("https://example.org/\x01bad")).toBeDefined();
+		expect(validateBaseIri("https://example.org/\x1f")).toBeDefined();
+		expect(validateBaseIri("https://example.org/\n")).toBeDefined();
+	});
+
+	it("emits minimal owl:Class stubs for referenced unexported aspects in draft OWL exports", () => {
+		const snapshot = new AspectHierarchySnapshot(sampleAspects());
+		const owl = exportAspectsAsOwl(snapshot, { onlyUuids: ["invoice"] });
+
+		expect(owl).toContain("<urn:antbox:aspect:invoice> a owl:Class ;");
+		expect(owl).toContain(
+			'<urn:antbox:aspect:client> a owl:Class ;\n\trdfs:label "Cliente" , "Client"@en .',
+		);
+		expect(owl).toContain(
+			'<urn:antbox:aspect:document> a owl:Class ;\n\trdfs:label "Documento" , "Document"@en , "Documento"@pt .',
+		);
+		expect(owl).toContain(
+			'<urn:antbox:aspect:supplier> a owl:Class ;\n\trdfs:label "Fornecedor" .',
+		);
+		expect(owl).toContain(
+			'<urn:antbox:aspect:taxable> a owl:Class ;\n\trdfs:label "Tributável" .',
+		);
+		// Properties of unexported aspects are not exported
+		expect(owl).not.toContain("<urn:antbox:property:document/date>");
+	});
+
+	it("emits Turtle warning comments for JS-only regex syntax in SHACL shapes", () => {
+		const aspect: AspectData = {
+			uuid: "regex-doc",
+			title: "Regex Doc",
+			filters: [],
+			properties: [
+				{ name: "named", title: "Named", type: "string", validationRegex: "^(?<y>\\d{4})$" },
+				{ name: "lookahead", title: "Lookahead", type: "string", validationRegex: "^(?=A).+$" },
+				{ name: "boundary", title: "Boundary", type: "string", validationRegex: "\\bFT\\b" },
+				{ name: "unicode", title: "Unicode", type: "string", validationRegex: "^\\p{L}+$" },
+				{ name: "portable", title: "Portable", type: "string", validationRegex: "^[A-Z]+$" },
+			],
+			createdTime: NOW,
+			modifiedTime: NOW,
+		};
+		const snapshot = new AspectHierarchySnapshot([aspect]);
+		const shacl = exportAspectsAsShacl(snapshot);
+
+		expect(shacl).toContain(
+			[
+				"# warning: JS-only regex syntax in regex-doc:named",
+				"# warning: JS-only regex syntax in regex-doc:lookahead",
+				"# warning: JS-only regex syntax in regex-doc:boundary",
+				"# warning: JS-only regex syntax in regex-doc:unicode",
+				"<urn:antbox:shape:regex-doc> a sh:NodeShape ;",
+			].join("\n"),
+		);
+		expect(shacl).not.toContain("regex-doc:portable");
+	});
+
+	it("emits sh:nodeKind sh:IRI and omits sh:in on uuid object properties", () => {
+		const aspect: AspectData = {
+			uuid: "ref-doc",
+			title: "Ref Doc",
+			filters: [],
+			properties: [
+				{
+					name: "owner-node",
+					title: "Owner Node",
+					type: "uuid",
+					target: "client",
+					validationList: ["client-1", "client-2"],
+				},
+			],
+			createdTime: NOW,
+			modifiedTime: NOW,
+		};
+		const snapshot = new AspectHierarchySnapshot([aspect]);
+		const shacl = exportAspectsAsShacl(snapshot);
+
+		expect(shacl).toContain("sh:nodeKind sh:IRI ;");
+		expect(shacl).toContain("sh:class <urn:antbox:aspect:client> ;");
+		expect(shacl).not.toContain("sh:in");
 	});
 
 	it("escapes quotes, backslashes, newlines, tabs, and control characters in Turtle literals", () => {

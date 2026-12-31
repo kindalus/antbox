@@ -14,7 +14,10 @@ export interface AspectExportOptions {
 }
 
 const VALID_IRI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
-const FORBIDDEN_IRI_CHARS = /[\s<>"{}|^`\\]/;
+// Turtle IRIREF forbids U+0000..U+0020 and <>"{}|^`\
+// oxlint-disable-next-line no-control-regex
+const FORBIDDEN_IRI_CHARS = /[\u0000-\u0020<>"{}|^`\\]/;
+const JS_ONLY_REGEX_SYNTAX = /\(\?<|\(\?[=!]|\\[bBk]|\\p\{/;
 
 /**
  * Validates an optional `baseIri` override. Returns an error message when invalid, or `undefined`
@@ -37,6 +40,7 @@ export function exportAspectsAsOwl(
 ): string {
 	const iris = createIriBuilder(options.baseIri);
 	const aspects = selectSortedAspects(hierarchy, options.onlyUuids);
+	const exportedUuids = new Set(aspects.map((a) => a.uuid));
 
 	const blocks: string[] = [
 		[
@@ -45,14 +49,38 @@ export function exportAspectsAsOwl(
 			"@prefix skos: <http://www.w3.org/2004/02/skos/core#> .",
 			"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .",
 		].join("\n"),
+		`${turtleIri(options.baseIri ?? "urn:antbox:ontology")} a owl:Ontology .`,
+		[
+			"skos:prefLabel a owl:AnnotationProperty .",
+			"skos:altLabel a owl:AnnotationProperty .",
+			"skos:scopeNote a owl:AnnotationProperty .",
+		].join("\n"),
 	];
 
+	const referencedExternal = new Set<string>();
 	for (const aspect of aspects) {
 		blocks.push(renderOwlClass(aspect, iris));
+		for (const parent of aspect.extends ?? []) {
+			if (!exportedUuids.has(parent)) {
+				referencedExternal.add(parent);
+			}
+		}
 
 		for (const property of aspect.properties) {
 			blocks.push(renderOwlProperty(aspect, property, iris));
+			if (isObjectProperty(property)) {
+				for (const target of normalizeTargets(property.target)) {
+					if (!exportedUuids.has(target)) {
+						referencedExternal.add(target);
+					}
+				}
+			}
 		}
+	}
+
+	const sortedExternal = Array.from(referencedExternal).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+	for (const uuid of sortedExternal) {
+		blocks.push(renderOwlClassStub(uuid, hierarchy.get(uuid), iris));
 	}
 
 	return `${blocks.join("\n\n")}\n`;
@@ -188,24 +216,54 @@ function renderOwlProperty(
 	return formatSubjectBlock(turtleIri(iris.property(aspect.uuid, property.name)), predicates);
 }
 
+function renderOwlClassStub(
+	uuid: string,
+	aspect: AspectData | undefined,
+	iris: IriBuilder,
+): string {
+	const predicates = ["a owl:Class"];
+	if (aspect) {
+		const labels = formatLabels(aspect.title, aspect.labels);
+		predicates.push(`rdfs:label ${labels.join(" , ")}`);
+	}
+	return formatSubjectBlock(turtleIri(iris.aspect(uuid)), predicates);
+}
+
 function renderShaclShape(
 	aspect: AspectData,
 	effectiveProperties: readonly EffectiveAspectProperty[],
 	iris: IriBuilder,
 ): string {
+	const warnings: string[] = [];
 	const predicates: string[] = [
 		"a sh:NodeShape",
 		`sh:targetClass ${turtleIri(iris.aspect(aspect.uuid))}`,
 	];
 
 	for (const entry of effectiveProperties) {
-		predicates.push(renderShaclProperty(entry, iris));
+		const regexes = collectPropertyRegexes(entry);
+		if (regexes.some((r) => JS_ONLY_REGEX_SYNTAX.test(r))) {
+			warnings.push(`# warning: JS-only regex syntax in ${entry.key}`);
+		}
+		predicates.push(renderShaclProperty(entry, iris, regexes));
 	}
 
-	return formatSubjectBlock(turtleIri(iris.shape(aspect.uuid)), predicates);
+	const shapeBlock = formatSubjectBlock(turtleIri(iris.shape(aspect.uuid)), predicates);
+	return warnings.length > 0 ? `${warnings.join("\n")}\n${shapeBlock}` : shapeBlock;
 }
 
-function renderShaclProperty(entry: EffectiveAspectProperty, iris: IriBuilder): string {
+function collectPropertyRegexes(entry: EffectiveAspectProperty): string[] {
+	return [
+		...(entry.property.validationRegex ? [entry.property.validationRegex] : []),
+		...entry.extraValidationRegexes,
+	];
+}
+
+function renderShaclProperty(
+	entry: EffectiveAspectProperty,
+	iris: IriBuilder,
+	regexes: readonly string[],
+): string {
 	const prop = entry.property;
 	const lines: string[] = [
 		`sh:path ${turtleIri(iris.property(entry.definedBy, prop.name))}`,
@@ -218,7 +276,9 @@ function renderShaclProperty(entry: EffectiveAspectProperty, iris: IriBuilder): 
 		lines.push(`sh:description ${turtleString(prop.description)}`);
 	}
 
-	if (isObjectProperty(prop)) {
+	const isObject = isObjectProperty(prop);
+	if (isObject) {
+		lines.push("sh:nodeKind sh:IRI");
 		const targets = normalizeTargets(prop.target);
 		if (targets.length === 1) {
 			lines.push(`sh:class ${turtleIri(iris.aspect(targets[0]))}`);
@@ -229,9 +289,11 @@ function renderShaclProperty(entry: EffectiveAspectProperty, iris: IriBuilder): 
 			lines.push(`sh:or ( ${branches} )`);
 		}
 	} else {
-		const dt = datatypeOf(prop);
-		if (dt !== "rdfs:Literal") {
-			lines.push(`sh:datatype ${dt}`);
+		const dts = shaclDatatypesOf(prop);
+		if (dts.length === 1) {
+			lines.push(`sh:datatype ${dts[0]}`);
+		} else if (dts.length > 1) {
+			lines.push(`sh:or ( ${dts.map((d) => `[ sh:datatype ${d} ]`).join(" ")} )`);
 		}
 	}
 
@@ -250,17 +312,13 @@ function renderShaclProperty(entry: EffectiveAspectProperty, iris: IriBuilder): 
 		lines.push("sh:maxCount 1");
 	}
 
-	if (prop.validationList?.length) {
+	if (!isObject && prop.validationList?.length) {
 		const items = prop.validationList.map((v) =>
 			typeof v === "number" ? turtleNumber(v) : turtleString(v)
 		).join(" ");
 		lines.push(`sh:in ( ${items} )`);
 	}
 
-	const regexes = [
-		...(prop.validationRegex ? [prop.validationRegex] : []),
-		...entry.extraValidationRegexes,
-	];
 	if (regexes.length === 1) {
 		lines.push(`sh:pattern ${turtleString(regexes[0])}`);
 	} else if (regexes.length > 1) {
@@ -278,8 +336,8 @@ function isObjectProperty(property: AspectProperty): boolean {
 }
 
 /**
- * Maps Antbox scalar/array types to XSD/RDFS datatypes following `aspects.ts`
- * (`date` accepts both ISO date and ISO date-time, so it maps to `xsd:dateTime`).
+ * Maps Antbox scalar/array types to XSD/RDFS datatypes for OWL (`xsd:date` is not in the
+ * OWL 2 datatype map, so `date` maps to `xsd:dateTime`).
  */
 function datatypeOf(property: AspectProperty): string {
 	const baseType = property.type === "array" ? property.arrayType : property.type;
@@ -296,6 +354,14 @@ function datatypeOf(property: AspectProperty): string {
 		default:
 			return "rdfs:Literal";
 	}
+}
+
+function shaclDatatypesOf(p: AspectProperty): string[] {
+	const base = p.type === "array" ? p.arrayType : p.type;
+	if (base === "date") return ["xsd:date", "xsd:dateTime"];
+	if (base === "number") return ["xsd:decimal", "xsd:integer", "xsd:double"];
+	const dt = datatypeOf(p);
+	return dt === "rdfs:Literal" ? [] : [dt];
 }
 
 function normalizeTargets(target: string | string[] | undefined): string[] {

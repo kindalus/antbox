@@ -3,6 +3,12 @@
 @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 
+<urn:antbox:ontology> a owl:Ontology .
+
+skos:prefLabel a owl:AnnotationProperty .
+skos:altLabel a owl:AnnotationProperty .
+skos:scopeNote a owl:AnnotationProperty .
+
 <urn:antbox:aspect:client> a owl:Class ;
 	rdfs:label "Cliente" , "Client"@en ;
 	skos:prefLabel "Cliente" ;

@@ -634,23 +634,42 @@ Turtle (`text/turtle; charset=utf-8`):
   validation errors) and exports the draft aspects.
 
 By default, class IRIs use `urn:antbox:aspect:<uuid>`, property IRIs use
-`urn:antbox:property:<definingAspect>/<propertyName>`, and SHACL shapes use
-`urn:antbox:shape:<uuid>`. Supplying `baseIri` replaces those prefixes with `<baseIri>aspect/`,
-`<baseIri>property/`, and `<baseIri>shape/`.
+`urn:antbox:property:<definingAspect>/<propertyName>`, SHACL shapes use
+`urn:antbox:shape:<uuid>`, and referenced nodes use `urn:antbox:node:<uuid>` (with `<urn:antbox:ontology>`
+as the OWL ontology IRI). Supplying `baseIri` replaces those prefixes with `<baseIri>aspect/`,
+`<baseIri>property/`, `<baseIri>shape/`, `<baseIri>node/`, and uses `<baseIri>` as the OWL ontology
+IRI.
 
-- **OWL (`format=owl`):** emits lightweight RDFS + OWL (`owl:Class`, `rdfs:label`,
-  `skos:prefLabel`, `rdfs:comment`, `skos:scopeNote`, `skos:altLabel`, `rdfs:subClassOf`,
-  `owl:DatatypeProperty`, `owl:ObjectProperty`, `rdfs:domain`, `rdfs:range`, and `owl:unionOf` for
-  multi-target `uuid` properties).
+- **OWL (`format=owl`):** emits an `owl:Ontology` header, `owl:AnnotationProperty` declarations for
+  `skos:prefLabel`, `skos:altLabel`, and `skos:scopeNote`, and lightweight RDFS + OWL (`owl:Class`,
+  `rdfs:label`, `skos:prefLabel`, `rdfs:comment`, `skos:scopeNote`, `skos:altLabel`,
+  `rdfs:subClassOf`, `owl:DatatypeProperty`, `owl:ObjectProperty`, `rdfs:domain`, `rdfs:range`, and
+  `owl:unionOf` for multi-target `uuid` properties). Draft exports also emit minimal `owl:Class`
+  stubs (with `rdfs:label` from the stored hierarchy) for any referenced parent or target aspect not
+  included in the draft.
 - **SHACL (`format=shacl`):** emits one `sh:NodeShape` per aspect with `sh:targetClass` and one
   `sh:property` per **effective** property (including inherited properties and accumulated
   refinements), mapping `required`, scalar cardinality (`sh:maxCount 1`), `minItems`/`maxItems`,
-  `sh:datatype` / `sh:class` (or `sh:or` for multiple targets), `validationList` (`sh:in`),
-  `validationRegex` (`sh:pattern`, or `sh:and` for stacked regex refinements), `sh:name`, and
-  `sh:description`.
-- **Datatype mapping:** `string → xsd:string`, `number → xsd:decimal`, `boolean → xsd:boolean`,
-  `date → xsd:dateTime` (matching Antbox's date/date-time validation), `object → rdfs:Literal`,
-  and `array` uses the mapping of its `arrayType`.
+  `sh:datatype` (or `sh:or` for multi-datatype types), `sh:nodeKind sh:IRI` and `sh:class` (or
+  `sh:or` for multiple targets) on `uuid` object properties, `validationList` (`sh:in` on literal
+  properties only — omitted on `uuid` object properties), `validationRegex` (`sh:pattern`, or
+  `sh:and` for stacked regex refinements), `sh:name`, and `sh:description`.
+- **Datatype mapping:**
+  - `string → xsd:string`, `boolean → xsd:boolean`, `object → rdfs:Literal`, and `array` uses the
+    mapping of its `arrayType`.
+  - `number`: `xsd:decimal` in OWL; `sh:or ( [ sh:datatype xsd:decimal ] [ sh:datatype xsd:integer ] [ sh:datatype xsd:double ] )`
+    in SHACL so integer literals (such as `42` in Turtle/JSON-LD) validate alongside decimals.
+    Because `sh:in` compares RDF terms, numeric values in data graphs must use the same
+    lexical/datatype form as `validationList` (integers written as integers).
+  - `date`: `rdfs:range xsd:dateTime` in OWL (because `xsd:date` is not in the OWL 2 datatype map);
+    `sh:or ( [ sh:datatype xsd:date ] [ sh:datatype xsd:dateTime ] )` in SHACL. Date-only values are
+    valid in both Antbox and SHACL; note that Antbox also accepts `2026-08-15T10:00` without
+    seconds, which is not a valid `xsd:dateTime`.
+- **Regex portability:** `validationRegex` is exported verbatim as `sh:pattern`; JS-only syntax
+  (lookaround, named groups, `\k<…>`, `\b`/`\B`, `\p{…}`) is not portable to XPath/SPARQL regex
+  engines, and `\d`/`\w` semantics differ. When JS-only syntax is detected on a property, the SHACL
+  exporter emits a `# warning: JS-only regex syntax in <aspect>:<prop>` Turtle comment before the
+  shape.
 - **Not exported:** Antbox-specific operational fields are intentionally omitted from OWL and SHACL
   exports: `filters`, `validationFilters`, `locations`, `locationPolicy`, `onDelete`, `readonly`,
   `searchable`, `defaultValue`, and `contentType`.

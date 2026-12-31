@@ -8,7 +8,8 @@ import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
-import { right } from "shared/either.ts";
+import { BadRequestError } from "shared/antbox_error.ts";
+import { left, right } from "shared/either.ts";
 import type { AntboxTenant } from "./antbox_tenant.ts";
 import {
 	createOrReplaceHandler,
@@ -30,7 +31,15 @@ function makeTenant(aspectsService: AspectsService, nodeService?: NodeService): 
 		aspectsService,
 		featuresService: {} as AntboxTenant["featuresService"],
 		apiKeysService: {
-			getApiKeyBySecret: async () => right({ uuid: "admin-key", group: ADMINS_GROUP_UUID }),
+			getApiKeyBySecret: async (secret: string) => {
+				if (secret === "admin-secret") {
+					return right({ uuid: "admin-key", group: ADMINS_GROUP_UUID });
+				}
+				if (secret === "user-secret") {
+					return right({ uuid: "user-key", group: "editors" });
+				}
+				return left(new BadRequestError("Invalid api key"));
+			},
 		} as unknown as AntboxTenant["apiKeysService"],
 		groupsService: {} as AntboxTenant["groupsService"],
 		usersService: {} as AntboxTenant["usersService"],
@@ -667,6 +676,108 @@ describe("aspects_handlers", () => {
 				}),
 			);
 			expect(invalidRes.status).toBe(400);
+		});
+
+		it("enforces authentication (anonymous -> 403, non-admin -> 200) and rejects invalid baseIri (-> 400)", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const aspectHierarchy = new AspectHierarchy(configRepo);
+			const service = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+			const tenant = makeTenant(service);
+
+			await createOrReplaceHandler([tenant])(uploadRequest({
+				uuid: "document",
+				title: "Documento",
+				description: "Base document",
+				properties: [{ name: "date", title: "Data", type: "date", required: true }],
+			}));
+
+			const getExport = exportOntologyHandler([tenant]);
+			const postExport = exportDraftOntologyHandler([tenant]);
+
+			const draftBody = JSON.stringify({
+				format: "owl",
+				aspects: [
+					{
+						uuid: "invoice",
+						title: "Factura",
+						description: "Invoice",
+						extends: ["document"],
+						properties: [],
+					},
+				],
+			});
+
+			// Anonymous -> 403 on GET and POST
+			const anonGet = await getExport(
+				new Request("http://localhost/v2/aspects/-/export?format=owl", {
+					method: "GET",
+				}),
+			);
+			expect(anonGet.status).toBe(403);
+
+			const anonPost = await postExport(
+				new Request("http://localhost/v2/aspects/-/export", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: draftBody,
+				}),
+			);
+			expect(anonPost.status).toBe(403);
+
+			// Authenticated non-admin -> 200 on GET and POST
+			const userGet = await getExport(
+				new Request("http://localhost/v2/aspects/-/export?format=owl", {
+					method: "GET",
+					headers: { Authorization: "ApiKey user-secret" },
+				}),
+			);
+			expect(userGet.status).toBe(200);
+			expect(await userGet.text()).toContain("<urn:antbox:aspect:document> a owl:Class ;");
+
+			const userPost = await postExport(
+				new Request("http://localhost/v2/aspects/-/export", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey user-secret",
+						"Content-Type": "application/json",
+					},
+					body: draftBody,
+				}),
+			);
+			expect(userPost.status).toBe(200);
+			expect(await userPost.text()).toContain("<urn:antbox:aspect:invoice> a owl:Class ;");
+
+			// Invalid baseIri -> 400 on GET and POST
+			const badBaseIriGet = await getExport(
+				new Request("http://localhost/v2/aspects/-/export?format=owl&baseIri=not-a-uri", {
+					method: "GET",
+					headers: { Authorization: "ApiKey user-secret" },
+				}),
+			);
+			expect(badBaseIriGet.status).toBe(400);
+
+			const ctrlBaseIriPost = await postExport(
+				new Request("http://localhost/v2/aspects/-/export", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey user-secret",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						format: "owl",
+						baseIri: "https://example.org/\x01",
+						aspects: [
+							{
+								uuid: "invoice",
+								title: "Factura",
+								description: "Invoice",
+								properties: [],
+							},
+						],
+					}),
+				}),
+			);
+			expect(ctrlBaseIriPost.status).toBe(400);
 		});
 	});
 });

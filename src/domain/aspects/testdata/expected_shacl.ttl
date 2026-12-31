@@ -17,7 +17,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:document/date> ;
 		sh:name "Data" ;
-		sh:datatype xsd:dateTime ;
+		sh:or ( [ sh:datatype xsd:date ] [ sh:datatype xsd:dateTime ] ) ;
 		sh:minCount 1 ;
 		sh:maxCount 1
 	] ;
@@ -45,6 +45,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:document/related> ;
 		sh:name "Relacionado" ;
+		sh:nodeKind sh:IRI ;
 		sh:maxCount 1
 	] ;
 	sh:property [
@@ -59,7 +60,7 @@
 		sh:path <urn:antbox:property:invoice/amount> ;
 		sh:name "Valor" ;
 		sh:description "Total amount." ;
-		sh:datatype xsd:decimal ;
+		sh:or ( [ sh:datatype xsd:decimal ] [ sh:datatype xsd:integer ] [ sh:datatype xsd:double ] ) ;
 		sh:minCount 1 ;
 		sh:maxCount 1
 	] ;
@@ -72,6 +73,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:invoice/customer> ;
 		sh:name "Cliente" ;
+		sh:nodeKind sh:IRI ;
 		sh:class <urn:antbox:aspect:client> ;
 		sh:minCount 1 ;
 		sh:maxCount 1
@@ -79,6 +81,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:invoice/counterparties> ;
 		sh:name "Contrapartes" ;
+		sh:nodeKind sh:IRI ;
 		sh:or ( [ sh:class <urn:antbox:aspect:client> ] [ sh:class <urn:antbox:aspect:supplier> ] ) ;
 		sh:minCount 1 ;
 		sh:maxCount 3
@@ -86,7 +89,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:document/date> ;
 		sh:name "Data" ;
-		sh:datatype xsd:dateTime ;
+		sh:or ( [ sh:datatype xsd:date ] [ sh:datatype xsd:dateTime ] ) ;
 		sh:minCount 1 ;
 		sh:maxCount 1
 	] ;
@@ -115,6 +118,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:document/related> ;
 		sh:name "Relacionado" ;
+		sh:nodeKind sh:IRI ;
 		sh:maxCount 1
 	] ;
 	sh:property [
@@ -125,7 +129,7 @@
 	sh:property [
 		sh:path <urn:antbox:property:taxable/tax-rate> ;
 		sh:name "Taxa" ;
-		sh:datatype xsd:decimal ;
+		sh:or ( [ sh:datatype xsd:decimal ] [ sh:datatype xsd:integer ] [ sh:datatype xsd:double ] ) ;
 		sh:maxCount 1
 	] .
 
@@ -143,6 +147,6 @@
 	sh:property [
 		sh:path <urn:antbox:property:taxable/tax-rate> ;
 		sh:name "Taxa" ;
-		sh:datatype xsd:decimal ;
+		sh:or ( [ sh:datatype xsd:decimal ] [ sh:datatype xsd:integer ] [ sh:datatype xsd:double ] ) ;
 		sh:maxCount 1
 	] .

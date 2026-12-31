@@ -8,6 +8,7 @@ import {
 	BadRequestError,
 	ForbiddenError,
 	NotFoundError,
+	ServiceUnavailableError,
 	UnauthorizedError,
 } from "shared/antbox_error.ts";
 import { ValidationError } from "shared/validation_error.ts";
@@ -49,6 +50,12 @@ export function processError({ errorCode, message }: AntboxError): Response {
 
 		case UnauthorizedError.ERROR_CODE:
 			return sendUnauthorized(body);
+
+		case ServiceUnavailableError.ERROR_CODE: {
+			const response = sendServiceUnavailable(body);
+			response.headers.set("Retry-After", "5");
+			return response;
+		}
 
 		case "SessionsUnavailable":
 			return sendServiceUnavailable(body);

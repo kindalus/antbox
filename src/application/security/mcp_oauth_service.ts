@@ -1,4 +1,4 @@
-import { createLocalJWKSet, createRemoteJWKSet, errors, type JWTPayload, jwtVerify } from "jose";
+import { createLocalJWKSet, createRemoteJWKSet, type JWTPayload, jwtVerify } from "jose";
 
 import { BUILTIN_USERS } from "domain/configuration/builtin_users.ts";
 import type { UserData } from "domain/configuration/user_data.ts";
@@ -6,6 +6,7 @@ import { Users } from "domain/users_groups/users.ts";
 import { Logger } from "shared/logger.ts";
 import { canonicalizeResourceUrl, tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
 import type { ExternalJwksSource } from "./external_login_service.ts";
+import { isJwksUnavailableError } from "./jwks_errors.ts";
 import type { UsersService } from "./users_service.ts";
 
 export const MCP_OAUTH_SCOPE = "antbox:mcp";
@@ -204,18 +205,6 @@ export class McpOAuthService {
 
 		return { status: "ok", user };
 	}
-}
-
-function isJwksUnavailableError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	const code = (error as { code?: unknown }).code;
-	if (code === "ERR_JWKS_TIMEOUT" || code === "ERR_JWKS_INVALID") {
-		return true;
-	}
-	if (code === "ERR_JOSE_GENERIC" && error.message.includes("JSON Web Key Set")) {
-		return true;
-	}
-	return !(error instanceof errors.JOSEError);
 }
 
 function matchesResourceAudience(aud: unknown, expectedResource: string): boolean {

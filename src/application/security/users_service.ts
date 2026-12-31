@@ -192,14 +192,17 @@ export class UsersService {
 		lookup: UserAuthenticationLookup,
 	): Promise<Either<AntboxError, UserData>> {
 		if (lookup.email) {
-			const builtinUser = BUILTIN_USERS.find((user) => user.email === lookup.email);
+			const lowerEmail = lookup.email.toLowerCase();
+			const builtinUser = BUILTIN_USERS.find((user) => user.email.toLowerCase() === lowerEmail);
 			if (builtinUser) {
-				return left(new UnauthorizedError());
+				return left(new ForbiddenError("Builtin users cannot authenticate via external login"));
 			}
 
 			const userOrErr = await this.configRepo.get("users", lookup.email);
 			if (userOrErr.isRight()) {
-				return userOrErr.value.active ? userOrErr : left(new UnauthorizedError());
+				return userOrErr.value.active
+					? userOrErr
+					: left(new ForbiddenError("User account is inactive"));
 			}
 		}
 
@@ -213,12 +216,21 @@ export class UsersService {
 				candidate.phone === lookup.phone
 			);
 			if (users.length > 0) {
+				if (users.length !== 1) {
+					return left(new UnauthorizedError());
+				}
 				const user = users[0];
 				if (
-					users.length !== 1 || !user.active ||
-					BUILTIN_USERS.some((builtin) => builtin.email === user.email)
+					BUILTIN_USERS.some((builtin) =>
+						builtin.email.toLowerCase() === user.email.toLowerCase()
+					)
 				) {
-					return left(new UnauthorizedError());
+					return left(
+						new ForbiddenError("Builtin users cannot authenticate via external login"),
+					);
+				}
+				if (!user.active) {
+					return left(new ForbiddenError("User account is inactive"));
 				}
 				return right(user);
 			}

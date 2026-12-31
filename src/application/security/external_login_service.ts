@@ -8,10 +8,16 @@ import {
 } from "jose";
 
 import type { UserData } from "domain/configuration/user_data.ts";
-import { type AntboxError, BadRequestError, UnauthorizedError } from "shared/antbox_error.ts";
+import {
+	type AntboxError,
+	BadRequestError,
+	ServiceUnavailableError,
+	UnauthorizedError,
+} from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import { Logger } from "shared/logger.ts";
 import { tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
+import { isJwksUnavailableError } from "./jwks_errors.ts";
 import { UsersService } from "./users_service.ts";
 
 export interface ExternalLoginResult {
@@ -134,6 +140,15 @@ export class ExternalLoginService {
 
 		const verification = await verifyToken(this.#jwks, token);
 		if (verification.isLeft()) {
+			if (isJwksUnavailableError(verification.value)) {
+				Logger.warn("External token JWKS unavailable", {
+					issuer: decoded.value.iss,
+					error: verification.value.message,
+				});
+				return left(
+					new ServiceUnavailableError("Authentication service temporarily unavailable"),
+				);
+			}
 			Logger.warn("External token JWT verification failed", {
 				issuer: decoded.value.iss,
 				error: verification.value.message,

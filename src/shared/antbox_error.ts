@@ -47,3 +47,14 @@ export class NotFoundError extends AntboxError {
 		super(NotFoundError.ERROR_CODE, message);
 	}
 }
+
+export class ServiceUnavailableError extends AntboxError {
+	static ERROR_CODE = "ServiceUnavailableError";
+
+	constructor(message?: string) {
+		super(
+			ServiceUnavailableError.ERROR_CODE,
+			message ?? "Service temporarily unavailable",
+		);
+	}
+}

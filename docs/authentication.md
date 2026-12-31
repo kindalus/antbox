@@ -116,16 +116,23 @@ For non-root users, Antbox supports an external identity resolution flow.
   login.
 - Phone login requires exactly one matching local user; ambiguous phone numbers are rejected.
 
-`POST /v2/challenge`
+`POST /v2/challenge` and `POST /v2/login` share the same error status codes (`403` and `404` are
+returned only after the token signature and claims are verified):
 
-- returns `204` for a valid token with a matching active local user
-- returns `404` when the selected identity has no local user
-- returns `401` for invalid tokens, inactive users, builtin identities, or ambiguous phone matches
-- returns `400` when a verified token has no email or phone identity
+- `204` (`POST /v2/challenge`) or `200` (`POST /v2/login`) for a valid token with a matching active
+  local user
+- `400` when a verified token has no email or phone identity
+- `401` when `Authorization` is missing, the token fails signature or claim validation (`exp`,
+  `iss`, `aud`, `tenant`, `token_use`), or a phone lookup matches multiple users
+- `403` when the matching local user is inactive or is a builtin identity (including `root`)
+- `404` when the selected identity has no local user
+- `503` (with `Retry-After: 5`) when the tenant's JWKS cannot be fetched (timeout, network error,
+  non-200 response, or malformed JWKS)
 
-`POST /v2/login`
+Other REST endpoints using the authentication middleware continue falling back to anonymous access
+when external token verification fails.
 
-- returns:
+`POST /v2/login` returns on `200`:
 
 ```json
 {

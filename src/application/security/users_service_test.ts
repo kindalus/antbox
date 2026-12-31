@@ -318,20 +318,22 @@ describe("UsersService", () => {
 			for (const lookup of [{ email: "disabled@example.com" }, { phone: "+1234567890" }]) {
 				const result = await service.findUserForAuthentication(lookup);
 				expect(result.isLeft()).toBe(true);
-				if (result.isLeft()) expect(result.value.errorCode).toBe("UnauthorizedError");
+				if (result.isLeft()) expect(result.value.errorCode).toBe("ForbiddenError");
 			}
 		});
 
 		it("rejects external authentication as builtin system users", async () => {
-			const repo = new InMemoryConfigurationRepository();
-			const service = new UsersService(repo);
 			for (const user of BUILTIN_USERS) {
+				const repo = new InMemoryConfigurationRepository();
+				const service = new UsersService(repo);
 				// Even a pre-existing configuration record must not shadow a system identity.
 				await repo.save("users", { ...user, phone: "+1234567890" });
 				const result = await service.findUserForAuthentication({ email: user.email });
 				expect(result.isLeft()).toBe(true);
+				if (result.isLeft()) expect(result.value.errorCode).toBe("ForbiddenError");
 				const phoneResult = await service.findUserForAuthentication({ phone: "+1234567890" });
 				expect(phoneResult.isLeft()).toBe(true);
+				if (phoneResult.isLeft()) expect(phoneResult.value.errorCode).toBe("ForbiddenError");
 			}
 		});
 
@@ -347,6 +349,7 @@ describe("UsersService", () => {
 			}
 			const result = await service.findUserForAuthentication({ phone: "+1234567890" });
 			expect(result.isLeft()).toBe(true);
+			if (result.isLeft()) expect(result.value.errorCode).toBe("UnauthorizedError");
 		});
 
 		it("finds a user by email", async () => {

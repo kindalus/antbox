@@ -1973,14 +1973,43 @@ paths:
             - login
          summary: External user challenge
          operationId: challengeExternalUser
-         description: Validates an external bearer JWT against the tenant JWKS and resolves an active local user from its email or phone claims. Tokens require exp. Invalid tokens, inactive or builtin users, and ambiguous phone matches return 401; missing identity claims return 400.
+         description: Validates an external bearer JWT against the tenant JWKS and resolves an active local user from its email or phone claims. Tokens require exp. Missing/invalid tokens and ambiguous phone matches return 401; inactive or builtin users return 403; nonexistent users return 404; missing identity claims return 400; JWKS retrieval failures return 503 with Retry-After.
          security:
             - bearerAuth: []
          responses:
             "204":
                description: Valid token and matching active local user
+            "400":
+               description: Verified token has no email or phone identity claim
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "401":
+               description: Missing or invalid token, or ambiguous phone match
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "403":
+               description: Local user is inactive or is a builtin system identity (including root)
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
             "404":
                description: No matching local user exists
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "503":
+               description: Tenant JWKS endpoint is temporarily unavailable
+               headers:
+                  Retry-After:
+                     schema:
+                        type: string
+                        example: "5"
                content:
                   application/json:
                      schema:
@@ -2017,6 +2046,41 @@ paths:
                               type: array
                               items:
                                  type: string
+            "400":
+               description: Verified token has no email or phone identity claim
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "401":
+               description: Missing or invalid token, or ambiguous phone match
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "403":
+               description: Local user is inactive or is a builtin system identity (including root)
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "404":
+               description: No matching local user exists
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
+            "503":
+               description: Tenant JWKS endpoint is temporarily unavailable
+               headers:
+                  Retry-After:
+                     schema:
+                        type: string
+                        example: "5"
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/AntboxError"
             default:
                $ref: "#/components/responses/Error"
    "/login/logout":

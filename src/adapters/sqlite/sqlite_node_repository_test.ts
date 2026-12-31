@@ -48,9 +48,32 @@ describe("SqliteNodeRepository embedding status migration", () => {
 					expect(statuses["without-vector"].status).toBeNull();
 					const counts = (await repo.countEmbeddingStatuses()).right;
 					expect(counts).toEqual({ indexed: 1, failed: 0, skipped: 0, pending: 1 });
+
+					// Migrated legacy vector is searchable in node_embeddings with pageIndex 0
+					const found = await repo.vectorSearch([1, 0], 5);
+					expect(found.isRight()).toBe(true);
+					if (found.isRight()) {
+						expect(found.value.nodes.map((n) => n.node.uuid)).toEqual(["with-vector"]);
+						expect(found.value.nodes[0].pageIndex).toBe(0);
+					}
 				} finally {
 					repo.close();
 				}
+			}
+
+			// Verify legacy nodes.embedding column was cleared and node_embeddings holds the migrated row
+			const check = new DatabaseSync(join(dir, "nodes.db"));
+			try {
+				const legacyCount = check.prepare(
+					"SELECT count(*) AS n FROM nodes WHERE embedding IS NOT NULL",
+				).get() as { n: number };
+				expect(legacyCount.n).toBe(0);
+				const childCount = check.prepare(
+					"SELECT count(*) AS n FROM node_embeddings WHERE node_uuid = 'with-vector' AND page_index = 0",
+				).get() as { n: number };
+				expect(childCount.n).toBe(1);
+			} finally {
+				check.close();
 			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

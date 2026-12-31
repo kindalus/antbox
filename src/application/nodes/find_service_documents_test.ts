@@ -141,7 +141,7 @@ async function buildFixture(makeRepository: () => Fixture["repository"]): Promis
 			markdown: `---\ntitle: ${title}\nowner: root\n---\n\n${body}`,
 			searchBody: body,
 		});
-		await repository.upsertEmbedding(uuid, vectorWithScore(score));
+		await repository.upsertEmbeddings(uuid, [vectorWithScore(score)]);
 	};
 
 	await folder("invoices", "Invoices", true);

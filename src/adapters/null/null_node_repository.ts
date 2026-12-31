@@ -96,7 +96,7 @@ export class NullNodeRepository implements NodeRepository {
 		return false;
 	}
 
-	upsertEmbedding(_uuid: string, _embedding: Embedding): Promise<Either<AntboxError, void>> {
+	upsertEmbeddings(_uuid: string, _embeddings: Embedding[]): Promise<Either<AntboxError, void>> {
 		return Promise.resolve(right(undefined));
 	}
 

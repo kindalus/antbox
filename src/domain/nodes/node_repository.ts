@@ -18,6 +18,7 @@ export interface VectorSearchResult {
 		node: NodeLike;
 		score: number;
 		content: string;
+		pageIndex?: number;
 	}>;
 }
 
@@ -131,10 +132,10 @@ export interface NodeRepository {
 	supportsEmbeddings(): boolean;
 
 	/**
-	 * Store or update a vector embedding for a node and mark it "indexed". The markdown it was
-	 * computed from is stored separately with saveContent.
+	 * Store or replace all page/chunk vector embeddings for a node and mark it "indexed".
+	 * The markdown they were computed from is stored separately with saveContent.
 	 */
-	upsertEmbedding(uuid: string, embedding: Embedding): Promise<Either<AntboxError, void>>;
+	upsertEmbeddings(uuid: string, embeddings: Embedding[]): Promise<Either<AntboxError, void>>;
 
 	/**
 	 * Search for similar nodes using vector similarity
@@ -152,7 +153,7 @@ export interface NodeRepository {
 	deleteEmbedding(uuid: string): Promise<Either<AntboxError, void>>;
 
 	/**
-	 * Record an indexing outcome other than "indexed", which upsertEmbedding sets.
+	 * Record an indexing outcome other than "indexed", which upsertEmbeddings sets.
 	 * "failed" keeps any stored vector; "skipped" removes the vector. Both keep the stored content,
 	 * so the node stays searchable by its metadata.
 	 * update() and touch() never change the status.

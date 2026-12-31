@@ -112,9 +112,9 @@ describe("NodeServiceProxy", () => {
 		await repository.saveContent("visible-document", {
 			markdown: "DU - Nota de Valor - Secção Geral",
 		});
-		await repository.upsertEmbedding("visible-document", [1, 0]);
+		await repository.upsertEmbeddings("visible-document", [[1, 0]]);
 		await repository.saveContent("hidden-document", { markdown: "Private document body" });
-		await repository.upsertEmbedding("hidden-document", [0, 1]);
+		await repository.upsertEmbeddings("hidden-document", [[0, 1]]);
 		const ctx: AuthenticationContext = {
 			mode: "Action",
 			tenant: "test",

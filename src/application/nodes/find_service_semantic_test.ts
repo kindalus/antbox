@@ -92,7 +92,7 @@ async function build(threshold: number) {
 		});
 		expect(result.isRight()).toBe(true);
 		await repository.saveContent(uuid, { markdown: `content of ${uuid}` });
-		await repository.upsertEmbedding(uuid, vectorWithScore(score));
+		await repository.upsertEmbeddings(uuid, [vectorWithScore(score)]);
 	};
 
 	return { service, repository, events, folder, doc };

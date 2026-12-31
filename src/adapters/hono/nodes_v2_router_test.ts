@@ -209,10 +209,10 @@ describe("nodes v2 content-md over a real HTTP server", () => {
 			})).isRight(),
 		).toBe(true);
 		await repository.saveContent("subfolder", { markdown: `${frontmatter}\n\nCorpo de pasta` });
-		await repository.upsertEmbedding("subfolder", [1]);
+		await repository.upsertEmbeddings("subfolder", [[1]]);
 		if (options.contentMd !== undefined) {
 			await repository.saveContent("file", { markdown: options.contentMd });
-			await repository.upsertEmbedding("file", [1]);
+			await repository.upsertEmbeddings("file", [[1]]);
 		}
 		const reads = { storage: 0, content: 0 };
 		const readFile = storage.read.bind(storage);

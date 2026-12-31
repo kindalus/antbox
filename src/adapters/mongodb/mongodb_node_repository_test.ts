@@ -57,9 +57,9 @@ const mongodbUrl = process.env.ANTBOX_TEST_MONGODB_URL;
 			]);
 
 			await repository.saveContent(original.uuid, { markdown: "legacy content" });
-			await repository.upsertEmbedding(original.uuid, [1, 0]);
+			await repository.upsertEmbeddings(original.uuid, [[1, 0]]);
 			await repository.saveContent(other.uuid, { markdown: "other content" });
-			await repository.upsertEmbedding(other.uuid, [0, 1]);
+			await repository.upsertEmbeddings(other.uuid, [[0, 1]]);
 			expect((await repository.touch(original.uuid)).isRight()).toBe(true);
 			expect((await database.collection("nodes").findOne({ uuid: original.uuid }))?._id)
 				.toEqual(new ObjectId("313233340000000000000000"));

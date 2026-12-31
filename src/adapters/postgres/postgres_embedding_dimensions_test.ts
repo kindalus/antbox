@@ -64,10 +64,11 @@ const fileNode = (uuid: string) =>
 		const embedded = await new DeterministicEmbeddingsProvider().embed(["some text"]);
 		const [vector] = embedded.right.embeddings;
 
-		expect((await repository.upsertEmbedding(node.uuid, vector)).isRight()).toBe(true);
+		expect((await repository.upsertEmbeddings(node.uuid, [vector])).isRight()).toBe(true);
 
 		const found = await repository.vectorSearch(vector, 1);
 		expect(found.right.nodes[0].node.uuid).toBe(node.uuid);
+		expect(found.right.nodes[0].pageIndex).toBe(0);
 	});
 
 	it("resizes a column created with another dimension and keeps the nodes", async () => {
@@ -95,10 +96,37 @@ const fileNode = (uuid: string) =>
 		expect(stale).toBe(0);
 
 		const vector = unit(EMBEDDING_DIMENSIONS);
-		expect((await repository.upsertEmbedding(node.uuid, vector)).isRight()).toBe(
+		expect((await repository.upsertEmbeddings(node.uuid, [vector])).isRight()).toBe(
 			true,
 		);
 		expect((await repository.vectorSearch(vector, 1)).right.nodes).toHaveLength(1);
+	});
+
+	it("migrates legacy nodes.embedding rows of current dimension into node_embeddings idempotently", async () => {
+		const { schema, url } = await scopedUrl();
+		const nodes = admin(`${schema}.nodes`);
+		await admin`CREATE TABLE ${nodes} (
+			uuid TEXT PRIMARY KEY, fid TEXT NOT NULL, title TEXT, parent TEXT, mimetype TEXT,
+			body JSONB NOT NULL, embedding vector(${EMBEDDING_DIMENSIONS}), embedding_content_md TEXT
+		)`;
+		const node = fileNode("migrated_node");
+		const vector = unit(EMBEDDING_DIMENSIONS);
+		await admin`INSERT INTO ${nodes} (uuid, fid, title, mimetype, body, embedding, embedding_content_md)
+			VALUES (${node.uuid}, ${node.fid}, ${node.title}, ${node.mimetype},
+				${admin.json(node.metadata as never)}, ${`[${
+			vector.join(",")
+		}]`}::vector, 'Legacy body')`;
+
+		for (let run = 0; run < 2; run++) {
+			const repository = await open(url);
+			const found = await repository.vectorSearch(vector, 1);
+			expect(found.right.nodes).toHaveLength(1);
+			expect(found.right.nodes[0].node.uuid).toBe(node.uuid);
+			expect(found.right.nodes[0].pageIndex).toBe(0);
+			const [{ legacy }] = await admin`SELECT count(*)::int AS legacy FROM ${nodes}
+				WHERE embedding IS NOT NULL`;
+			expect(legacy).toBe(0);
+		}
 	});
 
 	it("keeps vectors of the right size when initialized again", async () => {
@@ -108,14 +136,14 @@ const fileNode = (uuid: string) =>
 		const vector = unit(EMBEDDING_DIMENSIONS);
 		await repository.add(node);
 		await repository.saveContent(node.uuid, { markdown: "Body" });
-		await repository.upsertEmbedding(node.uuid, vector);
+		await repository.upsertEmbeddings(node.uuid, [vector]);
 
 		const again = await open(url);
 
 		expect((await again.vectorSearch(vector, 1)).right.nodes).toHaveLength(1);
 	});
 
-	it("restores the vector index after resizing", async () => {
+	it("restores the HNSW vector index on node_embeddings after resizing", async () => {
 		const { schema, url } = await scopedUrl();
 		await admin`CREATE TABLE ${admin(`${schema}.nodes`)} (
 			uuid TEXT PRIMARY KEY, fid TEXT NOT NULL, title TEXT, parent TEXT, mimetype TEXT,
@@ -127,7 +155,7 @@ const fileNode = (uuid: string) =>
 		await open(url);
 
 		const [index] = await admin`SELECT indexdef FROM pg_indexes
-			WHERE schemaname = ${schema} AND indexname = 'idx_nodes_embedding'`;
+			WHERE schemaname = ${schema} AND indexname = 'idx_node_embeddings_embedding'`;
 		expect(index.indexdef).toContain("hnsw");
 	});
 });

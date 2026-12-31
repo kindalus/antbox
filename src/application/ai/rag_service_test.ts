@@ -294,7 +294,7 @@ describe("RAGService", () => {
 			const node = makeFileNode("image-file", "image/jpeg", 1000);
 			await t.repository.add(node);
 			await t.repository.saveContent("image-file", { markdown: "old" });
-			await t.repository.upsertEmbedding("image-file", new Array(128).fill(0.1));
+			await t.repository.upsertEmbeddings("image-file", [new Array(128).fill(0.1)]);
 
 			await t.created(node);
 			await t.service.idle();
@@ -306,6 +306,62 @@ describe("RAGService", () => {
 			expect(await t.hasVector("image-file")).toBe(false);
 			expect((await t.status("image-file")).status).toBe("skipped");
 			expect(t.bus.published.some((e) => e instanceof EmbeddingCreatedEvent)).toBe(false);
+		});
+
+		it("indexes csv, xlsx, json, yaml, and xml files and embeds multi-page markdown in batch", async () => {
+			const ocr = new ScriptedOCRProvider();
+			const embeddings = new ScriptedEmbeddingsProvider();
+			const t = setup({ ocr, embeddings });
+			for (
+				const [uuid, mimetype] of [
+					["csv-file", "text/csv"],
+					["xlsx-file", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+					["json-file", "application/json"],
+					["yaml-file", "application/yaml"],
+					["xml-file", "application/xml"],
+				]
+			) {
+				const node = makeFileNode(uuid, mimetype, 10);
+				await t.repository.add(node);
+				t.nodeService.setFile(uuid, "sample", mimetype);
+				await t.created(node);
+			}
+			await t.service.idle();
+			for (const uuid of ["csv-file", "xlsx-file", "json-file", "yaml-file", "xml-file"]) {
+				expect((await t.status(uuid)).status).toBe("indexed");
+			}
+
+			// Multi-page OCR output -> single batch embed with 3 page texts, page markers kept in markdown and stripped from searchBody
+			const pagedOcr = new ScriptedOCRProvider([
+				right({
+					text:
+						"Alpha page one\n\n<!-- page: 2 -->\n\nBeta page two\n\n<!-- page: 3 -->\n\nGamma page three",
+				}),
+			]);
+			const batchEmbeddings = new ScriptedEmbeddingsProvider();
+			const t2 = setup({ ocr: pagedOcr, embeddings: batchEmbeddings });
+			let capturedSearchBody: string | undefined;
+			const origSaveContent = t2.repository.saveContent.bind(t2.repository);
+			t2.repository.saveContent = (uuid, content) => {
+				capturedSearchBody = content.searchBody;
+				return origSaveContent(uuid, content);
+			};
+
+			const pdf = makeFileNode("multi-page-pdf", "application/pdf", 100);
+			await t2.repository.add(pdf);
+			t2.nodeService.setFile("multi-page-pdf", "pdf", "application/pdf");
+			await t2.created(pdf);
+			await t2.service.idle();
+
+			expect(batchEmbeddings.calls).toBe(1);
+			expect(batchEmbeddings.texts).toHaveLength(3);
+			expect(batchEmbeddings.texts[0]).toContain("Alpha page one");
+			expect(batchEmbeddings.texts[1]).toContain("Beta page two");
+			expect(batchEmbeddings.texts[2]).toContain("Gamma page three");
+			expect(batchEmbeddings.texts[2]).toContain("uuid: multi-page-pdf");
+			expect(await t2.content("multi-page-pdf")).toContain("<!-- page: 2 -->");
+			expect(capturedSearchBody).not.toContain("<!-- page:");
+			expect(capturedSearchBody).toContain("Beta page two");
 		});
 
 		it("indexes csv and xlsx files", async () => {
@@ -390,7 +446,7 @@ describe("RAGService", () => {
 			await t.repository.saveContent("metadata-update", {
 				markdown: "---\nuuid: metadata-update\ndescription: Old\n---\n\nStored content",
 			});
-			await t.repository.upsertEmbedding("metadata-update", new Array(128).fill(0));
+			await t.repository.upsertEmbeddings("metadata-update", [new Array(128).fill(0)]);
 			expect(node.update({ description: "New description" }).isRight()).toBe(true);
 			await t.repository.update(node);
 
@@ -412,7 +468,7 @@ describe("RAGService", () => {
 			await t.repository.saveContent("content-update", {
 				markdown: "---\nuuid: content-update\n---\n\nOld content",
 			});
-			await t.repository.upsertEmbedding("content-update", new Array(128).fill(0));
+			await t.repository.upsertEmbeddings("content-update", [new Array(128).fill(0)]);
 			t.nodeService.setFile("content-update", "New content", "text/plain");
 
 			await t.updated("content-update", "text/plain", { size: 60 });
@@ -429,7 +485,7 @@ describe("RAGService", () => {
 			const node = makeFileNode("type-change", "text/plain", 60);
 			await t.repository.add(node);
 			await t.repository.saveContent("type-change", { markdown: "old" });
-			await t.repository.upsertEmbedding("type-change", new Array(128).fill(0));
+			await t.repository.upsertEmbeddings("type-change", [new Array(128).fill(0)]);
 			await t.repository.update(makeFileNode("type-change", "application/zip", 60));
 
 			await t.updated("type-change", "application/zip", { mimetype: "application/zip" });
@@ -447,7 +503,7 @@ describe("RAGService", () => {
 			await t.repository.saveContent("failed-export", {
 				markdown: "---\nuuid: failed-export\n---\n\nPreviously extracted content",
 			});
-			await t.repository.upsertEmbedding("failed-export", new Array(128).fill(0));
+			await t.repository.upsertEmbeddings("failed-export", [new Array(128).fill(0)]);
 
 			await t.updated("failed-export", "text/plain", { size: 60 });
 			await t.service.idle();
@@ -500,7 +556,7 @@ describe("RAGService", () => {
 			await t.repository.saveContent("failed-ocr", {
 				markdown: "---\nuuid: failed-ocr\n---\n\nPreviously OCRed content",
 			});
-			await t.repository.upsertEmbedding("failed-ocr", new Array(128).fill(0));
+			await t.repository.upsertEmbeddings("failed-ocr", [new Array(128).fill(0)]);
 			t.nodeService.setFile("failed-ocr", "unreadable", "application/pdf");
 
 			await t.updated("failed-ocr", "application/pdf", { size: 60 });
@@ -694,14 +750,14 @@ describe("RAGService", () => {
 			const vector = new Array(128).fill(0.1);
 
 			await t.repository.add(makeFolderNode("indexed"));
-			await t.repository.upsertEmbedding("indexed", vector);
+			await t.repository.upsertEmbeddings("indexed", [vector]);
 			await t.repository.add(makeFolderNode("pending"));
 			await t.repository.add(makeFileNode("failed", "application/pdf", 10));
 			t.nodeService.setFile("failed", "pdf", "application/pdf");
-			await t.repository.upsertEmbedding("failed", vector);
+			await t.repository.upsertEmbeddings("failed", [vector]);
 			await t.repository.setEmbeddingStatus("failed", "failed", "ocr: timeout");
 			await t.repository.add(makeFileNode("photo", "image/jpeg", 10));
-			await t.repository.upsertEmbedding("photo", vector);
+			await t.repository.upsertEmbeddings("photo", [vector]);
 
 			return { t, embeddings, ocr };
 		}

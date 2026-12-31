@@ -17,7 +17,7 @@ it("in-memory repository treats inherited object names as ordinary UUIDs", async
 		expect((await repository.add(node)).isRight()).toBe(true);
 		expect((await repository.getById(uuid)).right.uuid).toBe(uuid);
 		await repository.saveContent(uuid, { markdown: "document content" });
-		await repository.upsertEmbedding(uuid, [1, 0]);
+		await repository.upsertEmbeddings(uuid, [[1, 0]]);
 		expect((await repository.getContents([uuid])).right[uuid]).toBe("document content");
 		expect(repository.data[uuid].uuid).toBe(uuid);
 		expect((await repository.delete(uuid)).isRight()).toBe(true);
@@ -37,7 +37,7 @@ it("duplicate additions preserve the node and its embedding", async () => {
 	const replacement = FileNode.create({ ...original.metadata, title: "Replacement" }).right;
 	await repository.add(original);
 	await repository.saveContent(original.uuid, { markdown: "original content" });
-	await repository.upsertEmbedding(original.uuid, [1, 0]);
+	await repository.upsertEmbeddings(original.uuid, [[1, 0]]);
 	expect((await repository.add(replacement)).isLeft()).toBe(true);
 	expect((await repository.getById(original.uuid)).right.title).toBe("Original");
 	expect((await repository.getContents([original.uuid])).right[original.uuid]).toBe(
@@ -57,7 +57,7 @@ it("touch replaces only the stored timestamp and preserves embeddings", async ()
 	}).right;
 	await repository.add(original);
 	await repository.saveContent(original.uuid, { markdown: "current embedding" });
-	await repository.upsertEmbedding(original.uuid, [1, 0]);
+	await repository.upsertEmbeddings(original.uuid, [[1, 0]]);
 	expect((await repository.touch(original.uuid)).isRight()).toBe(true);
 	const stored = (await repository.getById(original.uuid)).right;
 	expect(stored.modifiedTime).not.toBe(original.modifiedTime);
@@ -113,7 +113,7 @@ it("in-memory reads return independent nested metadata and domain objects", asyn
 	const node = snapshotNode();
 	await repository.add(node);
 	await repository.saveContent(node.uuid, { markdown: "original content" });
-	await repository.upsertEmbedding(node.uuid, [1, 0]);
+	await repository.upsertEmbeddings(node.uuid, [[1, 0]]);
 	const reads: Array<() => Promise<NodeLike> | NodeLike> = [
 		async () => (await repository.getById(node.uuid)).right,
 		async () => (await repository.getByFid(node.fid)).right,
@@ -135,7 +135,7 @@ it("in-memory writes reject unsnapshotable nodes without changing stored state",
 	const original = snapshotNode();
 	await repository.add(original);
 	await repository.saveContent(original.uuid, { markdown: "original content" });
-	await repository.upsertEmbedding(original.uuid, [1, 0]);
+	await repository.upsertEmbeddings(original.uuid, [[1, 0]]);
 	for (const uuid of [original.uuid, "new_node"]) {
 		const invalid = snapshotNode(uuid);
 		invalid.properties["custom:callback"] = () => undefined;
@@ -163,14 +163,15 @@ it("in-memory embeddings copy input arrays and reject failed copies atomically",
 	await repository.add(node);
 	const embedding = [1, 0];
 	await repository.saveContent(node.uuid, { markdown: "original content" });
-	await repository.upsertEmbedding(node.uuid, embedding);
+	await repository.upsertEmbeddings(node.uuid, [embedding]);
 	embedding[0] = 0;
 	embedding[1] = 1;
-	const invalid = [() => undefined] as unknown as number[];
-	expect((await repository.upsertEmbedding(node.uuid, invalid)).isLeft()).toBe(
+	const invalid = [[() => undefined]] as unknown as number[][];
+	expect((await repository.upsertEmbeddings(node.uuid, invalid)).isLeft()).toBe(
 		true,
 	);
 	const result = (await repository.vectorSearch([1, 0], 1)).right.nodes[0];
 	expect(result.score).toBe(1);
 	expect(result.content).toBe("original content");
+	expect(result.pageIndex).toBe(0);
 });

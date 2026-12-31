@@ -26,7 +26,9 @@ import { fulltextTerms, isFulltextFilter } from "domain/nodes/fulltext.ts";
 
 type NodeDbModel = NodeMetadata & {
 	_id: string | ObjectId;
+	/** Legacy single-vector field; migrated into `embeddings`. */
 	embedding?: Embedding;
+	embeddings?: Embedding[];
 	/** The node's markdown; the name predates full-text search. */
 	embeddingContentMd?: string;
 	searchMeta?: string;
@@ -68,7 +70,19 @@ export default async function buildMongodbNodeRepository(
 			language_override: "_ftsLanguage",
 		});
 		await collection.updateMany(
-			{ embedding: { $exists: true }, embeddingStatus: { $exists: false } },
+			{ embedding: { $exists: true }, embeddings: { $exists: false } },
+			[
+				{
+					$set: {
+						embeddings: ["$embedding"],
+						embeddingStatus: { $ifNull: ["$embeddingStatus", "indexed"] },
+					},
+				},
+				{ $unset: "embedding" },
+			],
+		);
+		await collection.updateMany(
+			{ embeddings: { $exists: true }, embeddingStatus: { $exists: false } },
 			{ $set: { embeddingStatus: "indexed" } },
 		);
 		return right(new MongodbNodeRepository(client, dbname));
@@ -271,6 +285,7 @@ export class MongodbNodeRepository implements NodeRepository {
 				{
 					projection: {
 						embedding: 0,
+						embeddings: 0,
 						embeddingContentMd: 0,
 						searchBody: 0,
 						searchMeta: 0,
@@ -310,17 +325,20 @@ export class MongodbNodeRepository implements NodeRepository {
 		}
 	}
 
-	async upsertEmbedding(uuid: string, embedding: Embedding): Promise<Either<AntboxError, void>> {
+	async upsertEmbeddings(
+		uuid: string,
+		embeddings: Embedding[],
+	): Promise<Either<AntboxError, void>> {
 		try {
 			await this.#collection.updateOne(
 				{ uuid },
 				{
 					$set: {
-						embedding,
+						embeddings,
 						embeddingStatus: "indexed",
 						embeddingStatusAt: new Date().toISOString(),
 					},
-					$unset: { embeddingError: "" },
+					$unset: { embedding: "", embeddingError: "" },
 				},
 			);
 			return right(undefined);
@@ -339,26 +357,46 @@ export class MongodbNodeRepository implements NodeRepository {
 			// for the topK documents.
 			const docs = await this.#collection
 				.find(
-					{ $and: [{ embedding: { $exists: true } }, buildMongoQuery(options.filters ?? [])] },
+					{
+						$and: [
+							{ $or: [{ embeddings: { $exists: true } }, { embedding: { $exists: true } }] },
+							buildMongoQuery(options.filters ?? []),
+						],
+					},
 					{ projection: { embeddingContentMd: 0, searchMeta: 0, searchBody: 0 } },
 				)
 				.toArray();
 
-			const scored = docs
-				.map((doc) => doc as unknown as NodeDbModel)
-				.filter((doc) => doc.embedding)
-				.map((doc) => ({ doc, score: this.#cosineSimilarity(queryVector, doc.embedding!) }))
-				.sort((a, b) => b.score - a.score)
-				.slice(0, topK);
+			const scored: Array<{ doc: NodeDbModel; score: number; pageIndex: number }> = [];
+			for (const rawDoc of docs) {
+				const doc = rawDoc as unknown as NodeDbModel;
+				const vectors = doc.embeddings ?? (doc.embedding ? [doc.embedding] : []);
+				if (vectors.length === 0) continue;
 
-			const contents = await this.getContents(scored.map(({ doc }) => doc.uuid));
+				let bestScore = -Infinity;
+				let bestPageIndex = 0;
+				for (let pageIndex = 0; pageIndex < vectors.length; pageIndex++) {
+					const score = this.#cosineSimilarity(queryVector, vectors[pageIndex]);
+					if (score > bestScore) {
+						bestScore = score;
+						bestPageIndex = pageIndex;
+					}
+				}
+				scored.push({ doc, score: bestScore, pageIndex: bestPageIndex });
+			}
+
+			scored.sort((a, b) => b.score - a.score);
+			const top = scored.slice(0, topK);
+
+			const contents = await this.getContents(top.map(({ doc }) => doc.uuid));
 			if (contents.isLeft()) return left(contents.value);
 
 			return right({
-				nodes: scored.map(({ doc, score }) => ({
+				nodes: top.map(({ doc, score, pageIndex }) => ({
 					node: this.#toNodeLike(doc),
 					score,
 					content: contents.value[doc.uuid] ?? "",
+					pageIndex,
 				})),
 			});
 		} catch (err) {
@@ -400,6 +438,7 @@ export class MongodbNodeRepository implements NodeRepository {
 				{
 					$unset: {
 						embedding: "",
+						embeddings: "",
 						embeddingStatus: "",
 						embeddingError: "",
 						embeddingStatusAt: "",
@@ -422,7 +461,7 @@ export class MongodbNodeRepository implements NodeRepository {
 			const result = status === "skipped"
 				? await this.#collection.updateOne({ uuid }, {
 					$set: { embeddingStatus: "skipped", embeddingStatusAt: at },
-					$unset: { embedding: "", embeddingError: "" },
+					$unset: { embedding: "", embeddings: "", embeddingError: "" },
 				})
 				: await this.#collection.updateOne({ uuid }, {
 					$set: {

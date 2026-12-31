@@ -373,7 +373,7 @@ describe("touch", () => {
 			true,
 		);
 		if (repo.supportsEmbeddings()) {
-			expect((await repo.upsertEmbedding(uuid, embedding)).isRight()).toBe(true);
+			expect((await repo.upsertEmbeddings(uuid, [embedding])).isRight()).toBe(true);
 		}
 
 		expect((await repo.touch(uuid)).isRight()).toBe(true);
@@ -419,7 +419,7 @@ describe("setPropertiesExtraction", () => {
 		);
 		expect((await repo.saveContent(uuid, { markdown: "Retained content" })).isRight()).toBe(true);
 		if (repo.supportsEmbeddings()) {
-			expect((await repo.upsertEmbedding(uuid, embedding)).isRight()).toBe(true);
+			expect((await repo.upsertEmbeddings(uuid, [embedding])).isRight()).toBe(true);
 		}
 
 		const summary = {
@@ -481,7 +481,7 @@ function unitVector(angle: number): number[] {
 
 async function embed(uuid: string, vector: number[], markdown: string): Promise<void> {
 	expect((await repo.saveContent(uuid, { markdown })).isRight()).toBe(true);
-	expect((await repo.upsertEmbedding(uuid, vector)).isRight()).toBe(true);
+	expect((await repo.upsertEmbeddings(uuid, [vector])).isRight()).toBe(true);
 }
 
 async function addFolder(uuid: string, aspects: string[]): Promise<void> {
@@ -545,6 +545,59 @@ describe("vectorSearch with filters", () => {
 	});
 });
 
+describe("paged embeddings", () => {
+	const axis = (dim: number): number[] =>
+		Array.from({ length: EMBEDDING_DIMENSIONS }, (_, i) => (i === dim ? 1 : 0));
+
+	test("matches on page > 0, deduplicates per node in topK, replaces reduced pages, and removes on delete/deleteEmbedding", async () => {
+		if (!repo.supportsEmbeddings()) return;
+
+		await addFolder("paged-doc", ["paged-group"]);
+		await addFolder("paged-peer", ["paged-group"]);
+		await repo.saveContent("paged-doc", { markdown: "Page 0\n\n<!-- page: 2 -->\n\nPage 1" });
+		await repo.saveContent("paged-peer", { markdown: "Peer content" });
+
+		// 3 pages on distinct orthogonal axes (dims 10, 11, 12); peer on dim 13
+		expect(
+			(await repo.upsertEmbeddings("paged-doc", [axis(10), axis(11), axis(12)])).isRight(),
+		).toBe(true);
+		expect((await repo.upsertEmbeddings("paged-peer", [axis(13)])).isRight()).toBe(true);
+
+		// Query matching pageIndex 2 specifically
+		const hitPage2 = await repo.vectorSearch(axis(12), 2, {
+			filters: [[["aspects", "contains", "paged-group"]]],
+		});
+		expect(hitPage2.right.nodes).toHaveLength(2);
+		expect(hitPage2.right.nodes[0].node.uuid).toBe("paged-doc");
+		expect(hitPage2.right.nodes[0].score).toBeCloseTo(1);
+		expect(hitPage2.right.nodes[0].pageIndex).toBe(2);
+		// Deduplicated: paged-doc appears once, peer fills the second slot of topK=2
+		expect(hitPage2.right.nodes[1].node.uuid).toBe("paged-peer");
+
+		// Shrink from 3 pages to 1 page (axis 10 only): old page 2 (axis 12) must be removed
+		expect((await repo.upsertEmbeddings("paged-doc", [axis(10)])).isRight()).toBe(true);
+		const afterShrink = await repo.vectorSearch(axis(12), 2, {
+			filters: [[["uuid", "==", "paged-doc"]]],
+		});
+		expect(afterShrink.right.nodes[0].score).toBeCloseTo(0);
+		expect(afterShrink.right.nodes[0].pageIndex).toBe(0);
+
+		// deleteEmbedding removes all pages
+		expect((await repo.deleteEmbedding("paged-doc")).isRight()).toBe(true);
+		const afterDeleteEmb = await repo.vectorSearch(axis(10), 2, {
+			filters: [[["uuid", "==", "paged-doc"]]],
+		});
+		expect(afterDeleteEmb.right.nodes).toHaveLength(0);
+
+		// delete(uuid) removes all page embeddings too
+		expect((await repo.delete("paged-peer")).isRight()).toBe(true);
+		const afterDeleteNode = await repo.vectorSearch(axis(13), 2, {
+			filters: [[["uuid", "==", "paged-peer"]]],
+		});
+		expect(afterDeleteNode.right.nodes).toHaveLength(0);
+	});
+});
+
 describe("embedding status", () => {
 	const vector = unitVector(1);
 	const counts = async () => (await repo.countEmbeddingStatuses()).right;
@@ -557,7 +610,7 @@ describe("embedding status", () => {
 		expect((await status("status-indexed")).status).toBeNull();
 		expect((await counts()).pending).toBe(before.pending + 1);
 
-		expect((await repo.upsertEmbedding("status-indexed", vector)).isRight()).toBe(true);
+		expect((await repo.upsertEmbeddings("status-indexed", [vector])).isRight()).toBe(true);
 		const record = await status("status-indexed");
 		expect(record.status).toBe("indexed");
 		expect(record.error).toBeUndefined();

@@ -43,7 +43,7 @@ export default function buildInmemNodeRepository(): Promise<
 
 interface NodeWithEmbedding {
 	node: NodeLike;
-	embedding?: Embedding;
+	embeddings?: Embedding[];
 	markdown?: string;
 	searchMeta?: string;
 	searchBody?: string;
@@ -248,14 +248,14 @@ export class InMemoryNodeRepository implements NodeRepository {
 		return true;
 	}
 
-	upsertEmbedding(uuid: string, embedding: Embedding): Promise<Either<AntboxError, void>> {
+	upsertEmbeddings(uuid: string, embeddings: Embedding[]): Promise<Either<AntboxError, void>> {
 		const entry = this.#data[uuid];
 		if (!entry) {
 			return Promise.resolve(left(new BadRequestError(`Node ${uuid} not found`)));
 		}
 
 		try {
-			entry.embedding = structuredClone(embedding);
+			entry.embeddings = structuredClone(embeddings);
 		} catch (error) {
 			return Promise.resolve(left(new UnknownError((error as Error).message)));
 		}
@@ -274,12 +274,21 @@ export class InMemoryNodeRepository implements NodeRepository {
 		const spec = NodesFilters.nodeSpecificationFrom(options.filters ?? []);
 
 		for (const entry of Object.values(this.#data)) {
-			if (entry.embedding && spec.isSatisfiedBy(entry.node).isRight()) {
-				const score = this.#cosineSimilarity(queryVector, entry.embedding);
+			if (entry.embeddings?.length && spec.isSatisfiedBy(entry.node).isRight()) {
+				let bestScore = -Infinity;
+				let bestPageIndex = 0;
+				for (let pageIndex = 0; pageIndex < entry.embeddings.length; pageIndex++) {
+					const score = this.#cosineSimilarity(queryVector, entry.embeddings[pageIndex]);
+					if (score > bestScore) {
+						bestScore = score;
+						bestPageIndex = pageIndex;
+					}
+				}
 				results.push({
 					node: entry.node,
-					score,
+					score: bestScore,
 					content: entry.markdown ?? "",
+					pageIndex: bestPageIndex,
 				});
 			}
 		}
@@ -296,7 +305,7 @@ export class InMemoryNodeRepository implements NodeRepository {
 	deleteEmbedding(uuid: string): Promise<Either<AntboxError, void>> {
 		const entry = this.#data[uuid];
 		if (entry) {
-			entry.embedding = undefined;
+			entry.embeddings = undefined;
 			entry.status = undefined;
 			entry.statusError = undefined;
 			entry.statusAt = undefined;
@@ -312,7 +321,7 @@ export class InMemoryNodeRepository implements NodeRepository {
 		const entry = this.#data[uuid];
 		if (!entry) return Promise.resolve(left(new NodeNotFoundError(uuid)));
 
-		if (status === "skipped") entry.embedding = undefined;
+		if (status === "skipped") entry.embeddings = undefined;
 		entry.status = status;
 		entry.statusError = status === "failed" ? error : undefined;
 		entry.statusAt = new Date().toISOString();

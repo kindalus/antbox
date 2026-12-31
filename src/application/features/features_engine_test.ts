@@ -382,7 +382,7 @@ describe("FeaturesEngine", () => {
 		await harness.repository.saveContent("agent-file", {
 			markdown: "---\nuuid: agent-file\ntitle: agent.txt\n---\n\nEmbedded node content",
 		});
-		await harness.repository.upsertEmbedding("agent-file", [1]);
+		await harness.repository.upsertEmbeddings("agent-file", [[1]]);
 
 		const result = await harness.engine.runAction<{
 			status: "completed";

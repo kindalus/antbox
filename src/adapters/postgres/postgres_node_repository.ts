@@ -115,17 +115,31 @@ export class PostgresNodeRepository implements NodeRepository {
 				ADD COLUMN IF NOT EXISTS embedding_status_at TEXT
 			`;
 
-			await this.#migrateEmbeddingDimensions();
-			await this.#initializeSearch();
+			await this.#sql.unsafe(`
+				CREATE TABLE IF NOT EXISTS node_embeddings (
+					node_uuid TEXT NOT NULL REFERENCES nodes(uuid) ON DELETE CASCADE,
+					page_index INTEGER NOT NULL,
+					embedding vector(${EMBEDDING_DIMENSIONS}) NOT NULL,
+					PRIMARY KEY (node_uuid, page_index)
+				)
+			`);
 
-			await this.#sql`
-				UPDATE nodes SET embedding_status = 'indexed'
-				WHERE embedding IS NOT NULL AND embedding_status IS NULL
-			`;
+			await this.#migrateEmbeddingDimensionsAndLegacy();
+			await this.#initializeSearch();
 
 			await this.#sql`
 				CREATE INDEX IF NOT EXISTS idx_nodes_embedding_status
 				ON nodes (embedding_status)
+			`;
+
+			await this.#sql`
+				CREATE INDEX IF NOT EXISTS idx_node_embeddings_uuid
+				ON node_embeddings (node_uuid)
+			`;
+
+			await this.#sql`
+				CREATE INDEX IF NOT EXISTS idx_node_embeddings_embedding
+				ON node_embeddings USING hnsw (embedding vector_cosine_ops)
 			`;
 
 			const [extension] = await this.#sql<{ extversion: string }[]>`
@@ -137,11 +151,6 @@ export class PostgresNodeRepository implements NodeRepository {
 			await this.#sql`
 				CREATE INDEX IF NOT EXISTS idx_nodes_body
 				ON nodes USING GIN (body)
-			`;
-
-			await this.#sql`
-				CREATE INDEX IF NOT EXISTS idx_nodes_embedding
-				ON nodes USING hnsw (embedding vector_cosine_ops)
 			`;
 
 			await this.#sql`
@@ -167,16 +176,41 @@ export class PostgresNodeRepository implements NodeRepository {
 	}
 
 	/**
-	 * Resizes an embedding column created with another dimension. Its vectors cannot be compared
-	 * with the ones providers emit now, so they are dropped and their status reset to pending;
-	 * a "missing" reindex embeds them again.
+	 * Resizes embedding columns created with another dimension and idempotently migrates legacy
+	 * single-vector `nodes.embedding` rows into `node_embeddings`.
 	 */
-	async #migrateEmbeddingDimensions(): Promise<void> {
+	async #migrateEmbeddingDimensionsAndLegacy(): Promise<void> {
 		await this.#sql.begin(async (sql) => {
 			await sql.unsafe(
 				"SELECT pg_advisory_xact_lock(hashtext('antbox_nodes_embedding_dimensions'))",
 			);
-			const [column] = await sql.unsafe<{ dimensions: number }[]>(`
+
+			const [childCol] = await sql.unsafe<{ dimensions: number }[]>(`
+				SELECT atttypmod AS dimensions
+				FROM pg_attribute
+				WHERE attrelid = 'node_embeddings'::regclass
+					AND attname = 'embedding'
+					AND atttypid = 'vector'::regtype
+					AND NOT attisdropped
+			`);
+			if (childCol && childCol.dimensions !== EMBEDDING_DIMENSIONS) {
+				const [{ count }] = await sql.unsafe<{ count: string }[]>(
+					"SELECT count(*) FROM node_embeddings",
+				);
+				Logger.warn(
+					`PostgresNodeRepository: resizing node_embeddings from ${childCol.dimensions} to ${EMBEDDING_DIMENSIONS} dimensions, discarding ${count} stored vectors`,
+				);
+				await sql.unsafe("DROP INDEX IF EXISTS idx_node_embeddings_embedding");
+				await sql.unsafe("TRUNCATE TABLE node_embeddings");
+				await sql.unsafe(
+					`ALTER TABLE node_embeddings ALTER COLUMN embedding TYPE vector(${EMBEDDING_DIMENSIONS})`,
+				);
+				await sql.unsafe(
+					"UPDATE nodes SET embedding_status = NULL, embedding_error = NULL, embedding_status_at = NULL WHERE embedding_status IS NOT NULL",
+				);
+			}
+
+			const [legacyCol] = await sql.unsafe<{ dimensions: number }[]>(`
 				SELECT atttypmod AS dimensions
 				FROM pg_attribute
 				WHERE attrelid = 'nodes'::regclass
@@ -184,21 +218,39 @@ export class PostgresNodeRepository implements NodeRepository {
 					AND atttypid = 'vector'::regtype
 					AND NOT attisdropped
 			`);
-			if (!column || column.dimensions === EMBEDDING_DIMENSIONS) return;
+			if (legacyCol) {
+				if (legacyCol.dimensions !== EMBEDDING_DIMENSIONS) {
+					const [{ count }] = await sql.unsafe<{ count: string }[]>(
+						"SELECT count(*) FROM nodes WHERE embedding IS NOT NULL",
+					);
+					Logger.warn(
+						`PostgresNodeRepository: resizing legacy nodes.embedding from ${legacyCol.dimensions} to ${EMBEDDING_DIMENSIONS} dimensions, discarding ${count} stored vectors`,
+					);
+					await sql.unsafe("DROP INDEX IF EXISTS idx_nodes_embedding");
+					await sql.unsafe(
+						`ALTER TABLE nodes ALTER COLUMN embedding TYPE vector(${EMBEDDING_DIMENSIONS}) USING NULL`,
+					);
+					await sql.unsafe(
+						"UPDATE nodes SET embedding_status = NULL, embedding_error = NULL, embedding_status_at = NULL WHERE embedding_status IS NOT NULL AND NOT EXISTS (SELECT 1 FROM node_embeddings ne WHERE ne.node_uuid = nodes.uuid)",
+					);
+				} else {
+					await sql.unsafe(
+						"UPDATE nodes SET embedding_status = 'indexed' WHERE embedding IS NOT NULL AND embedding_status IS NULL",
+					);
+					await sql.unsafe(`
+						INSERT INTO node_embeddings (node_uuid, page_index, embedding)
+						SELECT uuid, 0, embedding FROM nodes WHERE embedding IS NOT NULL
+						ON CONFLICT (node_uuid, page_index) DO NOTHING
+					`);
+					await sql.unsafe("UPDATE nodes SET embedding = NULL WHERE embedding IS NOT NULL");
+				}
+			}
 
-			const [{ count }] = await sql.unsafe<{ count: string }[]>(
-				"SELECT count(*) FROM nodes WHERE embedding IS NOT NULL",
-			);
-			Logger.warn(
-				`PostgresNodeRepository: resizing embeddings from ${column.dimensions} to ${EMBEDDING_DIMENSIONS} dimensions, discarding ${count} stored vectors`,
-			);
-			await sql.unsafe("DROP INDEX IF EXISTS idx_nodes_embedding");
-			await sql.unsafe(
-				`ALTER TABLE nodes ALTER COLUMN embedding TYPE vector(${EMBEDDING_DIMENSIONS}) USING NULL`,
-			);
-			await sql.unsafe(
-				"UPDATE nodes SET embedding_status = NULL, embedding_error = NULL, embedding_status_at = NULL WHERE embedding_status IS NOT NULL",
-			);
+			await sql.unsafe(`
+				UPDATE nodes SET embedding_status = 'indexed'
+				WHERE embedding_status IS NULL
+					AND EXISTS (SELECT 1 FROM node_embeddings ne WHERE ne.node_uuid = nodes.uuid)
+			`);
 		});
 	}
 
@@ -363,18 +415,34 @@ export class PostgresNodeRepository implements NodeRepository {
 		}
 	}
 
-	async upsertEmbedding(uuid: string, embedding: Embedding): Promise<Either<AntboxError, void>> {
+	async upsertEmbeddings(
+		uuid: string,
+		embeddings: Embedding[],
+	): Promise<Either<AntboxError, void>> {
 		try {
-			const vectorStr = `[${embedding.join(",")}]`;
-			await this.#sql`
-				UPDATE nodes
-				SET
-					embedding = ${vectorStr}::vector,
-					embedding_status = 'indexed',
-					embedding_error = NULL,
-					embedding_status_at = ${new Date().toISOString()}
-				WHERE uuid = ${uuid}
-			`;
+			const at = new Date().toISOString();
+			await this.#sql.begin(async (txSql) => {
+				const sql = txSql as unknown as postgres.Sql;
+				const updated = await sql`
+					UPDATE nodes
+					SET
+						embedding = NULL,
+						embedding_status = 'indexed',
+						embedding_error = NULL,
+						embedding_status_at = ${at}
+					WHERE uuid = ${uuid}
+					RETURNING uuid
+				`;
+				if (updated.length === 0) return;
+				await sql`DELETE FROM node_embeddings WHERE node_uuid = ${uuid}`;
+				for (let pageIndex = 0; pageIndex < embeddings.length; pageIndex++) {
+					const vectorStr = `[${embeddings[pageIndex].join(",")}]`;
+					await sql`
+						INSERT INTO node_embeddings (node_uuid, page_index, embedding)
+						VALUES (${uuid}, ${pageIndex}, ${vectorStr}::vector)
+					`;
+				}
+			});
 			return right(undefined);
 		} catch (err) {
 			const error = err as Error;
@@ -393,29 +461,38 @@ export class PostgresNodeRepository implements NodeRepository {
 				? this.#buildFilterQuery(filters)
 				: { whereClause: "TRUE", params: [] as unknown[] };
 			const vectorParam = params.length + 1;
-			const efSearch = Math.min(MAX_EF_SEARCH, Math.max(40, Math.ceil(topK)));
-			const query = (exactScan: boolean) =>
-				this.#sql.begin(async (sql) => {
+			const vectorLiteral = `[${queryVector.join(",")}]`;
+			const candidateLimit = Math.max(topK * 8, topK + 50);
+			const efSearch = Math.min(MAX_EF_SEARCH, Math.max(40, Math.ceil(candidateLimit)));
+
+			type SearchRow = {
+				uuid: string;
+				body: NodeMetadata;
+				score: number;
+				embedding_content_md: string | null;
+				page_index: number;
+			};
+
+			const hnswQuery = async (): Promise<SearchRow[]> => {
+				const rawRows = await this.#sql.begin(async (sql) => {
 					await sql.unsafe(`SET LOCAL hnsw.ef_search = ${efSearch}`);
 					if (this.#iterativeScan) {
 						await sql.unsafe("SET LOCAL hnsw.iterative_scan = strict_order");
 					}
-					if (exactScan) await sql.unsafe("SET LOCAL enable_indexscan = off");
 
-					return await sql.unsafe<{
-						body: NodeMetadata;
-						score: number;
-						embedding_content_md: string | null;
-					}[]>(
+					return await sql.unsafe<SearchRow[]>(
 						`SELECT
-							body,
-							embedding_content_md,
-							1 - (embedding <=> $${vectorParam}::vector) AS score
-						FROM nodes
-						WHERE embedding IS NOT NULL AND ${whereClause}
-						ORDER BY embedding <=> $${vectorParam}::vector
+							nodes.uuid,
+							nodes.body,
+							nodes.embedding_content_md,
+							ne.page_index,
+							1 - (ne.embedding <=> $${vectorParam}::vector) AS score
+						FROM node_embeddings ne
+						JOIN nodes ON nodes.uuid = ne.node_uuid
+						WHERE ${whereClause}
+						ORDER BY ne.embedding <=> $${vectorParam}::vector, ne.page_index ASC
 						LIMIT $${vectorParam + 1}`,
-						[...params, `[${queryVector.join(",")}]`, topK] as (
+						[...params, vectorLiteral, candidateLimit] as (
 							| string
 							| number
 							| boolean
@@ -424,13 +501,55 @@ export class PostgresNodeRepository implements NodeRepository {
 					);
 				});
 
-			// HNSW examines at most ef_search candidates before the WHERE clause runs. pgvector 0.8+
-			// keeps scanning (up to hnsw.max_scan_tuples); older versions need an exact scan.
+				const seen = new Set<string>();
+				const deduped: SearchRow[] = [];
+				for (const row of rawRows) {
+					if (seen.has(row.uuid)) continue;
+					seen.add(row.uuid);
+					deduped.push(row);
+					if (deduped.length >= topK) break;
+				}
+				return deduped;
+			};
+
+			const exactQuery = (): Promise<SearchRow[]> =>
+				this.#sql.begin(async (sql) => {
+					await sql.unsafe("SET LOCAL enable_indexscan = off");
+					return await sql.unsafe<SearchRow[]>(
+						`WITH best_per_node AS (
+							SELECT DISTINCT ON (ne.node_uuid)
+								nodes.uuid,
+								nodes.body,
+								nodes.embedding_content_md,
+								ne.page_index,
+								(ne.embedding <=> $${vectorParam}::vector) AS distance
+							FROM node_embeddings ne
+							JOIN nodes ON nodes.uuid = ne.node_uuid
+							WHERE ${whereClause}
+							ORDER BY ne.node_uuid, ne.embedding <=> $${vectorParam}::vector ASC, ne.page_index ASC
+						)
+						SELECT
+							uuid,
+							body,
+							embedding_content_md,
+							page_index,
+							1 - distance AS score
+						FROM best_per_node
+						ORDER BY distance ASC
+						LIMIT $${vectorParam + 1}`,
+						[...params, vectorLiteral, topK] as (
+							| string
+							| number
+							| boolean
+							| null
+						)[],
+					);
+				});
+
 			const needsExact = filters.length > 0 || topK > MAX_EF_SEARCH;
-			let rows = await query(needsExact && !this.#iterativeScan);
-			if (needsExact && this.#iterativeScan && rows.length < topK) {
-				// The iterative scan may stop early; an exact scan guarantees the filtered topK.
-				rows = await query(true);
+			let rows = needsExact && !this.#iterativeScan ? await exactQuery() : await hnswQuery();
+			if (rows.length < topK && !(needsExact && !this.#iterativeScan)) {
+				rows = await exactQuery();
 			}
 
 			const nodes: VectorSearchResult["nodes"] = [];
@@ -442,6 +561,7 @@ export class PostgresNodeRepository implements NodeRepository {
 						node: nodeResult.right,
 						score: Number(row.score),
 						content: row.embedding_content_md ?? "",
+						pageIndex: Number(row.page_index),
 					});
 				}
 			}
@@ -486,15 +606,19 @@ export class PostgresNodeRepository implements NodeRepository {
 
 	async deleteEmbedding(uuid: string): Promise<Either<AntboxError, void>> {
 		try {
-			await this.#sql`
-				UPDATE nodes
-				SET
-					embedding = NULL,
-					embedding_status = NULL,
-					embedding_error = NULL,
-					embedding_status_at = NULL
-				WHERE uuid = ${uuid}
-			`;
+			await this.#sql.begin(async (txSql) => {
+				const sql = txSql as unknown as postgres.Sql;
+				await sql`DELETE FROM node_embeddings WHERE node_uuid = ${uuid}`;
+				await sql`
+					UPDATE nodes
+					SET
+						embedding = NULL,
+						embedding_status = NULL,
+						embedding_error = NULL,
+						embedding_status_at = NULL
+					WHERE uuid = ${uuid}
+				`;
+			});
 			return right(undefined);
 		} catch (err) {
 			const error = err as Error;
@@ -509,21 +633,31 @@ export class PostgresNodeRepository implements NodeRepository {
 	): Promise<Either<AntboxError, void>> {
 		try {
 			const at = new Date().toISOString();
-			const rows = status === "skipped"
-				? await this.#sql`
-					UPDATE nodes
-					SET embedding = NULL, embedding_status = 'skipped',
-						embedding_error = NULL, embedding_status_at = ${at}
-					WHERE uuid = ${uuid}
-					RETURNING uuid
-				`
-				: await this.#sql`
-					UPDATE nodes
-					SET embedding_status = 'failed', embedding_error = ${error ?? null},
-						embedding_status_at = ${at}
-					WHERE uuid = ${uuid}
-					RETURNING uuid
-				`;
+			if (status === "skipped") {
+				const found = await this.#sql.begin(async (txSql) => {
+					const sql = txSql as unknown as postgres.Sql;
+					const rows = await sql`
+						UPDATE nodes
+						SET embedding = NULL, embedding_status = 'skipped',
+							embedding_error = NULL, embedding_status_at = ${at}
+						WHERE uuid = ${uuid}
+						RETURNING uuid
+					`;
+					if (rows.length > 0) {
+						await sql`DELETE FROM node_embeddings WHERE node_uuid = ${uuid}`;
+					}
+					return rows.length > 0;
+				});
+				return found ? right(undefined) : left(new NodeNotFoundError(uuid));
+			}
+
+			const rows = await this.#sql`
+				UPDATE nodes
+				SET embedding_status = 'failed', embedding_error = ${error ?? null},
+					embedding_status_at = ${at}
+				WHERE uuid = ${uuid}
+				RETURNING uuid
+			`;
 			return rows.length ? right(undefined) : left(new NodeNotFoundError(uuid));
 		} catch (err) {
 			return left(new PostgresError((err as Error).message));

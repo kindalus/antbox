@@ -17,7 +17,12 @@ import { isEmbeddingsSupportedMimetype } from "domain/nodes/embedding.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
 import { createElevatedContext } from "application/security/elevated_context.ts";
-import { embeddingMarkdownBody, toEmbeddingMarkdown } from "application/nodes/node_markdown.ts";
+import {
+	embeddingMarkdownBody,
+	stripPageMarkers,
+	toEmbeddingMarkdown,
+	toPageEmbeddingTexts,
+} from "application/nodes/node_markdown.ts";
 import { IndexingQueue } from "./indexing_queue.ts";
 import { type RetryOptions, withRetry } from "./retry.ts";
 
@@ -312,13 +317,17 @@ export class RAGService {
 
 		// The extracted text is searchable even if the embedding below fails.
 		const markdown = toEmbeddingMarkdown(node, body);
-		const savedOrErr = await this.#repository.saveContent(uuid, { markdown, searchBody: body });
+		const savedOrErr = await this.#repository.saveContent(uuid, {
+			markdown,
+			searchBody: stripPageMarkers(body),
+		});
 		if (savedOrErr.isLeft()) {
 			return this.#fail(uuid, `store: ${savedOrErr.value.message}`);
 		}
 
+		const pageTexts = toPageEmbeddingTexts(node, body);
 		const embeddingsOrErr = await withRetry(
-			() => this.#embeddingsProvider.embed([markdown]),
+			() => this.#embeddingsProvider.embed(pageTexts),
 			this.#retry,
 		);
 		if (embeddingsOrErr.isLeft()) {
@@ -336,9 +345,9 @@ export class RAGService {
 			);
 		}
 
-		const storeOrErr = await this.#repository.upsertEmbedding(
+		const storeOrErr = await this.#repository.upsertEmbeddings(
 			uuid,
-			embeddingsOrErr.value.embeddings[0],
+			embeddingsOrErr.value.embeddings,
 		);
 		if (storeOrErr.isLeft()) {
 			return this.#fail(uuid, `store: ${storeOrErr.value.message}`);

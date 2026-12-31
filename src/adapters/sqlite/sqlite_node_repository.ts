@@ -115,9 +115,8 @@ export class SqliteNodeRepository implements NodeRepository {
 
 		this.#ensureColumns();
 		this.#migrateJsonEmbeddings();
-		this.#db.exec(
-			"UPDATE nodes SET embedding_status = 'indexed' WHERE embedding IS NOT NULL AND embedding_status IS NULL",
-		);
+		this.#initializeEmbeddingsTable();
+		this.#migrateLegacyEmbeddings();
 
 		this.#initializeSearch();
 
@@ -223,17 +222,74 @@ export class SqliteNodeRepository implements NodeRepository {
 		}
 	}
 
+	#initializeEmbeddingsTable(): void {
+		this.#db.exec(`
+			CREATE TABLE IF NOT EXISTS node_embeddings (
+				node_uuid TEXT NOT NULL,
+				page_index INTEGER NOT NULL,
+				embedding BLOB NOT NULL,
+				PRIMARY KEY (node_uuid, page_index),
+				FOREIGN KEY (node_uuid) REFERENCES nodes(uuid) ON DELETE CASCADE
+			);
+			CREATE INDEX IF NOT EXISTS idx_node_embeddings_uuid ON node_embeddings(node_uuid);
+			CREATE TRIGGER IF NOT EXISTS nodes_after_delete_embeddings AFTER DELETE ON nodes BEGIN
+				DELETE FROM node_embeddings WHERE node_uuid = old.uuid;
+			END;
+		`);
+	}
+
+	/** Idempotently moves legacy single-vector nodes.embedding rows into node_embeddings. */
+	#migrateLegacyEmbeddings(): void {
+		this.#db.exec("BEGIN");
+		try {
+			this.#db.exec(
+				"UPDATE nodes SET embedding_status = 'indexed' WHERE embedding IS NOT NULL AND embedding_status IS NULL",
+			);
+			this.#db.exec(`
+				INSERT OR IGNORE INTO node_embeddings (node_uuid, page_index, embedding)
+				SELECT uuid, 0, embedding FROM nodes WHERE embedding IS NOT NULL
+			`);
+			this.#db.exec("UPDATE nodes SET embedding = NULL WHERE embedding IS NOT NULL");
+			this.#db.exec(`
+				UPDATE nodes SET embedding_status = 'indexed'
+				WHERE embedding_status IS NULL
+					AND EXISTS (SELECT 1 FROM node_embeddings ne WHERE ne.node_uuid = nodes.uuid)
+			`);
+			this.#db.exec("COMMIT");
+		} catch (error) {
+			this.#db.exec("ROLLBACK");
+			throw error;
+		}
+	}
+
 	supportsEmbeddings(): boolean {
 		return true;
 	}
 
-	upsertEmbedding(uuid: string, embedding: Embedding): Promise<Either<AntboxError, void>> {
+	upsertEmbeddings(uuid: string, embeddings: Embedding[]): Promise<Either<AntboxError, void>> {
 		try {
-			this.#db.prepare(
-				`UPDATE nodes SET embedding = vec_f32(?),
-					embedding_status = 'indexed', embedding_error = NULL, embedding_status_at = ?
-				WHERE uuid = ?`,
-			).run(JSON.stringify(embedding), new Date().toISOString(), uuid);
+			const at = new Date().toISOString();
+			this.#db.exec("BEGIN");
+			try {
+				const updated = this.#db.prepare(
+					`UPDATE nodes SET embedding = NULL,
+						embedding_status = 'indexed', embedding_error = NULL, embedding_status_at = ?
+					WHERE uuid = ? RETURNING uuid`,
+				).get(at, uuid);
+				if (updated) {
+					this.#db.prepare("DELETE FROM node_embeddings WHERE node_uuid = ?").run(uuid);
+					const insert = this.#db.prepare(
+						"INSERT INTO node_embeddings (node_uuid, page_index, embedding) VALUES (?, ?, vec_f32(?))",
+					);
+					for (let pageIndex = 0; pageIndex < embeddings.length; pageIndex++) {
+						insert.run(uuid, pageIndex, JSON.stringify(embeddings[pageIndex]));
+					}
+				}
+				this.#db.exec("COMMIT");
+			} catch (error) {
+				this.#db.exec("ROLLBACK");
+				throw error;
+			}
 			return Promise.resolve(right(undefined));
 		} catch (err) {
 			const error = err as Error;
@@ -254,18 +310,36 @@ export class SqliteNodeRepository implements NodeRepository {
 
 			const rows = this.#db
 				.prepare(
-					`SELECT
-						body,
-						embedding_content_md,
-						COALESCE(1 - vec_distance_cosine(embedding, vec_f32(?)), 0) AS score
-					 FROM nodes
-					 WHERE embedding IS NOT NULL AND vec_length(embedding) = ?${where}
-					 ORDER BY score DESC
-					 LIMIT ?`,
+					`WITH scored AS (
+						SELECT
+							nodes.uuid,
+							nodes.body,
+							nodes.embedding_content_md,
+							ne.page_index,
+							COALESCE(1 - vec_distance_cosine(ne.embedding, vec_f32(?)), 0) AS score
+						FROM node_embeddings ne
+						JOIN nodes ON nodes.uuid = ne.node_uuid
+						WHERE vec_length(ne.embedding) = ?${where}
+					),
+					ranked AS (
+						SELECT
+							body,
+							embedding_content_md,
+							page_index,
+							score,
+							ROW_NUMBER() OVER (PARTITION BY uuid ORDER BY score DESC, page_index ASC) AS rn
+						FROM scored
+					)
+					SELECT body, embedding_content_md, page_index, score
+					FROM ranked
+					WHERE rn = 1
+					ORDER BY score DESC
+					LIMIT ?`,
 				)
 				.all(...toSqlValues(params)) as {
 					body: string;
 					embedding_content_md: string | null;
+					page_index: number;
 					score: number;
 				}[];
 
@@ -278,6 +352,7 @@ export class SqliteNodeRepository implements NodeRepository {
 						node: nodeResult.right,
 						score: row.score,
 						content: row.embedding_content_md ?? "",
+						pageIndex: Number(row.page_index),
 					});
 				}
 			}
@@ -290,11 +365,19 @@ export class SqliteNodeRepository implements NodeRepository {
 
 	deleteEmbedding(uuid: string): Promise<Either<AntboxError, void>> {
 		try {
-			this.#db.prepare(
-				`UPDATE nodes SET embedding = NULL, embedding_status = NULL,
-					embedding_error = NULL, embedding_status_at = NULL
-				WHERE uuid = ?`,
-			).run(uuid);
+			this.#db.exec("BEGIN");
+			try {
+				this.#db.prepare("DELETE FROM node_embeddings WHERE node_uuid = ?").run(uuid);
+				this.#db.prepare(
+					`UPDATE nodes SET embedding = NULL, embedding_status = NULL,
+						embedding_error = NULL, embedding_status_at = NULL
+					WHERE uuid = ?`,
+				).run(uuid);
+				this.#db.exec("COMMIT");
+			} catch (error) {
+				this.#db.exec("ROLLBACK");
+				throw error;
+			}
 			return Promise.resolve(right(undefined));
 		} catch (err) {
 			const error = err as Error;
@@ -309,17 +392,30 @@ export class SqliteNodeRepository implements NodeRepository {
 	): Promise<Either<AntboxError, void>> {
 		try {
 			const at = new Date().toISOString();
-			const row = status === "skipped"
-				? this.#db.prepare(
-					`UPDATE nodes SET embedding = NULL,
-						embedding_status = 'skipped', embedding_error = NULL, embedding_status_at = ?
-					WHERE uuid = ? RETURNING uuid`,
-				).get(at, uuid)
-				: this.#db.prepare(
-					`UPDATE nodes SET embedding_status = 'failed', embedding_error = ?,
-						embedding_status_at = ?
-					WHERE uuid = ? RETURNING uuid`,
-				).get(error ?? null, at, uuid);
+			if (status === "skipped") {
+				this.#db.exec("BEGIN");
+				try {
+					const row = this.#db.prepare(
+						`UPDATE nodes SET embedding = NULL,
+							embedding_status = 'skipped', embedding_error = NULL, embedding_status_at = ?
+						WHERE uuid = ? RETURNING uuid`,
+					).get(at, uuid);
+					if (row) {
+						this.#db.prepare("DELETE FROM node_embeddings WHERE node_uuid = ?").run(uuid);
+					}
+					this.#db.exec("COMMIT");
+					return Promise.resolve(row ? right(undefined) : left(new NodeNotFoundError(uuid)));
+				} catch (txErr) {
+					this.#db.exec("ROLLBACK");
+					throw txErr;
+				}
+			}
+
+			const row = this.#db.prepare(
+				`UPDATE nodes SET embedding_status = 'failed', embedding_error = ?,
+					embedding_status_at = ?
+				WHERE uuid = ? RETURNING uuid`,
+			).get(error ?? null, at, uuid);
 			return Promise.resolve(row ? right(undefined) : left(new NodeNotFoundError(uuid)));
 		} catch (err) {
 			return Promise.resolve(left(new SqliteError((err as Error).message)));

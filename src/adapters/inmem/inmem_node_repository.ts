@@ -3,6 +3,7 @@ import { NodeFactory } from "domain/node_factory.ts";
 import type { Embedding } from "domain/nodes/embedding.ts";
 import type { NodeFilters } from "domain/nodes/node_filter.ts";
 import type { NodeLike } from "domain/node_like.ts";
+import type { PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import type {
 	EmbeddingStatus,
@@ -123,6 +124,21 @@ export class InMemoryNodeRepository implements NodeRepository {
 		const updated = NodeFactory.from({
 			...existing.node.metadata,
 			modifiedTime: new Date().toISOString(),
+		});
+		if (updated.isLeft()) return Promise.resolve(left(updated.value));
+		existing.node = updated.value;
+		return Promise.resolve(right(undefined));
+	}
+
+	setPropertiesExtraction(
+		uuid: string,
+		summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>> {
+		const existing = this.#data[uuid];
+		if (!existing) return Promise.resolve(left(new NodeNotFoundError(uuid)));
+		const updated = NodeFactory.from({
+			...existing.node.metadata,
+			propertiesExtraction: structuredClone(summary),
 		});
 		if (updated.isLeft()) return Promise.resolve(left(updated.value));
 		existing.node = updated.value;

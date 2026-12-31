@@ -602,11 +602,14 @@ or update; `[]` or omitted disables it).
 ```
 
 - **When it runs:** when `EmbeddingCreatedEvent` is published (a node's first indexing) and the
-  node's **direct parent folder** has a non-empty `extractProperties` list.
+  node's **direct parent folder** has a non-empty `extractProperties` list. Requires embeddings to
+  be enabled for the tenant.
 - **When it does not run:** on `EmbeddingUpdatedEvent` (preventing reindex loops), during
   reindexing (which publishes no events), for folders or smart folders, for nodes in subfolders,
-  or for anonymous uploads (skipped with an info log; privileges are never elevated to the folder
-  owner).
+  for anonymous uploads, or for unknown/inactive users (skipped with an info log; privileges are
+  never elevated to the folder owner). It also does not re-run automatically if the first indexing
+  fails or produces no extracted text (for example, an OCR failure yielding `no_content`); in those
+  cases, run the manual `extract_properties` action.
 - **Deleted aspects & errors:** deleting an aspect referenced by a folder is allowed; unknown
   targets are skipped with a warning during automatic extraction. Model or runtime failures are
   logged without affecting the upload.

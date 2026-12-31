@@ -16,7 +16,7 @@ import {
 	type NodeFilters,
 	type NodeFilters2D,
 } from "domain/nodes/node_filter.ts";
-import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
+import type { NodeMetadata, PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import { DuplicatedNodeError } from "domain/nodes/duplicated_node_error.ts";
 import { fulltextTerms, isFulltextFilter } from "domain/nodes/fulltext.ts";
@@ -593,6 +593,20 @@ export class SqliteNodeRepository implements NodeRepository {
 			const row = this.#db.prepare(
 				"UPDATE nodes SET body = json_set(body, '$.modifiedTime', ?) WHERE uuid = ? RETURNING uuid",
 			).get(new Date().toISOString(), uuid);
+			return row ? right(undefined) : left(new NodeNotFoundError(uuid));
+		} catch (error) {
+			return left(new SqliteError(error instanceof Error ? error.message : String(error)));
+		}
+	}
+
+	async setPropertiesExtraction(
+		uuid: string,
+		summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>> {
+		try {
+			const row = this.#db.prepare(
+				"UPDATE nodes SET body = json_set(body, '$.propertiesExtraction', json(?)) WHERE uuid = ? RETURNING uuid",
+			).get(JSON.stringify(summary), uuid);
 			return row ? right(undefined) : left(new NodeNotFoundError(uuid));
 		} catch (error) {
 			return left(new SqliteError(error instanceof Error ? error.message : String(error)));

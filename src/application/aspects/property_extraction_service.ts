@@ -1,4 +1,5 @@
 import { ASPECT_FIELD_EXTRACTOR_AGENT_UUID } from "application/ai/builtin_agents/aspect_field_extractor_agent.ts";
+import { IndexingQueue } from "application/ai/indexing_queue.ts";
 import type { AgentAnswerExecutor } from "application/features/builtin_feature_executor.ts";
 import type { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import { embeddingMarkdownBody } from "application/nodes/node_markdown.ts";
@@ -140,6 +141,7 @@ export class PropertyExtractionService {
 	readonly #nodeAspectRules: NodeAspectRules;
 	readonly #repository?: NodeRepository;
 	readonly #usersService?: UsersService;
+	readonly #autoQueue: IndexingQueue<EmbeddingCreatedEvent>;
 
 	constructor(deps: PropertyExtractionServiceDeps) {
 		this.#nodeService = deps.nodeService;
@@ -148,16 +150,29 @@ export class PropertyExtractionService {
 		this.#nodeAspectRules = deps.nodeAspectRules;
 		this.#repository = deps.repository;
 		this.#usersService = deps.usersService;
+		this.#autoQueue = new IndexingQueue(
+			(_uuid, evt) => this.#handleEmbeddingCreated(evt),
+			(_prev, next) => next,
+			BATCH_CONCURRENCY,
+		);
+	}
+
+	/** Resolves when no automatic extraction job is pending or running. */
+	idle(): Promise<void> {
+		return this.#autoQueue.idle();
 	}
 
 	/**
 	 * Subscribes to `EmbeddingCreatedEvent` so newly indexed nodes in folders with
-	 * `extractProperties` are classified automatically. Never reacts to `EmbeddingUpdatedEvent`
-	 * (avoiding reindex loops) and never throws to the event bus.
+	 * `extractProperties` are classified automatically (queued per tenant with concurrency 2).
+	 * Never reacts to `EmbeddingUpdatedEvent` (avoiding reindex loops) and never throws to the
+	 * event bus.
 	 */
 	subscribeToEvents(eventBus: EventBus): void {
 		eventBus.subscribe(EmbeddingCreatedEvent.EVENT_ID, {
-			handle: (evt: EmbeddingCreatedEvent) => this.#handleEmbeddingCreated(evt),
+			handle: (evt: EmbeddingCreatedEvent) => {
+				this.#autoQueue.enqueue(evt.payload.uuid, evt);
+			},
 		});
 	}
 
@@ -200,7 +215,26 @@ export class PropertyExtractionService {
 				return;
 			}
 
-			const groups = await this.#resolveUserGroups(rootCtx, userEmail);
+			let groups: string[];
+			if (evt.actorGroups !== undefined) {
+				groups = [
+					...new Set(
+						evt.actorGroups.filter(
+							(g): g is string => typeof g === "string" && g.length > 0,
+						),
+					),
+				];
+			} else {
+				const resolved = await this.#resolveUserGroups(rootCtx, userEmail);
+				if (resolved === undefined) {
+					Logger.info(
+						`PropertyExtraction: skipping automatic extraction for unknown or inactive user '${userEmail}' on node ${evt.payload.uuid}`,
+					);
+					return;
+				}
+				groups = resolved;
+			}
+
 			if (groups.includes(Groups.ANONYMOUS_GROUP_UUID)) {
 				Logger.info(
 					`PropertyExtraction: skipping anonymous upload for node ${evt.payload.uuid}`,
@@ -233,18 +267,21 @@ export class PropertyExtractionService {
 	async #resolveUserGroups(
 		rootCtx: AuthenticationContext,
 		userEmail: string,
-	): Promise<string[]> {
+	): Promise<string[] | undefined> {
 		if (userEmail === Users.ROOT_USER_EMAIL) {
 			return [Groups.ADMINS_GROUP_UUID];
 		}
 		if (!this.#usersService) {
-			return [];
+			return undefined;
 		}
 		const userOrErr = await this.#usersService.getUser(rootCtx, userEmail);
 		if (userOrErr.isLeft()) {
-			return [];
+			return undefined;
 		}
 		const user = userOrErr.value;
+		if (user.active === false) {
+			return undefined;
+		}
 		const groups = [user.group, ...(user.groups ?? [])].filter(
 			(g): g is string => typeof g === "string" && g.length > 0,
 		);
@@ -377,6 +414,21 @@ export class PropertyExtractionService {
 		}
 		const node = nodeOrErr.value;
 
+		// Permission, lock, and workflow guard: refuse before recording any summary or calling the
+		// model, so a read-only caller never mutates `propertiesExtraction` or spends tokens.
+		const canModifyOrErr = await this.#nodeService.canModify(ctx, node.uuid);
+		if (canModifyOrErr.isLeft()) {
+			const res: NodeExtractionResult = {
+				uuid: node.uuid,
+				title: node.title,
+				status: "failed",
+				reason: "update_failed",
+				error: canModifyOrErr.value.message,
+			};
+			logNodeResult(res);
+			return right(res);
+		}
+
 		if (validTargets.length === 0) {
 			const res: NodeExtractionResult = {
 				uuid: node.uuid,
@@ -466,21 +518,6 @@ export class PropertyExtractionService {
 				title: node.title,
 				status: "no_candidates",
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
-			};
-			await this.#saveSummarySilently(node.uuid, res);
-			logNodeResult(res);
-			return right(res);
-		}
-
-		// Cost guard: verify write permission, lock, and workflow before paying for a model call
-		const canModifyOrErr = await this.#nodeService.canModify(ctx, node.uuid);
-		if (canModifyOrErr.isLeft()) {
-			const res: NodeExtractionResult = {
-				uuid: node.uuid,
-				title: node.title,
-				status: "failed",
-				reason: "update_failed",
-				error: canModifyOrErr.value.message,
 			};
 			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
@@ -1232,16 +1269,7 @@ export class PropertyExtractionService {
 			time: new Date().toISOString(),
 		};
 		try {
-			const storedOrErr = await this.#repository.getById(uuid);
-			if (storedOrErr.isLeft()) {
-				Logger.warn(
-					`PropertyExtraction: cannot save summary for node ${uuid}: ${storedOrErr.value.message}`,
-				);
-				return;
-			}
-			const stored = storedOrErr.value;
-			stored.setPropertiesExtractionSilent(summary);
-			const saveOrErr = await this.#repository.update(stored);
+			const saveOrErr = await this.#repository.setPropertiesExtraction(uuid, summary);
 			if (saveOrErr.isLeft()) {
 				Logger.warn(
 					`PropertyExtraction: failed to save summary for node ${uuid}: ${saveOrErr.value.message}`,

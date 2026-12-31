@@ -16,15 +16,18 @@ export class NodeUpdatedEvent implements Event {
 	readonly occurredOn: Date;
 	readonly payload: NodeUpdateChanges;
 	readonly tenant: string;
+	readonly actorGroups?: string[];
 
 	constructor(
 		readonly userEmail: string,
 		tenant: string,
 		changes: NodeUpdateChanges,
+		actorGroups?: string[],
 	) {
 		this.eventId = NodeUpdatedEvent.EVENT_ID;
 		this.occurredOn = new Date();
 		this.tenant = tenant;
 		this.payload = changes;
+		this.actorGroups = actorGroups ? [...actorGroups] : undefined;
 	}
 }

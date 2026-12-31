@@ -4,7 +4,7 @@ import { type NodeLike } from "domain/node_like.ts";
 import { NodeFactory } from "domain/node_factory.ts";
 import type { Embedding } from "domain/nodes/embedding.ts";
 import type { FilterOperator, NodeFilters } from "domain/nodes/node_filter.ts";
-import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
+import type { NodeMetadata, PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import { DuplicatedNodeError } from "domain/nodes/duplicated_node_error.ts";
 import type {
@@ -207,6 +207,21 @@ export class MongodbNodeRepository implements NodeRepository {
 			const result = await this.#collection.updateOne(
 				{ uuid },
 				{ $set: { modifiedTime: new Date().toISOString() } },
+			);
+			return result.matchedCount ? right(undefined) : left(new NodeNotFoundError(uuid));
+		} catch (error) {
+			return left(new MongodbError(error instanceof Error ? error.message : String(error)));
+		}
+	}
+
+	async setPropertiesExtraction(
+		uuid: string,
+		summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>> {
+		try {
+			const result = await this.#collection.updateOne(
+				{ uuid },
+				{ $set: { propertiesExtraction: structuredClone(summary) } },
 			);
 			return result.matchedCount ? right(undefined) : left(new NodeNotFoundError(uuid));
 		} catch (error) {

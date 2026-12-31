@@ -169,14 +169,6 @@ export class Node {
 		return this._lockedBy;
 	}
 
-	/**
-	 * Records the latest property extraction summary without updating `modifiedTime`.
-	 * Used by system persistence for non-`applied` extraction outcomes.
-	 */
-	setPropertiesExtractionSilent(summary: PropertiesExtractionSummary): void {
-		this._propertiesExtraction = summary;
-	}
-
 	get propertiesExtraction(): PropertiesExtractionSummary | undefined {
 		return this._propertiesExtraction;
 	}

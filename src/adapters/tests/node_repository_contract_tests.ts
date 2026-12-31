@@ -397,6 +397,79 @@ describe("touch", () => {
 	});
 });
 
+describe("setPropertiesExtraction", () => {
+	test("patches only propertiesExtraction without changing modifiedTime, other fields, content, or embeddings", async () => {
+		const uuid = UuidGenerator.generate();
+		const node = FileNode.create({
+			uuid,
+			title: "Extraction Target",
+			mimetype: "application/pdf",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			owner: "owner@example.com",
+			size: 128,
+			description: "Keep me intact",
+			tags: ["keep"],
+			modifiedTime: "2020-01-01T00:00:00.000Z",
+		}).right;
+		expect((await repo.add(node)).isRight()).toBe(true);
+		const before = structuredClone((await repo.getById(uuid)).right.metadata);
+		const embedding = Array.from(
+			{ length: EMBEDDING_DIMENSIONS },
+			(_, index) => index === 1 ? 1 : 0,
+		);
+		expect((await repo.saveContent(uuid, { markdown: "Retained content" })).isRight()).toBe(true);
+		if (repo.supportsEmbeddings()) {
+			expect((await repo.upsertEmbedding(uuid, embedding)).isRight()).toBe(true);
+		}
+
+		const summary = {
+			status: "no_match" as const,
+			reason: "model_no_match" as const,
+			aspect: null,
+			time: "2026-12-31T01:00:00.000Z",
+		};
+		expect((await repo.setPropertiesExtraction(uuid, summary)).isRight()).toBe(true);
+
+		const after = (await repo.getById(uuid)).right.metadata;
+		expect(after.modifiedTime).toBe(before.modifiedTime);
+		expect(after.propertiesExtraction).toEqual(summary);
+		const { propertiesExtraction: _pe, ...restAfter } = after;
+		const { propertiesExtraction: _peBefore, ...restBefore } = before;
+		expect(restAfter).toEqual(restBefore);
+		expect((await repo.getContents([uuid])).right[uuid]).toBe("Retained content");
+		if (repo.supportsEmbeddings()) {
+			const nearest = (await repo.vectorSearch(embedding, 1, {
+				filters: [[["uuid", "==", uuid]]],
+			})).right.nodes[0];
+			expect(nearest.node.uuid).toBe(uuid);
+			expect(nearest.score).toBeCloseTo(1);
+		}
+
+		// Overwriting with a new summary replaces only propertiesExtraction
+		const summary2 = {
+			status: "failed" as const,
+			reason: "model_error" as const,
+			aspect: null,
+			time: "2026-12-31T02:00:00.000Z",
+		};
+		expect((await repo.setPropertiesExtraction(uuid, summary2)).isRight()).toBe(true);
+		const after2 = (await repo.getById(uuid)).right.metadata;
+		expect(after2.modifiedTime).toBe(before.modifiedTime);
+		expect(after2.propertiesExtraction).toEqual(summary2);
+	});
+
+	test("returns not found without creating a missing node", async () => {
+		const uuid = UuidGenerator.generate();
+		const result = await repo.setPropertiesExtraction(uuid, {
+			status: "no_content",
+			aspect: null,
+			time: "2026-12-31T01:00:00.000Z",
+		});
+		expect(result.value).toBeInstanceOf(NodeNotFoundError);
+		expect((await repo.getById(uuid)).isLeft()).toBe(true);
+	});
+});
+
 function unitVector(angle: number): number[] {
 	const vector = new Array(EMBEDDING_DIMENSIONS).fill(0);
 	vector[0] = Math.cos(angle);

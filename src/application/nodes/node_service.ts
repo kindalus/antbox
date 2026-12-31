@@ -115,9 +115,15 @@ const NodeMetadataInputSchema = z.object({
 
 const MAX_FOLDER_EXTRACT_PROPERTIES = 10;
 
+function actorGroupsOf(ctx: AuthenticationContext): string[] {
+	const groups = ctx.principal.groups ?? [];
+	return [...new Set(groups.filter((g): g is string => typeof g === "string" && g.length > 0))];
+}
+
 function normalizeFolderExtractProperties(
 	raw: readonly string[],
 	hierarchy: { has(uuid: string): boolean },
+	existing?: readonly string[],
 ): Either<BadRequestError, string[]> {
 	if (raw.length > MAX_FOLDER_EXTRACT_PROPERTIES) {
 		return left(
@@ -126,14 +132,20 @@ function normalizeFolderExtractProperties(
 			),
 		);
 	}
+	const existingSet = new Set(existing ?? []);
 	const seen = new Set<string>();
 	const deduped: string[] = [];
+	const droppedStale: string[] = [];
 	const unknown: string[] = [];
 	for (const item of raw) {
 		if (seen.has(item)) continue;
 		seen.add(item);
 		if (!hierarchy.has(item)) {
-			unknown.push(item);
+			if (existingSet.has(item)) {
+				droppedStale.push(item);
+			} else {
+				unknown.push(item);
+			}
 		} else {
 			deduped.push(item);
 		}
@@ -141,6 +153,13 @@ function normalizeFolderExtractProperties(
 	if (unknown.length > 0) {
 		return left(
 			new BadRequestError(`Unknown aspect(s) in extractProperties: ${unknown.join(", ")}`),
+		);
+	}
+	if (droppedStale.length > 0) {
+		Logger.warn(
+			`NodeService: removing stale unknown aspect(s) from folder extractProperties: ${
+				droppedStale.join(", ")
+			}`,
 		);
 	}
 	return right(deduped);
@@ -598,7 +617,12 @@ export class NodeService {
 		}
 
 		// Publish NodeCreatedEvent
-		const evt = new NodeCreatedEvent(ctx.principal.email, ctx.tenant, nodeOrErr.value.metadata);
+		const evt = new NodeCreatedEvent(
+			ctx.principal.email,
+			ctx.tenant,
+			nodeOrErr.value.metadata,
+			actorGroupsOf(ctx),
+		);
 		this.context.bus.publish(evt);
 
 		return right(nodeOrErr.value.metadata);
@@ -670,7 +694,12 @@ export class NodeService {
 		}
 
 		// Publish NodeCreatedEvent
-		const evt = new NodeCreatedEvent(ctx.principal.email, ctx.tenant, nodeOrErr.value.metadata);
+		const evt = new NodeCreatedEvent(
+			ctx.principal.email,
+			ctx.tenant,
+			nodeOrErr.value.metadata,
+			actorGroupsOf(ctx),
+		);
 		this.context.bus.publish(evt);
 
 		return right(nodeOrErr.value.metadata);
@@ -1446,6 +1475,7 @@ export class NodeService {
 			const normalizedOrErr = normalizeFolderExtractProperties(
 				metadata.extractProperties,
 				hierarchy,
+				currentMetadata.extractProperties,
 			);
 			if (normalizedOrErr.isLeft()) {
 				return left(normalizedOrErr.value);
@@ -1654,6 +1684,7 @@ export class NodeService {
 					ctx.principal.email,
 					ctx.tenant,
 					changes,
+					actorGroupsOf(ctx),
 				);
 				this.context.bus.publish(evt);
 			}

@@ -72,6 +72,7 @@ interface IndexRequest {
 	publish: boolean;
 	tenant: string;
 	actor: string;
+	actorGroups?: string[];
 }
 
 type Outcome = "indexed" | "failed" | "skipped" | "gone";
@@ -126,6 +127,7 @@ export class RAGService {
 				publish: a.publish || b.publish,
 				tenant: b.tenant,
 				actor: b.actor,
+				actorGroups: b.actor === a.actor ? (b.actorGroups ?? a.actorGroups) : b.actorGroups,
 			}),
 			options.concurrency ?? DEFAULT_CONCURRENCY,
 		);
@@ -141,6 +143,7 @@ export class RAGService {
 					publish: true,
 					tenant: evt.tenant,
 					actor: evt.userEmail,
+					actorGroups: evt.actorGroups,
 				}),
 		});
 
@@ -152,6 +155,7 @@ export class RAGService {
 					publish: true,
 					tenant: evt.tenant,
 					actor: evt.userEmail,
+					actorGroups: evt.actorGroups,
 				}),
 		});
 
@@ -336,7 +340,12 @@ export class RAGService {
 		if (request.publish) {
 			this.#eventBus.publish(
 				!indexedBefore
-					? new EmbeddingCreatedEvent(request.actor, request.tenant, uuid)
+					? new EmbeddingCreatedEvent(
+						request.actor,
+						request.tenant,
+						uuid,
+						request.actorGroups,
+					)
 					: new EmbeddingUpdatedEvent(request.actor, request.tenant, uuid),
 			);
 		}

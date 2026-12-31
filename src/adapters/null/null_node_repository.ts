@@ -2,6 +2,7 @@ import { FileNode } from "domain/nodes/file_node.ts";
 import type { Embedding } from "domain/nodes/embedding.ts";
 import type { NodeFilters } from "domain/nodes/node_filter.ts";
 import type { NodeLike } from "domain/node_like.ts";
+import type { PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import { Users } from "domain/users_groups/users.ts";
 import type {
@@ -36,6 +37,13 @@ export class NullNodeRepository implements NodeRepository {
 	}
 
 	touch(_uuid: string): Promise<Either<AntboxError, void>> {
+		return Promise.resolve(right(undefined));
+	}
+
+	setPropertiesExtraction(
+		_uuid: string,
+		_summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>> {
 		return Promise.resolve(right(undefined));
 	}
 

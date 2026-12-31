@@ -11,7 +11,7 @@ import {
 	type NodeFilter,
 	type NodeFilters,
 } from "domain/nodes/node_filter.ts";
-import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
+import type { NodeMetadata, PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import { DuplicatedNodeError } from "domain/nodes/duplicated_node_error.ts";
 import { fulltextTerms, isFulltextFilter } from "domain/nodes/fulltext.ts";
@@ -686,6 +686,25 @@ export class PostgresNodeRepository implements NodeRepository {
 				SET body = jsonb_set(body, '{modifiedTime}', to_jsonb(${
 				new Date().toISOString()
 			}::text))
+				WHERE uuid = ${uuid}
+				RETURNING uuid
+			`;
+			return rows.length ? right(undefined) : left(new NodeNotFoundError(uuid));
+		} catch (error) {
+			return left(new PostgresError(error instanceof Error ? error.message : String(error)));
+		}
+	}
+
+	async setPropertiesExtraction(
+		uuid: string,
+		summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>> {
+		try {
+			const rows = await this.#sql`
+				UPDATE nodes
+				SET body = jsonb_set(body, '{propertiesExtraction}', ${
+				JSON.stringify(summary)
+			}::jsonb, true)
 				WHERE uuid = ${uuid}
 				RETURNING uuid
 			`;

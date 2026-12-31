@@ -4369,6 +4369,8 @@ components:
                   type: string
                description: UUIDs of groups authorized to unlock this node
                default: []
+            propertiesExtraction:
+               $ref: "#/components/schemas/PropertiesExtractionSummary"
       ArticleNode:
          type: object
          allOf:
@@ -4466,6 +4468,12 @@ components:
             onEmbeddingsUpdated:
                type: array
                description: Feature action strings to run after a child's embeddings are refreshed.
+               items:
+                  type: string
+            extractProperties:
+               type: array
+               maxItems: 10
+               description: Ordered candidate aspect UUIDs for automatic property extraction on newly indexed child nodes.
                items:
                   type: string
             permissions:

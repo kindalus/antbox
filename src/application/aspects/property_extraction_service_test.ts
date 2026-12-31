@@ -1,15 +1,18 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { DeterministicEmbeddingsProvider } from "adapters/embeddings/deterministic_embeddings_provider.ts";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
 import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
+import { TextOCRProvider } from "adapters/ocr/text_ocr_provider.ts";
 import { AgentsEngine } from "application/ai/agents_engine.ts";
 import { AgentsService } from "application/ai/agents_service.ts";
 import { ASPECT_FIELD_EXTRACTOR_AGENT_UUID } from "application/ai/builtin_agents/aspect_field_extractor_agent.ts";
 import { PiAgentSessionRunner } from "application/ai/pi_agent_session.ts";
 import { loadPiCodingAgent } from "application/ai/pi_coding_agent.ts";
+import { RAGService } from "application/ai/rag_service.ts";
 import type { AgentModelRuntime } from "application/ai/resolve_model.ts";
 import type { AgentAnswerExecutor } from "application/features/builtin_feature_executor.ts";
 import { FeaturesService } from "application/features/features_service.ts";
@@ -94,6 +97,18 @@ async function createFixture() {
 		aspectHierarchy,
 	);
 	const usersService = new UsersService(configRepo);
+	await configRepo.save("groups", {
+		uuid: "editors",
+		title: "Editors",
+		createdTime: new Date().toISOString(),
+	});
+	await usersService.createUser(adminCtx, {
+		email: userCtx.principal.email,
+		title: "Regular User",
+		group: "editors",
+		groups: ["editors"],
+		active: true,
+	});
 	const agentsEngine = new MockExtractorEngine();
 	const extractionService = new PropertyExtractionService({
 		nodeService,
@@ -1362,11 +1377,15 @@ describe("PropertyExtractionService", () => {
 		await repository.saveContent(lockedNode.uuid, { markdown: "Locked text" });
 		await nodeService.lock(adminCtx, lockedNode.uuid);
 
-		// E9: neither no-Write nor locked node calls the model
+		// E9 & E2-5: neither no-Write nor locked node calls the model or writes propertiesExtraction
 		const roRes = await extractionService.extract(userCtx, roNode.uuid, ["memo"]);
 		expect(roRes.right).toMatchObject({ status: "failed", reason: "update_failed" });
+		expect((await nodeService.get(adminCtx, roNode.uuid)).right.propertiesExtraction)
+			.toBeUndefined();
 		const lockRes = await extractionService.extract(userCtx, lockedNode.uuid, ["memo"]);
 		expect(lockRes.right).toMatchObject({ status: "failed", reason: "update_failed" });
+		expect((await nodeService.get(adminCtx, lockedNode.uuid)).right.propertiesExtraction)
+			.toBeUndefined();
 		expect(agentsEngine.calls).toHaveLength(0);
 
 		// E6: missing node returns read_failed
@@ -1543,7 +1562,7 @@ describe("Folder extractProperties and propertiesExtraction summary (E2)", () =>
 		expect(created.isRight(), created.isLeft() ? created.value.message : undefined).toBe(true);
 		expect(created.right.extractProperties).toEqual(["asp-02", "asp-01"]);
 
-		// Unknown aspect on update -> 400
+		// Unknown aspect newly added on update -> 400
 		const badUpdate = await nodeService.update(adminCtx, created.right.uuid, {
 			extractProperties: ["missing-one"],
 		});
@@ -1553,6 +1572,26 @@ describe("Folder extractProperties and propertiesExtraction summary (E2)", () =>
 			expect(badUpdate.value.message).toBe(
 				"Unknown aspect(s) in extractProperties: missing-one",
 			);
+		}
+
+		// E2-8: deleting an aspect already in extractProperties does not block folder update;
+		// the stale aspect is dropped with a warning while newly added unknowns still fail with 400.
+		expect((await aspectsService.deleteAspect(adminCtx, "asp-02")).isRight()).toBe(true);
+		const prunedUpdate = await nodeService.update(adminCtx, created.right.uuid, {
+			extractProperties: ["asp-02", "asp-01"],
+		});
+		expect(prunedUpdate.isRight(), prunedUpdate.isLeft() ? prunedUpdate.value.message : undefined)
+			.toBe(true);
+		expect((await nodeService.get(adminCtx, created.right.uuid)).right.extractProperties).toEqual(
+			["asp-01"],
+		);
+
+		const stillRejectsNewUnknown = await nodeService.update(adminCtx, created.right.uuid, {
+			extractProperties: ["asp-01", "brand-new-unknown"],
+		});
+		expect(stillRejectsNewUnknown.isLeft()).toBe(true);
+		if (stillRejectsNewUnknown.isLeft()) {
+			expect(stillRejectsNewUnknown.value).toBeInstanceOf(BadRequestError);
 		}
 
 		// Empty array disables extractProperties
@@ -1874,5 +1913,218 @@ describe("Folder extractProperties and propertiesExtraction summary (E2)", () =>
 			reason: "model_error",
 			aspect: null,
 		});
+	});
+
+	it("wires RAGService end-to-end for user uploads, API key uploads (E2-1), unknown/inactive users (E2-4), and no second call on EmbeddingUpdated (E2-6)", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			bus,
+			usersService,
+			agentsEngine,
+			extractionService,
+		} = await createFixture();
+
+		const ragService = new RAGService(
+			bus,
+			repository,
+			nodeService,
+			new DeterministicEmbeddingsProvider(128),
+			new TextOCRProvider(),
+		);
+		extractionService.subscribeToEvents(bus);
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Factura",
+			description: "Invoice",
+			filters: [],
+			properties: [{ name: "number", title: "Number", type: "string", required: true }],
+		});
+
+		// Folder writable ONLY by group "editors" (not authenticated, not anonymous)
+		const editorsInbox = (await nodeService.create(adminCtx, {
+			title: "Editors Inbox",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			group: "editors",
+			extractProperties: ["invoice"],
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: [],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({
+					role: "model",
+					parts: [{
+						text: JSON.stringify({
+							aspect: "invoice",
+							properties: { "invoice:number": "INV-100" },
+						}),
+					}],
+				}),
+			);
+
+		// 1. User upload through RAGService -> 1 model call with ["editors"], no second call after NodeUpdated -> EmbeddingUpdated
+		const userFile = (await nodeService.createFile(
+			userCtx,
+			new File(["Invoice INV-100 content"], "inv-user.txt", { type: "text/plain" }),
+			{ title: "inv-user.txt", parent: editorsInbox.uuid },
+		)).right;
+
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+
+		expect(agentsEngine.calls).toHaveLength(1);
+		expect(agentsEngine.calls[0].ctx.principal.email).toBe(userCtx.principal.email);
+		expect(agentsEngine.calls[0].ctx.principal.groups).toEqual(["editors"]);
+		const updatedUserFile = (await nodeService.get(adminCtx, userFile.uuid)).right;
+		expect(updatedUserFile.aspects).toEqual(["invoice"]);
+		expect(updatedUserFile.properties).toEqual({ "invoice:number": "INV-100" });
+		expect(updatedUserFile.propertiesExtraction).toMatchObject({
+			status: "applied",
+			aspect: "invoice",
+		});
+
+		// 2. API key upload (email apikey@antbox.io, group "editors") -> runs via actorGroups without elevating to admins (E2-1)
+		const apiKeyCtx: AuthenticationContext = {
+			tenant: "test",
+			mode: "Direct",
+			principal: {
+				email: Users.API_KEY_USER_EMAIL,
+				groups: ["editors"],
+				apiKeyUuid: "api-key-1",
+			},
+		};
+		const apiKeyFile = (await nodeService.createFile(
+			apiKeyCtx,
+			new File(["Invoice INV-200 via API key"], "inv-key.txt", { type: "text/plain" }),
+			{ title: "inv-key.txt", parent: editorsInbox.uuid },
+		)).right;
+
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+
+		expect(agentsEngine.calls).toHaveLength(2);
+		expect(agentsEngine.calls[1].ctx.principal.email).toBe(Users.API_KEY_USER_EMAIL);
+		expect(agentsEngine.calls[1].ctx.principal.groups).toEqual(["editors"]);
+		expect(agentsEngine.calls[1].ctx.principal.groups).not.toContain(Groups.ADMINS_GROUP_UUID);
+		const updatedApiKeyFile = (await nodeService.get(adminCtx, apiKeyFile.uuid)).right;
+		expect(updatedApiKeyFile.aspects).toEqual(["invoice"]);
+
+		// 3. Unknown user and inactive user without actorGroups -> skipped, 0 model calls (E2-4)
+		await usersService.createUser(adminCtx, {
+			email: "inactive@test.com",
+			title: "Inactive User",
+			group: "editors",
+			groups: ["editors"],
+			active: false,
+		});
+		const extraFile = (await nodeService.createFile(
+			adminCtx,
+			new File(["Invoice INV-300"], "inv-extra.txt", { type: "text/plain" }),
+			{ title: "inv-extra.txt", parent: editorsInbox.uuid },
+		)).right;
+		await ragService.idle();
+		await extractionService.idle();
+		const callsAfterSetup = agentsEngine.calls.length;
+
+		bus.publish(new EmbeddingCreatedEvent("ghost@test.com", "test", extraFile.uuid));
+		bus.publish(new EmbeddingCreatedEvent("inactive@test.com", "test", extraFile.uuid));
+		await Promise.resolve();
+		await extractionService.idle();
+		expect(agentsEngine.calls).toHaveLength(callsAfterSetup);
+	});
+
+	it("limits automatic extraction concurrency to 2 per tenant and coalesces duplicate node events (E2-3)", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			bus,
+			agentsEngine,
+			extractionService,
+		} = await createFixture();
+
+		extractionService.subscribeToEvents(bus);
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "note",
+			title: "Note",
+			description: "Simple note",
+			filters: [],
+			properties: [],
+		});
+
+		const inbox = (await nodeService.create(adminCtx, {
+			title: "Batch Inbox",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			extractProperties: ["note"],
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: ["Read", "Write", "Export"],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		const uuids: string[] = [];
+		for (let i = 0; i < 4; i++) {
+			const f = (await nodeService.createFile(
+				userCtx,
+				new File(["note"], `note-${i}.txt`, { type: "text/plain" }),
+				{ title: `note-${i}.txt`, parent: inbox.uuid },
+			)).right;
+			await repository.saveContent(f.uuid, { markdown: `Note ${i} body` });
+			uuids.push(f.uuid);
+		}
+
+		let inFlight = 0;
+		let maxInFlight = 0;
+		agentsEngine.handler = async () => {
+			inFlight++;
+			if (inFlight > maxInFlight) maxInFlight = inFlight;
+			await new Promise((r) => setTimeout(r, 30));
+			inFlight--;
+			return right({
+				role: "model",
+				parts: [{ text: JSON.stringify({ aspect: "note", properties: {} }) }],
+			});
+		};
+
+		// Publish 4 distinct nodes + duplicate of pending node 3
+		for (const u of uuids) {
+			bus.publish(
+				new EmbeddingCreatedEvent(userCtx.principal.email, userCtx.tenant, u, ["editors"]),
+			);
+		}
+		bus.publish(
+			new EmbeddingCreatedEvent(userCtx.principal.email, userCtx.tenant, uuids[3], ["editors"]),
+		);
+
+		await Promise.resolve();
+		await extractionService.idle();
+
+		expect(maxInFlight).toBe(2);
+		expect(agentsEngine.calls).toHaveLength(4);
 	});
 });

@@ -5,6 +5,7 @@ import type { DuplicatedNodeError } from "./duplicated_node_error.ts";
 import type { AntboxError } from "shared/antbox_error.ts";
 import { NodeLike } from "domain/node_like.ts";
 import type { Embedding } from "./embedding.ts";
+import type { PropertiesExtractionSummary } from "./node_metadata.ts";
 
 export interface NodeFilterResult {
 	pageToken: number;
@@ -75,6 +76,15 @@ export interface NodeRepository {
 	 * this operation must never create a node.
 	 */
 	touch(uuid: string): Promise<Either<AntboxError, void>>;
+	/**
+	 * Patch only `propertiesExtraction` without changing `modifiedTime` or any other stored fields.
+	 * The update must be atomic with respect to other repository writes. Missing nodes return Left;
+	 * this operation must never create a node.
+	 */
+	setPropertiesExtraction(
+		uuid: string,
+		summary: PropertiesExtractionSummary,
+	): Promise<Either<AntboxError, void>>;
 	add(node: NodeLike): Promise<Either<DuplicatedNodeError, void>>;
 	getByFid(fid: string): Promise<Either<NodeNotFoundError, NodeLike>>;
 	getById(uuid: string): Promise<Either<NodeNotFoundError, NodeLike>>;

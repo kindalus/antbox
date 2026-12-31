@@ -9,9 +9,13 @@ import { APP_NAME, APP_VERSION } from "shared/app_metadata.ts";
 import { ValidationError } from "shared/validation_error.ts";
 import { z } from "zod";
 import {
+	getOntologyPlannerSkillDescriptor,
+	getOntologyPlannerSkillResources,
 	loadOntologyPlannerText,
 	ONTOLOGY_PLANNER_DESCRIPTION,
 	ONTOLOGY_PLANNER_SKILL_NAME,
+	ONTOLOGY_PLANNER_SKILL_URI,
+	readOntologyPlannerSkillFile,
 } from "./ontology_planner_skill.ts";
 
 const JSON_RPC_VERSION = "2.0";
@@ -129,6 +133,10 @@ const resourcesReadParamsSchema = z.object({
 	uri: z.string().min(1),
 });
 
+const skillsGetParamsSchema = z.object({
+	uri: z.string().min(1),
+});
+
 const promptsGetParamsSchema = z.object({
 	name: z.string().min(1),
 	arguments: z.record(z.string(), z.string()).optional(),
@@ -209,10 +217,17 @@ interface McpToolCallResult {
 	structuredContent?: unknown;
 }
 
+interface McpToolAnnotations {
+	readOnlyHint: boolean;
+	destructiveHint?: boolean;
+	openWorldHint: boolean;
+}
+
 interface McpToolDefinition {
 	name: string;
 	description: string;
 	inputSchema: Record<string, unknown>;
+	annotations: McpToolAnnotations;
 	execute: (rawArgs: unknown, context: McpRequestContext) => Promise<McpToolCallResult>;
 }
 
@@ -458,7 +473,13 @@ async function readSkillResource(
 	};
 }
 
-function parseAntboxUri(uri: string): { kind: "doc" | "node" | "skill"; id: string } | undefined {
+function parseResourceUri(
+	uri: string,
+): { kind: "doc" | "node" | "legacy-skill" | "skill"; id: string } | undefined {
+	if (uri.startsWith("skill://")) {
+		return { kind: "skill", id: uri };
+	}
+
 	try {
 		const parsed = new URL(uri);
 		if (parsed.protocol !== "antbox:") {
@@ -479,7 +500,7 @@ function parseAntboxUri(uri: string): { kind: "doc" | "node" | "skill"; id: stri
 		}
 
 		if (parsed.hostname === "skills") {
-			return { kind: "skill", id };
+			return { kind: "legacy-skill", id };
 		}
 
 		return undefined;
@@ -497,20 +518,14 @@ const mcpResourceTemplates: McpResourceTemplate[] = [
 	},
 ];
 
-const mcpResources: McpResource[] = [
-	...DOCS.filter((doc) => MCP_DOC_RESOURCE_UUIDS.has(doc.uuid)).map((doc) => ({
+const mcpDocResources: McpResource[] = DOCS
+	.filter((doc) => MCP_DOC_RESOURCE_UUIDS.has(doc.uuid))
+	.map((doc) => ({
 		uri: `antbox://docs/${encodeURIComponent(doc.uuid)}`,
 		name: doc.uuid,
 		description: doc.description,
 		mimeType: "text/markdown",
-	})),
-	{
-		uri: `antbox://skills/${encodeURIComponent(ONTOLOGY_PLANNER_SKILL_NAME)}`,
-		name: ONTOLOGY_PLANNER_SKILL_NAME,
-		description: ONTOLOGY_PLANNER_DESCRIPTION,
-		mimeType: "text/markdown",
-	},
-];
+	}));
 
 export const mcpPrompts: McpPromptDefinition[] = [
 	{
@@ -560,21 +575,127 @@ function toolStructuredErrorResult(payload: Record<string, unknown>): McpToolCal
 	};
 }
 
+const ASPECT_JSON_SCHEMA_DEFS = {
+	aspect: {
+		type: "object",
+		required: ["uuid", "title"],
+		properties: {
+			uuid: {
+				type: "string",
+				pattern: "^([a-z][a-z0-9-]{3,}|--[a-z][a-z0-9-]+--)$",
+				description:
+					"Kebab-case, at least 4 characters. The --name-- form is for built-in aspects.",
+			},
+			title: { type: "string", minLength: 3 },
+			description: { type: "string" },
+			labels: {
+				type: "object",
+				additionalProperties: { type: "string" },
+				description: "Titles by BCP 47 language tag.",
+			},
+			aliases: { type: "array", items: { type: "string" } },
+			scopeNote: { type: "string", description: "What the aspect includes and excludes." },
+			extends: {
+				type: "array",
+				items: { type: "string" },
+				description: "Parent aspect UUIDs. No cycles.",
+			},
+			refinements: {
+				type: "object",
+				description:
+					"Tighter rules for inherited properties, keyed by definingAspect:property.",
+				additionalProperties: {
+					type: "object",
+					additionalProperties: false,
+					properties: {
+						required: { const: true },
+						readonly: { const: true },
+						validationList: { type: "array", items: { type: ["string", "number"] } },
+						validationRegex: { type: "string" },
+						validationFilters: { type: "array" },
+						minItems: { type: "integer", minimum: 1 },
+						maxItems: { type: "integer", minimum: 2 },
+					},
+				},
+			},
+			locations: {
+				type: "array",
+				minItems: 1,
+				items: { type: "string", pattern: "^/" },
+				description: "Auto-filing path templates, most specific first.",
+			},
+			locationPolicy: { enum: ["existing", "create-if-missing"] },
+			filters: { type: "array", description: "Filter array a node must satisfy. No fulltext." },
+			properties: { type: "array", items: { $ref: "#/$defs/property" } },
+		},
+	},
+	property: {
+		type: "object",
+		required: ["name", "title", "type"],
+		properties: {
+			name: { type: "string", pattern: "^[a-z][a-z0-9-]{2,}$" },
+			title: { type: "string", minLength: 1 },
+			description: { type: "string" },
+			labels: { type: "object", additionalProperties: { type: "string" } },
+			aliases: { type: "array", items: { type: "string" } },
+			type: { enum: ["uuid", "string", "number", "boolean", "object", "array", "date"] },
+			arrayType: {
+				enum: ["string", "number", "uuid"],
+				description: "Required when type is array.",
+			},
+			contentType: { type: "string" },
+			required: { type: "boolean" },
+			readonly: { type: "boolean", description: "Write-once." },
+			searchable: { type: "boolean" },
+			validationRegex: { type: "string" },
+			validationList: { type: "array", items: { type: ["string", "number"] } },
+			validationFilters: { type: "array" },
+			defaultValue: { type: ["string", "number", "boolean"] },
+			target: {
+				anyOf: [
+					{ type: "string" },
+					{ type: "array", minItems: 1, items: { type: "string" } },
+				],
+				description: "Aspect UUIDs accepted by a uuid relation.",
+			},
+			minItems: { type: "integer", minimum: 1 },
+			maxItems: { type: "integer", minimum: 2 },
+			onDelete: {
+				enum: ["restrict", "unset"],
+				description: "uuid relations only. Defaults to restrict.",
+			},
+		},
+	},
+} as const;
+
+const READ_ONLY_TOOL_ANNOTATIONS: McpToolAnnotations = {
+	readOnlyHint: true,
+	openWorldHint: false,
+};
+
+const DESTRUCTIVE_TOOL_ANNOTATIONS: McpToolAnnotations = {
+	readOnlyHint: false,
+	destructiveHint: true,
+	openWorldHint: false,
+};
+
 const mcpTools: McpToolDefinition[] = [
 	{
 		name: "nodes.get",
-		description: "Get node metadata by UUID/FID with permission checks.",
+		description:
+			"Get the metadata of one node (title, type, parent, tags, aspects, and aspect properties) by UUID or FID. Does not return the file text: use nodes_content for that.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["uuid"],
 			properties: {
 				uuid: {
 					type: "string",
 					description: "Node UUID or FID token (--fid--...)",
 				},
 			},
-			required: ["uuid"],
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolGetNodeArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -594,33 +715,37 @@ const mcpTools: McpToolDefinition[] = [
 	},
 	{
 		name: "nodes.find",
-		description: "Search nodes using structured filters or text query.",
+		description:
+			'Search nodes readable by the caller. `filters` as an array: [["field","op",value], ...] combines conditions with AND; [[[...]], [[...]]] is OR between AND groups. Aspect fields are written "aspectUuid:property". Operators: ==, !=, <, <=, >, >=, match, in, not-in, contains, contains-all, contains-any, not-contains, contains-none. The contains family works only on array fields (tags, aspects, related); on text fields `contains` silently matches nothing, so use `match`. `filters` as a string: plain text runs a full-text search; a leading "?" runs a semantic search. Unknown fields return an error. Results are paginated without a total: keep requesting pages until one has fewer than pageSize nodes. Full syntax: antbox://docs/node-querying',
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["filters"],
 			properties: {
 				filters: {
-					description: "Node filters or text query (supports semantic prefix '?')",
+					description:
+						'Filter array or text query. Examples: [["aspects","contains","import-process"]]; [["title","match","invoice"],["mimetype","==","application/pdf"]]; "?customs payment pending"',
 					anyOf: [
-						{ type: "string" },
-						{
-							type: "array",
-							items: {},
-						},
+						{ type: "string", minLength: 1 },
+						{ type: "array", items: { type: "array" } },
 					],
 				},
 				pageSize: {
 					type: "integer",
 					minimum: 1,
 					maximum: 200,
+					default: 20,
+					description: "Nodes per page (default 20, max 200).",
 				},
 				pageToken: {
 					type: "integer",
 					minimum: 1,
+					default: 1,
+					description: "Page number, starting at 1.",
 				},
 			},
-			required: ["filters"],
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolFindNodesArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -650,17 +775,19 @@ const mcpTools: McpToolDefinition[] = [
 	},
 	{
 		name: "nodes.list",
-		description: "List nodes under a parent folder (defaults to root).",
+		description:
+			"List the direct children of a folder (not recursive). Defaults to the root folder. To search across folders or filter by metadata, use nodes_find.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
 			properties: {
 				parent: {
 					type: "string",
-					description: "Parent folder UUID/FID. Defaults to root.",
+					description: "Parent folder UUID or FID token (--fid--...). Defaults to root.",
 				},
 			},
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolListNodesArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -683,9 +810,11 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "nodes.content",
 		description:
-			"Read a node's indexed text body (without YAML frontmatter), truncated to maxChars code points.",
+			"Read the text extracted from a file node, without YAML frontmatter, truncated to maxChars code points. Returns indexed: false with empty text when the node has no extracted text, such as folders or files not yet processed. That does not mean the original file is empty.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["uuid"],
 			properties: {
 				uuid: {
 					type: "string",
@@ -699,9 +828,8 @@ const mcpTools: McpToolDefinition[] = [
 					description: "Maximum Unicode code points to return (default 20000, max 60000).",
 				},
 			},
-			required: ["uuid"],
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolNodeContentArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -752,9 +880,10 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "aspects.list",
 		description:
-			"List all aspects with summary metadata (extends, own property count, locations flag, and optional readable node usage count).",
+			"List all aspects (metadata schemas) with summary metadata: extends, own property count, locations flag, and optional readable node usage count. Call this first to find the aspect UUIDs needed by nodes_find; then call aspects_get for property names.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
 			properties: {
 				withUsage: {
 					type: "boolean",
@@ -763,8 +892,8 @@ const mcpTools: McpToolDefinition[] = [
 						"When true, counts readable nodes carrying each aspect or any descendant.",
 				},
 			},
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolAspectsListArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -829,18 +958,19 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "aspects.get",
 		description:
-			"Get full AspectData together with all effective properties (own and inherited) and their defining aspect.",
+			"Get one aspect with all effective properties (own and inherited) and their defining aspect. Use the defining aspect as the prefix in nodes_find filters. When editing, copy only the stored `properties`, never the inherited ones.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["uuid"],
 			properties: {
 				uuid: {
 					type: "string",
 					description: "Aspect UUID",
 				},
 			},
-			required: ["uuid"],
-			additionalProperties: false,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolAspectsGetArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -893,22 +1023,23 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "aspects.validate",
 		description:
-			"Validate a draft array of new or updated aspects against the current hierarchy overlaid with the draft, without saving.",
+			"Validate new or updated aspects against the current hierarchy overlaid with the draft, without saving. Always call it before aspects_upload. JSON format: antbox://docs/nodes-and-aspects",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["aspects"],
 			properties: {
 				aspects: {
 					type: "array",
 					minItems: 1,
 					maxItems: MAX_DRAFT_ASPECTS,
-					items: { type: "object" },
-					description:
-						"Draft aspects in upload JSON format (createdTime/modifiedTime optional).",
+					description: "Draft aspects. createdTime and modifiedTime are set by the server.",
+					items: { $ref: "#/$defs/aspect" },
 				},
 			},
-			required: ["aspects"],
-			additionalProperties: false,
+			$defs: ASPECT_JSON_SCHEMA_DEFS,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolAspectsDraftArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -939,21 +1070,24 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "aspects.upload",
 		description:
-			"Admin only. Validates a full aspect draft and saves all aspects in topological order (parents before children). Non-atomic: stops on first save error and reports saved and failed aspects.",
+			"Admin only. DESTRUCTIVE: creates aspects, or completely replaces any existing aspect with the same uuid (no merge; omitted properties are lost). Call aspects_validate first and get the user's confirmation before replacing an existing aspect. Saves parents before children. Not atomic: stops at the first save error and reports saved and failed aspects. JSON format: antbox://docs/nodes-and-aspects",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["aspects"],
 			properties: {
 				aspects: {
 					type: "array",
 					minItems: 1,
 					maxItems: MAX_DRAFT_ASPECTS,
-					items: { type: "object" },
-					description: "Aspects in upload JSON format to validate and create/replace.",
+					description:
+						"Complete aspects to create or replace. createdTime and modifiedTime are set by the server.",
+					items: { $ref: "#/$defs/aspect" },
 				},
 			},
-			required: ["aspects"],
-			additionalProperties: false,
+			$defs: ASPECT_JSON_SCHEMA_DEFS,
 		},
+		annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolAspectsDraftArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -1005,33 +1139,32 @@ const mcpTools: McpToolDefinition[] = [
 	{
 		name: "aspects.export",
 		description:
-			"Export stored aspects (or a validated draft array) as OWL or SHACL in Turtle (text/turtle) format.",
+			"Export aspects as OWL or SHACL in Turtle. Exports all stored aspects, or validates and exports the draft in `aspects` when provided. Antbox-specific fields such as filters, locations, onDelete, readonly, and defaultValue are not exported.",
 		inputSchema: {
 			type: "object",
+			additionalProperties: false,
+			required: ["format"],
 			properties: {
 				format: {
 					type: "string",
 					enum: ["owl", "shacl"],
-					description:
-						"Export format: 'owl' (RDFS + lightweight OWL) or 'shacl' (SHACL NodeShapes).",
+					description: "'owl' (RDFS and lightweight OWL) or 'shacl' (SHACL NodeShapes).",
+				},
+				baseIri: {
+					type: "string",
+					description: "Optional IRI prefix replacing the default urn:antbox: prefixes.",
 				},
 				aspects: {
 					type: "array",
 					minItems: 1,
 					maxItems: MAX_DRAFT_ASPECTS,
-					items: { type: "object" },
-					description:
-						"Optional draft aspects to validate and export instead of stored aspects.",
-				},
-				baseIri: {
-					type: "string",
-					description:
-						"Optional IRI prefix overriding urn:antbox:aspect: / urn:antbox:property:.",
+					description: "Optional draft aspects to export instead of the stored ones.",
+					items: { $ref: "#/$defs/aspect" },
 				},
 			},
-			required: ["format"],
-			additionalProperties: false,
+			$defs: ASPECT_JSON_SCHEMA_DEFS,
 		},
+		annotations: READ_ONLY_TOOL_ANNOTATIONS,
 		execute: async (rawArgs, context) => {
 			const parsed = toolAspectsExportArgsSchema.safeParse(rawArgs);
 			if (!parsed.success) {
@@ -1140,10 +1273,13 @@ export async function processMcpRequest(
 					capabilities: {
 						...(context.toolsEnabled ? { tools: {}, prompts: {} } : {}),
 						resources: {},
+						extensions: {
+							"io.modelcontextprotocol/skills": {},
+						},
 					},
 					instructions: context.toolsEnabled
-						? "Use Authorization: Bearer <access_token> on every request for tools, prompts and resources. X-Tenant is optional."
-						: "Authorization: Bearer <access_token> is optional. Without it, MCP exposes resources only and does not expose tools or prompts. X-Tenant is optional.",
+						? "Use Authorization: Bearer <access_token> on every request for tools, prompts and resources. X-Tenant is optional. To design or change Antbox aspects, use the skill at skill://ontology-planner/SKILL.md."
+						: "Authorization: Bearer <access_token> is optional. Without it, MCP exposes resources only and does not expose tools or prompts. X-Tenant is optional. To design or change Antbox aspects, use the skill at skill://ontology-planner/SKILL.md.",
 					...DISCOVER_CACHE,
 				});
 
@@ -1232,6 +1368,7 @@ export async function processMcpRequest(
 						name: tool.name,
 						description: tool.description,
 						inputSchema: tool.inputSchema,
+						annotations: tool.annotations,
 					})),
 					...LIST_CACHE,
 				});
@@ -1274,7 +1411,10 @@ export async function processMcpRequest(
 
 			case "resources/list":
 				return createResultResponse(requestId, {
-					resources: mcpResources,
+					resources: [
+						...mcpDocResources,
+						...(await getOntologyPlannerSkillResources()),
+					],
 					...LIST_CACHE,
 				});
 
@@ -1295,7 +1435,7 @@ export async function processMcpRequest(
 					);
 				}
 
-				const parsedUri = parseAntboxUri(params.data.uri);
+				const parsedUri = parseResourceUri(params.data.uri);
 				if (!parsedUri) {
 					return createJsonRpcErrorResponse(
 						requestId,
@@ -1304,9 +1444,25 @@ export async function processMcpRequest(
 					);
 				}
 
+				if (parsedUri.kind === "skill") {
+					const skillFile = await readOntologyPlannerSkillFile(parsedUri.id);
+					if (!skillFile) {
+						return createJsonRpcErrorResponse(
+							requestId,
+							JSON_RPC_ERROR.INVALID_PARAMS,
+							"Resource not found",
+							{ uri: parsedUri.id },
+						);
+					}
+					return createResultResponse(requestId, {
+						contents: [skillFile],
+						...LIST_CACHE,
+					});
+				}
+
 				const contentOrErr = parsedUri.kind === "doc"
 					? await readDocResource(parsedUri.id)
-					: parsedUri.kind === "skill"
+					: parsedUri.kind === "legacy-skill"
 					? await readSkillResource(parsedUri.id)
 					: await readNodeResource(parsedUri.id, context);
 
@@ -1322,6 +1478,38 @@ export async function processMcpRequest(
 				return createResultResponse(requestId, {
 					contents: [contentOrErr],
 					...(parsedUri.kind === "node" ? NODE_READ_CACHE : DOC_READ_CACHE),
+				});
+			}
+
+			case "skills/list":
+				return createResultResponse(requestId, {
+					skills: [await getOntologyPlannerSkillDescriptor()],
+					...LIST_CACHE,
+				});
+
+			case "skills/get": {
+				const params = skillsGetParamsSchema.safeParse(request.params ?? {});
+				if (!params.success) {
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.INVALID_PARAMS,
+						"Invalid skills/get params",
+						params.error.flatten(),
+					);
+				}
+
+				if (params.data.uri !== ONTOLOGY_PLANNER_SKILL_URI) {
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.INVALID_PARAMS,
+						"Skill not found",
+						{ uri: params.data.uri },
+					);
+				}
+
+				return createResultResponse(requestId, {
+					skill: await getOntologyPlannerSkillDescriptor(),
+					...LIST_CACHE,
 				});
 			}
 

@@ -144,6 +144,8 @@ Always available:
 - `resources/list`
 - `resources/templates/list`
 - `resources/read`
+- `skills/list`
+- `skills/get`
 
 Available only with a valid bearer token:
 
@@ -232,15 +234,31 @@ Built-in prompt:
 
 The following documentation and skill resources are available anonymously:
 
-- `antbox://docs/llms` — platform context for LLMs
-- `antbox://docs/webdav` — WebDAV usage and protocol details
-- `antbox://docs/node-querying` — node search and filtering
-- `antbox://docs/nodes-and-aspects` — node and aspect data model
-- `antbox://docs/overview` — platform overview
-- `antbox://docs/features` — feature modules, actions, HTTP extensions, automatic triggers, and AI
-  tools
-- `antbox://skills/ontology-planner` — full `ontology-planner` skill text and references
-  (`text/markdown`)
+- `antbox://docs/overview` — Executive overview of the Antbox platform
+- `antbox://docs/nodes-and-aspects` — Reference for node types and fields, aspect JSON schema,
+  property validation, inheritance, auto-filing locations, AI property extraction, and OWL/SHACL
+  export
+- `antbox://docs/node-querying` — Filter syntax for `nodes_find`: operators, AND/OR groups, aspect
+  fields, parent-folder filters, full-text and semantic search, pagination
+- `antbox://docs/features` — How to write and upload server-side feature modules through the HTTP
+  API (not executable through MCP)
+- `antbox://docs/llms` — HTTP API playbook for agents with cURL examples
+- `antbox://docs/webdav` — WebDAV desktop mounting guide and protocol details
+- `skill://ontology-planner/SKILL.md` — `ontology-planner` skill instructions (including YAML
+  frontmatter)
+- `skill://ontology-planner/references/rules.md` — modeling rules, limits, and unsupported
+  constructs of Antbox aspects
+- `skill://ontology-planner/references/aspect-reference.md` — aspect upload JSON schema and a
+  validated multi-aspect example
+
+The legacy transition URI `antbox://skills/ontology-planner` remains readable via `resources/read`
+but is omitted from `resources/list`.
+
+## Skills extension (`io.modelcontextprotocol/skills`)
+
+`server/discover` advertises `capabilities.extensions["io.modelcontextprotocol/skills"] = {}` and
+supports `skills/list` and `skills/get` (SEP-2640), returning the parsed YAML frontmatter, SHA-256
+digests, and UTF-8 byte sizes of every file in the `ontology-planner` skill.
 
 Resource template:
 

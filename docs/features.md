@@ -1,9 +1,13 @@
 ---
 name: features
-description: Feature modules, actions, HTTP extensions, automatic triggers, and AI tools
+description: How to write and upload server-side feature modules (actions, HTTP extensions, triggers, AI tools) through the HTTP API. Not executable through MCP
 ---
 
 # Features
+
+> **Scope notice:** This document describes the Antbox **HTTP API** for uploading and executing
+> server-side feature modules. Creating, uploading, or executing features is not available through
+> MCP tools.
 
 Features are executable server-side modules. Each feature is stored as a configuration record with
 metadata and a `run` string containing the runnable function source.
@@ -189,7 +193,7 @@ curl -sS -X POST "$BASE_URL/v2/features/-/upload" \
 - Run action: `POST /v2/actions/{uuid}/-/run` with body `{ uuids: [...], parameters?: {...} }`
 - Every action must declare a required `uuids` parameter as `array<string>` in `parameters`
 - Built-in action `extract_properties` classifies nodes and extracts aspect properties with AI; see
-  [Property Extraction (`extract_properties`)](nodes-and-aspects.md#property-extraction-extract_properties)
+  `antbox://docs/nodes-and-aspects` (section *Property Extraction (`extract_properties`)*)
 
 Automatic triggers (all require `exposeAction: true`):
 

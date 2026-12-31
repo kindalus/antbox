@@ -1,9 +1,14 @@
 ---
 name: llms
-description: Platform context for LLMs
+description: "HTTP API playbook for agents: authentication, nodes, aspects, features, users, and agents, with cURL examples. Most operations are not available as MCP tools"
 ---
 
 # Antbox LLM Playbook
+
+> **Scope notice:** This playbook describes the Antbox **HTTP API** (cURL and server-side SDKs).
+> Most write and administration operations shown here (creating nodes, features, users, groups,
+> agents, workflows, or running `run_code`) are **not** available through MCP tools. Check
+> `tools/list` for the operations exposed on the MCP endpoint.
 
 This file is the practical runtime guide for LLM agents that need to operate Antbox safely and
 effectively.
@@ -285,12 +290,14 @@ export default {
 };
 ```
 
-### Runtime contract for `module`
+### Runtime contract for `run`
 
-Feature execution imports `module` dynamically and uses `module.default` as the runnable feature
-object.
+At upload time, Antbox parses `export default` from the uploaded JavaScript module and stores only
+the declared metadata fields plus the `run` function source (top-level imports and helper functions
+outside `run` are not persisted). Legacy feature records that still contain a full `module` field
+are normalized to `run` on read.
 
-Required in `module.default`:
+Required in the uploaded `export default`:
 
 - metadata fields (`uuid`, `title`, exposure flags, parameters, returnType)
 - `run(ctx, args)` async function
@@ -305,9 +312,9 @@ Required in `module.default`:
 
 Best practice for generation:
 
-- put all metadata inside `module.default`
-- set explicit feature `uuid` in the module for deterministic references
-- keep helper logic inside `run`; only `run` is persisted from the uploaded module
+- put all metadata inside `export default`
+- set explicit feature `uuid` in `export default` for deterministic references
+- keep all helper logic inside `run`; only `run` is persisted from the uploaded module
 - for actions, declare and expect a required `uuids` parameter with `type: "array"` and
   `arrayType: "string"`
 - use `ctx.logger.info/warn/error(...)` for feature logs instead of importing logging helpers
@@ -518,7 +525,7 @@ notation, searches title, description, tags, searchable aspect properties and, w
 the extracted file text, using the database's own engine. The response adds `scores` (uuid to
 relevance, 0 to 1) and lists the best match first. Every OR group must carry the same `fulltext`
 text, or the request returns 400. `fulltext` is a filter only; nodes have no `fulltext` field.
-Matching differs by database (prefixes, stemming); see `docs/node-querying.md`.
+Matching differs by database (prefixes, stemming); see `antbox://docs/node-querying`.
 
 ### Semantic search
 
@@ -548,7 +555,7 @@ Built-in function tools currently available in `AgentsEngine` include:
 - `get_node`
 - `semantic_search`
 - `find_documents` (read-only: `filters` and/or `query` in one call, returns the readable nodes
-  with their stored text and, with filters only, the exact `total`; see `ai-agents`)
+  with their stored text and, with filters only, the exact `total`; internal agents only)
 - `read` (confined to the agent's skills)
 
 The built-in RAG Agent (`--rag-agent--`) uses only `find_documents` and `read`, with the tenant's
@@ -601,20 +608,21 @@ with:
 - `Docs:list`
 - `Docs:get` (requires `uuid`)
 
-### Suggested doc selection by task
+### Documentation resources exposed via MCP
 
-- setup/auth/login -> `getting-started`, `authentication`
-- architecture/internals -> `architecture`, `adapters`
-- nodes/aspects metadata design -> `nodes-and-aspects`
-- feature authoring and execution -> `features`, `templates`
-- AI agent behavior -> `ai-agents`, `agent-sdk`, `agent-skills`
-- semantic/RAG behavior -> `llms`
-- workflow orchestration -> `workflows`
-- security admin entities -> `security-administration`
-- audit and notifications -> `audit`, `notifications`
-- content articles -> `articles`
-- webdav integration -> `webdav`
-- docs endpoint behavior itself -> `documentation-api`
+The following documentation resources are exposed directly on MCP via `resources/read`:
+
+- platform overview -> `antbox://docs/overview`
+- nodes, aspects, validation, inheritance, locations, and OWL/SHACL export ->
+  `antbox://docs/nodes-and-aspects`
+- node search, filter operators, full-text, semantic search, and pagination ->
+  `antbox://docs/node-querying`
+- server-side feature modules (HTTP API) -> `antbox://docs/features`
+- HTTP API playbook and cURL cookbook -> `antbox://docs/llms`
+- WebDAV desktop mounting and protocol -> `antbox://docs/webdav`
+
+When using the HTTP API directly, call `GET /v2/docs` to discover the complete list of server
+documentation topics available under `GET /v2/docs/{uuid}`.
 
 ## 12. Access Control Summary
 
@@ -934,5 +942,5 @@ curl -sS -X POST "$BASE_URL/v2/nodes/-/find" \
 ```bash
 curl -sS "${COMMON[@]}" "$BASE_URL/v2/docs"
 curl -sS "${COMMON[@]}" "$BASE_URL/v2/docs/features"
-curl -sS "${COMMON[@]}" "$BASE_URL/v2/docs/workflows"
+curl -sS "${COMMON[@]}" "$BASE_URL/v2/docs/nodes-and-aspects"
 ```

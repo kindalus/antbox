@@ -1,6 +1,6 @@
 ---
 name: nodes-and-aspects
-description: Nodes and aspects explained
+description: Reference for node types and fields, aspect JSON schema, property validation, inheritance, auto-filing locations, AI property extraction, and OWL/SHACL export
 ---
 
 # Nodes and Aspects
@@ -219,9 +219,9 @@ interface AspectData {
 strings. They are checked against one node at a time, so `fulltext` filters are rejected in both.
 `@field` conditions are checked against that node's parent folder, for example
 `["@aspects", "contains", "reseller"]` limits an aspect to nodes in folders with the `reseller`
-aspect (see [Parent-folder filters](node-querying.md#parent-folder-filters-field)). `${field}`
+aspect (see `antbox://docs/node-querying`, section *Parent-folder filters*). `${field}`
 values read the node itself in `filters` and the node holding the property in `validationFilters`
-(see [Values from the node being evaluated](node-querying.md#values-from-the-node-being-evaluated-field)).
+(see `antbox://docs/node-querying`, section *Values from the node being evaluated*).
 
 ### AspectProperty
 
@@ -323,7 +323,7 @@ validation. Back up affected records before repairing them.
 `searchable` is an optional boolean. When enabled, the property's value is part of the node's
 full-text search metadata when that node is created or updated. Changing an aspect does not reindex
 existing nodes. Searchable object and array values are indexed as JSON text. See
-[Full-text search](node-querying.md#full-text-search).
+`antbox://docs/node-querying` (section *Full-text search*).
 
 ### Example Aspect
 

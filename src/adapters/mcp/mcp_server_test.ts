@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { describe, it } from "bdd";
 import { expect } from "expect";
+import { parse as parseYaml } from "yaml";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
@@ -637,7 +638,7 @@ describe("mcp_server", () => {
 		expect(response?.error?.message).toBe("Method not found: tools/call");
 	});
 
-	it("lists curated documentation resources only with private cache hints", async () => {
+	it("lists curated documentation resources and skill:// resources with private cache hints", async () => {
 		const fixture = await createFixture();
 
 		const response = await processMcpRequest(
@@ -648,16 +649,29 @@ describe("mcp_server", () => {
 		expect(response?.error).toBeUndefined();
 
 		const result = response?.result as ResultEnvelope & {
-			resources: Array<{ name: string }>;
+			resources: Array<{ uri: string; name: string; description: string; mimeType: string }>;
 		};
-		const names = result.resources.map((resource) => resource.name).sort();
+		const uris = result.resources.map((resource) => resource.uri).sort();
 
-		expect(names).toEqual([
+		expect(uris).toEqual([
+			"antbox://docs/features",
+			"antbox://docs/llms",
+			"antbox://docs/node-querying",
+			"antbox://docs/nodes-and-aspects",
+			"antbox://docs/overview",
+			"antbox://docs/webdav",
+			"skill://ontology-planner/SKILL.md",
+			"skill://ontology-planner/references/aspect-reference.md",
+			"skill://ontology-planner/references/rules.md",
+		]);
+		expect(result.resources.map((resource) => resource.name).sort()).toEqual([
 			"features",
 			"llms",
 			"node-querying",
 			"nodes-and-aspects",
 			"ontology-planner",
+			"ontology-planner-aspect-reference",
+			"ontology-planner-rules",
 			"overview",
 			"webdav",
 		]);
@@ -1730,6 +1744,304 @@ describe("mcp_server", () => {
 				fixture.memberContext,
 			);
 			expect(toolResultOf(extraContentRes).isError).toBe(true);
+		});
+	});
+
+	describe("SEP-2640 skills extension and MCP metadata quality", () => {
+		it("advertises io.modelcontextprotocol/skills and serves skill:// resources, skills/list, and skills/get with matching SHA-256 and byte sizes", async () => {
+			const fixture = await createFixture();
+
+			// server/discover declares resources + io.modelcontextprotocol/skills + instructions hint
+			const discoverRes = await processMcpRequest(
+				modernRequest(400, "server/discover"),
+				fixture.memberContext,
+			);
+			const discover = discoverRes?.result as {
+				capabilities: {
+					resources?: unknown;
+					extensions?: Record<string, unknown>;
+				};
+				instructions: string;
+			};
+			expect(discover.capabilities.resources).toEqual({});
+			expect(discover.capabilities.extensions).toEqual({
+				"io.modelcontextprotocol/skills": {},
+			});
+			expect(discover.instructions).toContain("skill://ontology-planner/SKILL.md");
+
+			// skills/list returns ontology-planner with parsed frontmatter, SHA-256 digests, and integer UTF-8 byte sizes
+			const listRes = await processMcpRequest(
+				modernRequest(401, "skills/list"),
+				fixture.anonymousContext,
+			);
+			expect(listRes?.error).toBeUndefined();
+			const listResult = listRes?.result as ResultEnvelope & {
+				skills: Array<{
+					uri: string;
+					frontmatter: Record<string, unknown>;
+					resources: Array<{ uri: string; digest: string; size: number }>;
+				}>;
+			};
+			expect(listResult.resultType).toBe("complete");
+			expect(listResult.cacheScope).toBe("private");
+			expect(listResult.skills).toHaveLength(1);
+
+			const skill = listResult.skills[0];
+			expect(skill.uri).toBe("skill://ontology-planner/SKILL.md");
+			expect(skill.frontmatter.name).toBe("ontology-planner");
+			expect(skill.resources.map((r) => r.uri)).toEqual([
+				"skill://ontology-planner/SKILL.md",
+				"skill://ontology-planner/references/rules.md",
+				"skill://ontology-planner/references/aspect-reference.md",
+			]);
+
+			// skills/get returns the exact same skill object as skills/list
+			const getRes = await processMcpRequest(
+				modernRequest(402, "skills/get", { uri: "skill://ontology-planner/SKILL.md" }),
+				fixture.anonymousContext,
+			);
+			expect(getRes?.error).toBeUndefined();
+			const getResult = getRes?.result as ResultEnvelope & { skill: unknown };
+			expect(getResult.skill).toEqual(skill);
+
+			// Read each skill:// file via resources/read and verify SHA-256, UTF-8 byte size, and YAML frontmatter
+			const encoder = new TextEncoder();
+			for (const entry of skill.resources) {
+				const readRes = await processMcpRequest(
+					modernRequest(403, "resources/read", { uri: entry.uri }),
+					fixture.anonymousContext,
+				);
+				expect(readRes?.error).toBeUndefined();
+				const readResult = readRes?.result as ResultEnvelope & {
+					contents: Array<{ uri: string; mimeType: string; text: string }>;
+				};
+				expect(readResult.contents).toHaveLength(1);
+				const content = readResult.contents[0];
+				expect(content.uri).toBe(entry.uri);
+				expect(content.mimeType).toBe("text/markdown");
+
+				const bytes = encoder.encode(content.text);
+				const copy = new Uint8Array(bytes.byteLength);
+				copy.set(bytes);
+				const digestBuf = await crypto.subtle.digest("SHA-256", copy);
+				const expectedHex = Array.from(
+					new Uint8Array(digestBuf),
+					(b) => b.toString(16).padStart(2, "0"),
+				).join("");
+
+				expect(typeof entry.size).toBe("number");
+				expect(Number.isInteger(entry.size)).toBe(true);
+				expect(entry.size).toBe(bytes.byteLength);
+				expect(entry.digest).toBe(`sha256:${expectedHex}`);
+
+				if (entry.uri === "skill://ontology-planner/SKILL.md") {
+					expect(content.text.startsWith("---\n")).toBe(true);
+					const fmMatch = content.text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+					expect(fmMatch).not.toBeNull();
+					expect(parseYaml(fmMatch![1])).toEqual(skill.frontmatter);
+				}
+			}
+
+			// Section 9 error cases -> -32602
+			for (
+				const req of [
+					modernRequest(404, "resources/read", {
+						uri: "skill://ontology-planner/nao-existe.md",
+					}),
+					modernRequest(405, "skills/get", { uri: "skill://nao-existe/SKILL.md" }),
+					modernRequest(406, "skills/get", {
+						uri: "skill://ontology-planner/references/rules.md",
+					}),
+					modernRequest(407, "skills/get", { uri: "antbox://docs/overview" }),
+				]
+			) {
+				const errRes = await processMcpRequest(req, fixture.anonymousContext);
+				expect(errRes?.error?.code).toBe(-32602);
+				expect(errRes?.result).toBeUndefined();
+			}
+		});
+
+		it("exposes tool annotations, aspect JSON schemas ($defs), updated doc descriptions, and clean doc links", async () => {
+			const fixture = await createFixture();
+
+			const toolsRes = await processMcpRequest(
+				modernRequest(410, "tools/list"),
+				fixture.memberContext,
+			);
+			const toolsResult = toolsRes?.result as {
+				tools: Array<{
+					name: string;
+					description: string;
+					inputSchema: Record<string, unknown>;
+					annotations: {
+						readOnlyHint: boolean;
+						destructiveHint?: boolean;
+						openWorldHint: boolean;
+					};
+				}>;
+			};
+			const tools = toolsResult.tools;
+
+			expect(tools.map((t) => t.name)).toEqual([
+				"nodes.get",
+				"nodes.find",
+				"nodes.list",
+				"nodes.content",
+				"aspects.list",
+				"aspects.get",
+				"aspects.validate",
+				"aspects.upload",
+				"aspects.export",
+			]);
+
+			for (const tool of tools) {
+				expect(tool.annotations.openWorldHint).toBe(false);
+				if (tool.name === "aspects.upload") {
+					expect(tool.annotations.readOnlyHint).toBe(false);
+					expect(tool.annotations.destructiveHint).toBe(true);
+					expect(tool.description).toContain("DESTRUCTIVE");
+				} else {
+					expect(tool.annotations.readOnlyHint).toBe(true);
+					expect(tool.annotations.destructiveHint).toBeUndefined();
+				}
+
+				if (
+					tool.name === "aspects.validate" ||
+					tool.name === "aspects.upload" ||
+					tool.name === "aspects.export"
+				) {
+					const defs = tool.inputSchema.$defs as Record<string, unknown> | undefined;
+					expect(defs?.aspect).toBeDefined();
+					expect(defs?.property).toBeDefined();
+				}
+			}
+
+			// Verify all 6 antbox://docs/* descriptions and ensure no broken .md links or missing antbox://docs/ targets
+			const resourcesRes = await processMcpRequest(
+				modernRequest(411, "resources/list"),
+				fixture.memberContext,
+			);
+			const resourcesResult = resourcesRes?.result as {
+				resources: Array<{ uri: string; name: string; description: string }>;
+			};
+			const resources = resourcesResult.resources;
+			const exposedDocUris = new Set(
+				resources.filter((r) => r.uri.startsWith("antbox://docs/")).map((r) => r.uri),
+			);
+			expect(exposedDocUris.size).toBe(6);
+
+			const byName = new Map(resources.map((r) => [r.name, r.description]));
+			expect(byName.get("overview")).toBe("Executive overview of the Antbox platform");
+			expect(byName.get("nodes-and-aspects")).toBe(
+				"Reference for node types and fields, aspect JSON schema, property validation, inheritance, auto-filing locations, AI property extraction, and OWL/SHACL export",
+			);
+			expect(byName.get("node-querying")).toBe(
+				"Filter syntax for nodes_find: operators, AND/OR groups, aspect fields, parent-folder filters, full-text and semantic search, pagination. Read before writing complex filters",
+			);
+			expect(byName.get("features")).toBe(
+				"How to write and upload server-side feature modules (actions, HTTP extensions, triggers, AI tools) through the HTTP API. Not executable through MCP",
+			);
+			expect(byName.get("llms")).toBe(
+				"HTTP API playbook for agents: authentication, nodes, aspects, features, users, and agents, with cURL examples. Most operations are not available as MCP tools",
+			);
+			expect(byName.get("webdav")).toBe("WebDAV desktop mounting guide and protocol details");
+
+			for (const uri of exposedDocUris) {
+				const readRes = await processMcpRequest(
+					modernRequest(412, "resources/read", { uri }),
+					fixture.anonymousContext,
+				);
+				const readResult = readRes?.result as { contents: Array<{ text: string }> };
+				const text = readResult.contents[0].text;
+				expect(text).not.toMatch(/\]\([^)]*\.md(?:#[^)]*)?\)/);
+				for (const match of text.matchAll(/antbox:\/\/docs\/[a-z0-9-]+/g)) {
+					expect(exposedDocUris.has(match[0])).toBe(true);
+				}
+			}
+		});
+
+		it("executes all 4 documented nodes.find examples and matches '0. Importações' with match (not contains)", async () => {
+			const fixture = await createFixture();
+
+			for (const aspectUuid of ["import-process", "proforma-document", "goods-invoice"]) {
+				const created = await fixture.aspectsService.createAspect(
+					fixture.adminAuthContext,
+					{
+						uuid: aspectUuid,
+						title: aspectUuid,
+						description: `Aspect ${aspectUuid}`,
+						filters: [],
+						properties: [],
+					},
+				);
+				expect(created.isRight()).toBe(true);
+			}
+
+			const folder = await fixture.nodeService.create(fixture.adminAuthContext, {
+				uuid: "imports-root",
+				title: "0. Importações",
+				mimetype: Nodes.FOLDER_MIMETYPE,
+				parent: Nodes.ROOT_FOLDER_UUID,
+				aspects: ["import-process"],
+				permissions: {
+					group: ["Read", "Write", "Export"],
+					authenticated: ["Read"],
+					anonymous: [],
+					advanced: {},
+				},
+			});
+			expect(folder.isRight()).toBe(true);
+
+			// All 4 examples from docs/node-querying.md run without error
+			for (
+				const args of [
+					{ filters: [["aspects", "contains", "import-process"]], pageSize: 50 },
+					{
+						filters: [
+							["title", "match", "factura"],
+							["mimetype", "==", "application/pdf"],
+						],
+					},
+					{
+						filters: [
+							[["aspects", "contains", "proforma-document"]],
+							[["aspects", "contains", "goods-invoice"]],
+						],
+					},
+					{ filters: "?pagamento de impostos aduaneiros" },
+				]
+			) {
+				const res = await processMcpRequest(
+					modernRequest(420, "tools/call", { name: "nodes.find", arguments: args }),
+					fixture.memberContext,
+				);
+				expect(res?.error).toBeUndefined();
+				expect(toolResultOf(res).isError).toBeUndefined();
+			}
+
+			// ["title","match","Import"] finds "0. Importações", whereas ["title","contains","Import"] returns empty
+			const matchRes = await processMcpRequest(
+				modernRequest(421, "tools/call", {
+					name: "nodes.find",
+					arguments: { filters: [["title", "match", "Import"]] },
+				}),
+				fixture.memberContext,
+			);
+			const matchNodes = toolResultOf<{ nodes: Array<{ title: string }> }>(matchRes)
+				.structuredContent?.nodes ?? [];
+			expect(matchNodes.map((n) => n.title)).toContain("0. Importações");
+
+			const containsRes = await processMcpRequest(
+				modernRequest(422, "tools/call", {
+					name: "nodes.find",
+					arguments: { filters: [["title", "contains", "Import"]] },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(containsRes).isError).toBeUndefined();
+			const containsNodes = toolResultOf<{ nodes: Array<{ title: string }> }>(containsRes)
+				.structuredContent?.nodes ?? [];
+			expect(containsNodes).toEqual([]);
 		});
 	});
 });

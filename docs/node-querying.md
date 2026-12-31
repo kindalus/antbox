@@ -1,13 +1,49 @@
 ---
 name: node-querying
-description: Query and search nodes with semantic, metadata, and aspect filters
+description: "Filter syntax for nodes_find: operators, AND/OR groups, aspect fields, parent-folder filters, full-text and semantic search, pagination. Read before writing complex filters"
 ---
 
 # Node Querying
 
-This guide focuses on querying and searching nodes with `run_code` using `NodeServiceProxy.find`.
+This guide covers node filter syntax, full-text search, semantic search, and pagination for the
+MCP `nodes_find` tool (`nodes.find`) and the HTTP `POST /v2/nodes/-/find` endpoint. Examples for
+internal agents using `run_code` appear in a separate section below.
 
-## run_code pattern
+## MCP `nodes_find` examples
+
+Pass these argument objects directly to `nodes_find` (or as the JSON body of `POST /v2/nodes/-/find`):
+
+```json
+[
+  { "filters": [["aspects", "contains", "import-process"]], "pageSize": 50 },
+  { "filters": [["title", "match", "factura"], ["mimetype", "==", "application/pdf"]] },
+  { "filters": [[["aspects", "contains", "proforma-document"]], [["aspects", "contains", "goods-invoice"]]] },
+  { "filters": "?pagamento de impostos aduaneiros" }
+]
+```
+
+- **1D array** (`[[field, op, value], ...]`): combines conditions with **AND**.
+- **2D array** (`[[[...]], [[...]]]`): combines AND groups with **OR**.
+- **Aspect properties**: use `"<definingAspectUuid>:<propertyName>"`.
+- **String query**: plain text runs full-text search; a leading `"?"` runs semantic search.
+- **Pagination**: results do not include a total count. Keep requesting `pageToken: 1, 2, ...`
+  until a page returns fewer than `pageSize` nodes.
+
+### Common mistake: `contains` on text fields
+
+`contains` works **only on array fields** (`tags`, `aspects`, `related`, and array aspect
+properties). On text fields such as `title`, `contains` silently matches nothing without returning
+an error:
+
+- **Wrong (returns empty list):** `["title", "contains", "Import"]`
+- **Correct (matches `"0. Importações"`):** `["title", "match", "Import"]`
+
+## Internal agents (`run_code`)
+
+Internal Antbox agents can also run queries via `run_code` using `NodeServiceProxy.find`. Note that
+`run_code` is not available through MCP.
+
+### `run_code` pattern
 
 All code must export a default async function receiving `{ nodes, aspects }`.
 
@@ -295,8 +331,8 @@ The agents' `find_documents` tool (`findDocuments` in the SDK) combines both kin
 `filters` are resolved like any other search (permissions, `@` parent filters), and its `query`
 ranks the matching nodes by meaning with the same threshold. When semantic search is unavailable
 or fails, the query runs as a full-text search within the same filters and the result says so
-(`mode: "fulltext"`). With filters only, it returns the exact number of matching readable nodes.
-See [AI Agents](ai-agents.md#tools).
+(`mode: "fulltext"`). With filters only, it returns the exact number of matching readable nodes
+(available to internal Antbox agents only; not exposed through MCP).
 
 ### Semantic index
 

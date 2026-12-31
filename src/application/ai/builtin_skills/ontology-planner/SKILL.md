@@ -1,6 +1,6 @@
 ---
 name: ontology-planner
-description: Guide a user through planning, expanding, validating, uploading, and exporting an Antbox aspect/class ontology in Phase 0 (mode) plus four structured phases using sample documents and MCP aspect tools.
+description: Plan, expand, validate, upload, and export an Antbox aspect ontology in structured phases. Use when the user wants to design, extend, review, or export Antbox aspects, classes, properties, or relations.
 ---
 
 # Ontology Planner

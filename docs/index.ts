@@ -35,15 +35,18 @@ export const DOCS: DocInfo[] = [
 	},
 	{
 		uuid: "nodes-and-aspects",
-		description: "Nodes and aspects explained",
+		description:
+			"Reference for node types and fields, aspect JSON schema, property validation, inheritance, auto-filing locations, AI property extraction, and OWL/SHACL export",
 	},
 	{
 		uuid: "node-querying",
-		description: "Query and search nodes with semantic, metadata, and aspect filters",
+		description:
+			"Filter syntax for nodes_find: operators, AND/OR groups, aspect fields, parent-folder filters, full-text and semantic search, pagination. Read before writing complex filters",
 	},
 	{
 		uuid: "features",
-		description: "Feature modules, actions, HTTP extensions, automatic triggers, and AI tools",
+		description:
+			"How to write and upload server-side feature modules (actions, HTTP extensions, triggers, AI tools) through the HTTP API. Not executable through MCP",
 	},
 	{
 		uuid: "ai-agents",
@@ -91,7 +94,8 @@ export const DOCS: DocInfo[] = [
 	},
 	{
 		uuid: "llms",
-		description: "Platform context for LLMs",
+		description:
+			"HTTP API playbook for agents: authentication, nodes, aspects, features, users, and agents, with cURL examples. Most operations are not available as MCP tools",
 	},
 	{
 		uuid: "adapters",

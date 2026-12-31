@@ -1,5 +1,8 @@
 import type { AntboxTenant } from "api/antbox_tenant.ts";
-import type { CreateAspectData } from "application/aspects/aspects_service.ts";
+import {
+	type CreateAspectData,
+	extractCreateAspectData,
+} from "application/aspects/aspects_service.ts";
 import { defaultMiddlewareChain } from "api/default_middleware_chain.ts";
 import { getAuthenticationContext } from "api/get_authentication_context.ts";
 import { getParams } from "api/get_params.ts";
@@ -113,32 +116,22 @@ export async function parseAspectUpload(
 	}
 
 	try {
-		const rawPayload = JSON.parse(await fileOrErr.value.text()) as Partial<CreateAspectData>;
+		const rawPayload = JSON.parse(await fileOrErr.value.text()) as Record<string, unknown>;
 		if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
 			return left(new BadRequestError("Aspect file must contain a JSON object"));
 		}
 
-		const uuidOrErr = resolveUploadUuid(rawPayload.uuid, fileOrErr.value.name, "-", "aspect");
+		const uuidOrErr = resolveUploadUuid(
+			typeof rawPayload.uuid === "string" ? rawPayload.uuid : undefined,
+			fileOrErr.value.name,
+			"-",
+			"aspect",
+		);
 		if (uuidOrErr.isLeft()) {
 			return left(uuidOrErr.value);
 		}
 
-		return right({
-			uuid: uuidOrErr.value,
-			title: rawPayload.title ?? "",
-			...(rawPayload.description !== undefined ? { description: rawPayload.description } : {}),
-			...(rawPayload.labels !== undefined ? { labels: rawPayload.labels } : {}),
-			...(rawPayload.aliases !== undefined ? { aliases: rawPayload.aliases } : {}),
-			...(rawPayload.scopeNote !== undefined ? { scopeNote: rawPayload.scopeNote } : {}),
-			...(rawPayload.extends !== undefined ? { extends: rawPayload.extends } : {}),
-			...(rawPayload.refinements !== undefined ? { refinements: rawPayload.refinements } : {}),
-			...(rawPayload.locations !== undefined ? { locations: rawPayload.locations } : {}),
-			...(rawPayload.locationPolicy !== undefined
-				? { locationPolicy: rawPayload.locationPolicy }
-				: {}),
-			filters: rawPayload.filters ?? [],
-			properties: rawPayload.properties ?? [],
-		});
+		return right(extractCreateAspectData(rawPayload, uuidOrErr.value));
 	} catch (error) {
 		return left(new BadRequestError(`Failed to parse aspect: ${(error as Error).message}`));
 	}

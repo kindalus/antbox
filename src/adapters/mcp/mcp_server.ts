@@ -1,4 +1,6 @@
 import { DOCS, loadDoc } from "../../../docs/index.ts";
+import type { AspectsService } from "application/aspects/aspects_service.ts";
+import { embeddingMarkdownBody } from "application/nodes/node_markdown.ts";
 import type { NodeService } from "application/nodes/node_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import { ForbiddenError, UnauthorizedError } from "shared/antbox_error.ts";
@@ -122,6 +124,14 @@ const resourcesReadParamsSchema = z.object({
 	uri: z.string().min(1),
 });
 
+const promptsGetParamsSchema = z.object({
+	name: z.string().min(1),
+	arguments: z.record(z.string(), z.string()).optional(),
+});
+
+const DEFAULT_NODE_CONTENT_MAX_CHARS = 20_000;
+const MAX_NODE_CONTENT_MAX_CHARS = 60_000;
+
 const toolGetNodeArgsSchema = z.object({
 	uuid: z.string().min(1),
 });
@@ -134,6 +144,23 @@ const toolFindNodesArgsSchema = z.object({
 
 const toolListNodesArgsSchema = z.object({
 	parent: z.string().min(1).optional(),
+});
+
+const toolNodeContentArgsSchema = z.object({
+	uuid: z.string().min(1),
+	maxChars: z.number().int().min(1).max(MAX_NODE_CONTENT_MAX_CHARS).optional(),
+});
+
+const toolAspectsListArgsSchema = z.object({
+	withUsage: z.boolean().optional(),
+});
+
+const toolAspectsGetArgsSchema = z.object({
+	uuid: z.string().min(1),
+});
+
+const toolAspectsDraftArgsSchema = z.object({
+	aspects: z.array(z.unknown()).min(1),
 });
 
 type JsonRpcRequestId = string | number;
@@ -191,11 +218,34 @@ interface McpResourceTemplate {
 	mimeType: string;
 }
 
+export interface McpPromptArgument {
+	name: string;
+	description?: string;
+	required?: boolean;
+}
+
+export interface McpPromptMessage {
+	role: "user";
+	content: McpTextContent;
+}
+
+export interface McpPromptDefinition {
+	name: string;
+	description: string;
+	arguments?: McpPromptArgument[];
+	render: (args: Record<string, string>) => Promise<{
+		description: string;
+		messages: McpPromptMessage[];
+	}>;
+}
+
 export interface McpRequestContext {
 	tenant: string;
 	authContext: AuthenticationContext;
 	toolsEnabled: boolean;
 	nodeService: NodeService;
+	aspectsService?: AspectsService;
+	prompts?: McpPromptDefinition[];
 }
 
 export function createJsonRpcErrorResponse(
@@ -413,6 +463,19 @@ const mcpResources: McpResource[] = DOCS.filter((doc) => MCP_DOC_RESOURCE_UUIDS.
 	mimeType: "text/markdown",
 }));
 
+export const mcpPrompts: McpPromptDefinition[] = [];
+
+function toolStructuredErrorResult(payload: Record<string, unknown>): McpToolCallResult {
+	return {
+		isError: true,
+		content: [{
+			type: "text",
+			text: JSON.stringify(payload, null, 2),
+		}],
+		structuredContent: payload,
+	};
+}
+
 const mcpTools: McpToolDefinition[] = [
 	{
 		name: "nodes.get",
@@ -533,6 +596,323 @@ const mcpTools: McpToolDefinition[] = [
 			});
 		},
 	},
+	{
+		name: "nodes.content",
+		description:
+			"Read a node's indexed text body (without YAML frontmatter), truncated to maxChars code points.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				uuid: {
+					type: "string",
+					description: "Node UUID or FID token (--fid--...)",
+				},
+				maxChars: {
+					type: "integer",
+					minimum: 1,
+					maximum: MAX_NODE_CONTENT_MAX_CHARS,
+					default: DEFAULT_NODE_CONTENT_MAX_CHARS,
+					description: "Maximum Unicode code points to return (default 20000, max 60000).",
+				},
+			},
+			required: ["uuid"],
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolNodeContentArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid nodes.content arguments: ${parsed.error.message}`,
+				});
+			}
+
+			const nodeOrErr = await context.nodeService.get(context.authContext, parsed.data.uuid);
+			if (nodeOrErr.isLeft()) {
+				return toolErrorResult(nodeOrErr.value);
+			}
+
+			const contentsOrErr = await context.nodeService.getContents(context.authContext, [
+				nodeOrErr.value.uuid,
+			]);
+			if (contentsOrErr.isLeft()) {
+				return toolErrorResult(contentsOrErr.value);
+			}
+
+			const rawMarkdown = contentsOrErr.value[nodeOrErr.value.uuid];
+			const body = rawMarkdown ? embeddingMarkdownBody(rawMarkdown) : "";
+			if (!rawMarkdown || body.length === 0) {
+				return toolSuccessResult({
+					text: "",
+					indexed: false,
+				});
+			}
+
+			const maxChars = parsed.data.maxChars ?? DEFAULT_NODE_CONTENT_MAX_CHARS;
+			const codePoints = Array.from(body);
+			if (codePoints.length > maxChars) {
+				return toolSuccessResult({
+					text: codePoints.slice(0, maxChars).join(""),
+					indexed: true,
+					truncated: true,
+				});
+			}
+
+			return toolSuccessResult({
+				text: body,
+				indexed: true,
+				truncated: false,
+			});
+		},
+	},
+	{
+		name: "aspects.list",
+		description:
+			"List all aspects with summary metadata (extends, own property count, locations flag, and optional readable node usage count).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				withUsage: {
+					type: "boolean",
+					default: false,
+					description:
+						"When true, counts readable nodes carrying each aspect or any descendant.",
+				},
+			},
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolAspectsListArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid aspects.list arguments: ${parsed.error.message}`,
+				});
+			}
+
+			if (!context.aspectsService) {
+				return toolErrorResult({
+					errorCode: "ServiceUnavailable",
+					message: "Aspects service is not available",
+				});
+			}
+
+			const [aspectsOrErr, hierarchyOrErr] = await Promise.all([
+				context.aspectsService.listAspects(context.authContext),
+				context.aspectsService.getHierarchy(),
+			]);
+			if (aspectsOrErr.isLeft()) {
+				return toolErrorResult(aspectsOrErr.value);
+			}
+			if (hierarchyOrErr.isLeft()) {
+				return toolErrorResult(hierarchyOrErr.value);
+			}
+
+			const hierarchy = hierarchyOrErr.value;
+			const withUsage = parsed.data.withUsage === true;
+			const items = [];
+
+			for (const aspect of aspectsOrErr.value) {
+				let usage: number | undefined;
+				if (withUsage) {
+					const branch = hierarchy.selfAndDescendantsOf(aspect.uuid);
+					const countOrErr = await context.nodeService.count(context.authContext, [
+						["aspects", "contains-any", branch],
+					]);
+					if (countOrErr.isLeft()) {
+						return toolErrorResult(countOrErr.value);
+					}
+					usage = countOrErr.value;
+				}
+
+				items.push({
+					uuid: aspect.uuid,
+					title: aspect.title,
+					...(aspect.description !== undefined ? { description: aspect.description } : {}),
+					extends: aspect.extends ?? [],
+					ownPropertiesCount: aspect.properties.length,
+					hasLocations: Boolean(aspect.locations && aspect.locations.length > 0),
+					...(usage !== undefined ? { usage } : {}),
+				});
+			}
+
+			return toolSuccessResult({ aspects: items });
+		},
+	},
+	{
+		name: "aspects.get",
+		description:
+			"Get full AspectData together with all effective properties (own and inherited) and their defining aspect.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				uuid: {
+					type: "string",
+					description: "Aspect UUID",
+				},
+			},
+			required: ["uuid"],
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolAspectsGetArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid aspects.get arguments: ${parsed.error.message}`,
+				});
+			}
+
+			if (!context.aspectsService) {
+				return toolErrorResult({
+					errorCode: "ServiceUnavailable",
+					message: "Aspects service is not available",
+				});
+			}
+
+			const [aspectOrErr, hierarchyOrErr] = await Promise.all([
+				context.aspectsService.getAspect(context.authContext, parsed.data.uuid),
+				context.aspectsService.getHierarchy(),
+			]);
+			if (aspectOrErr.isLeft()) {
+				return toolErrorResult(aspectOrErr.value);
+			}
+			if (hierarchyOrErr.isLeft()) {
+				return toolErrorResult(hierarchyOrErr.value);
+			}
+
+			const effectiveProperties = hierarchyOrErr.value
+				.effectivePropertiesOf(aspectOrErr.value.uuid)
+				.map((entry) => ({
+					key: entry.key,
+					definedBy: entry.definedBy,
+					inherited: entry.inherited,
+					refined: entry.refined,
+					property: entry.property,
+					...(entry.extraValidationRegexes.length > 0
+						? { extraValidationRegexes: entry.extraValidationRegexes }
+						: {}),
+					...(entry.extraValidationFilters.length > 0
+						? { extraValidationFilters: entry.extraValidationFilters }
+						: {}),
+				}));
+
+			return toolSuccessResult({
+				...aspectOrErr.value,
+				effectiveProperties,
+			});
+		},
+	},
+	{
+		name: "aspects.validate",
+		description:
+			"Validate a draft array of new or updated aspects against the current hierarchy overlaid with the draft, without saving.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				aspects: {
+					type: "array",
+					minItems: 1,
+					items: { type: "object" },
+					description:
+						"Draft aspects in upload JSON format (createdTime/modifiedTime optional).",
+				},
+			},
+			required: ["aspects"],
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolAspectsDraftArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid aspects.validate arguments: ${parsed.error.message}`,
+				});
+			}
+
+			if (!context.aspectsService) {
+				return toolErrorResult({
+					errorCode: "ServiceUnavailable",
+					message: "Aspects service is not available",
+				});
+			}
+
+			const validationOrErr = await context.aspectsService.validateDraft(
+				context.authContext,
+				parsed.data.aspects,
+			);
+			if (validationOrErr.isLeft()) {
+				return toolErrorResult(validationOrErr.value);
+			}
+
+			return toolSuccessResult(validationOrErr.value);
+		},
+	},
+	{
+		name: "aspects.upload",
+		description:
+			"Admin only. Validates a full aspect draft and saves all aspects in topological order (parents before children). Non-atomic: stops on first save error and reports saved and failed aspects.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				aspects: {
+					type: "array",
+					minItems: 1,
+					items: { type: "object" },
+					description: "Aspects in upload JSON format to validate and create/replace.",
+				},
+			},
+			required: ["aspects"],
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolAspectsDraftArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid aspects.upload arguments: ${parsed.error.message}`,
+				});
+			}
+
+			if (!context.aspectsService) {
+				return toolErrorResult({
+					errorCode: "ServiceUnavailable",
+					message: "Aspects service is not available",
+				});
+			}
+
+			const uploadOrErr = await context.aspectsService.uploadDraft(
+				context.authContext,
+				parsed.data.aspects,
+			);
+			if (uploadOrErr.isLeft()) {
+				return toolErrorResult(uploadOrErr.value);
+			}
+
+			const outcome = uploadOrErr.value;
+			if (!outcome.ok) {
+				if (outcome.kind === "validation") {
+					return toolStructuredErrorResult({
+						errorCode: "ValidationError",
+						message: "Aspect draft validation failed; no aspects were saved",
+						results: outcome.results,
+					});
+				}
+				return toolStructuredErrorResult({
+					errorCode: "PartialUploadError",
+					message: `Failed to save aspect '${outcome.failed.uuid}': ${outcome.failed.error}`,
+					saved: outcome.saved,
+					failed: outcome.failed,
+					warnings: outcome.warnings,
+				});
+			}
+
+			return toolSuccessResult({
+				saved: outcome.saved,
+				warnings: outcome.warnings,
+			});
+		},
+	},
 ];
 
 const mcpToolsByName = new Map(mcpTools.map((tool) => [tool.name, tool]));
@@ -608,14 +988,73 @@ export async function processMcpRequest(
 				return createResultResponse(requestId, {
 					supportedVersions: [MCP_PROTOCOL_VERSION],
 					capabilities: {
-						...(context.toolsEnabled ? { tools: {} } : {}),
+						...(context.toolsEnabled ? { tools: {}, prompts: {} } : {}),
 						resources: {},
 					},
 					instructions: context.toolsEnabled
-						? "Use Authorization: Bearer <access_token> on every request for tools and resources. X-Tenant is optional."
-						: "Authorization: Bearer <access_token> is optional. Without it, MCP exposes resources only and does not expose tools. X-Tenant is optional.",
+						? "Use Authorization: Bearer <access_token> on every request for tools, prompts and resources. X-Tenant is optional."
+						: "Authorization: Bearer <access_token> is optional. Without it, MCP exposes resources only and does not expose tools or prompts. X-Tenant is optional.",
 					...DISCOVER_CACHE,
 				});
+
+			case "prompts/list": {
+				if (!context.toolsEnabled) {
+					status = "method_not_found";
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.METHOD_NOT_FOUND,
+						"Method not found: prompts/list",
+					);
+				}
+
+				const activePrompts = context.prompts ?? mcpPrompts;
+				return createResultResponse(requestId, {
+					prompts: activePrompts.map((prompt) => ({
+						name: prompt.name,
+						description: prompt.description,
+						...(prompt.arguments ? { arguments: prompt.arguments } : {}),
+					})),
+					...LIST_CACHE,
+				});
+			}
+
+			case "prompts/get": {
+				if (!context.toolsEnabled) {
+					status = "method_not_found";
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.METHOD_NOT_FOUND,
+						"Method not found: prompts/get",
+					);
+				}
+
+				const params = promptsGetParamsSchema.safeParse(request.params ?? {});
+				if (!params.success) {
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.INVALID_PARAMS,
+						"Invalid prompts/get params",
+						params.error.flatten(),
+					);
+				}
+
+				const activePrompts = context.prompts ?? mcpPrompts;
+				const prompt = activePrompts.find((entry) => entry.name === params.data.name);
+				if (!prompt) {
+					return createJsonRpcErrorResponse(
+						requestId,
+						JSON_RPC_ERROR.INVALID_PARAMS,
+						`Invalid params: unknown prompt '${params.data.name}'`,
+						{
+							errorCode: "PromptNotFound",
+							message: `Prompt '${params.data.name}' not found`,
+						},
+					);
+				}
+
+				const rendered = await prompt.render(params.data.arguments ?? {});
+				return createResultResponse(requestId, rendered);
+			}
 
 			case "tools/list":
 				if (!context.toolsEnabled) {

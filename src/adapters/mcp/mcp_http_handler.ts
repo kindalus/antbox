@@ -281,7 +281,11 @@ function validateTransportHeaders(
 		);
 	}
 
-	if (body.method !== "tools/call" && body.method !== "resources/read") {
+	if (
+		body.method !== "tools/call" &&
+		body.method !== "resources/read" &&
+		body.method !== "prompts/get"
+	) {
 		return undefined;
 	}
 
@@ -298,7 +302,7 @@ function validateTransportHeaders(
 		);
 	}
 
-	const expectedName = body.method === "tools/call" ? body.name : body.uri;
+	const expectedName = body.method === "resources/read" ? body.uri : body.name;
 	if (expectedName === undefined) {
 		return buildHeaderMismatchResponse(
 			requestId,
@@ -631,6 +635,7 @@ export function mcpHttpHandler(
 			authContext,
 			toolsEnabled,
 			nodeService: tenant.nodeService,
+			aspectsService: tenant.aspectsService,
 		});
 
 		if (!response) {

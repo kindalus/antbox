@@ -1137,6 +1137,14 @@ export class NodeService {
 		return this.findService.find(ctx, filters, pageSize, pageToken);
 	}
 
+	/** Counts nodes matching `filters` that `ctx` can read, without loading them. */
+	async count(
+		ctx: AuthenticationContext,
+		filters: NodeFilters,
+	): Promise<Either<AntboxError, number>> {
+		return this.findService.count(ctx, filters);
+	}
+
 	/** True when the tenant can embed queries and store vectors. */
 	supportsSemanticSearch(): boolean {
 		return this.findService.supportsSemanticSearch();

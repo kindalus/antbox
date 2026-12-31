@@ -134,6 +134,39 @@ export class FindService {
 		return this.context.repository.fts(query, { filters: otherFilters, pageSize, pageToken });
 	}
 
+	/**
+	 * Counts nodes matching `filters` that `ctx` has Read permission on, without loading the nodes.
+	 */
+	async count(
+		ctx: AuthenticationContext,
+		filters: NodeFilters,
+	): Promise<Either<AntboxError, number>> {
+		const parsed = NodeFiltersSchema.safeParse(filters);
+		if (!parsed.success) {
+			return left(new BadRequestError("Invalid node filters"));
+		}
+		if (hasSelfReference(parsed.data)) {
+			return left(new BadRequestError(SELF_REFERENCE_FILTER_ERROR));
+		}
+		if (hasFulltextFilter(parsed.data)) {
+			return left(new BadRequestError("Fulltext filters are not supported in count"));
+		}
+
+		const hierarchyOrErr = await this.#aspectHierarchy.get();
+		if (hierarchyOrErr.isLeft()) {
+			return left(hierarchyOrErr.value);
+		}
+
+		const groups = isNodeFilters2D(parsed.data) ? parsed.data : [parsed.data];
+		const rewrittenOrErr = rewriteSearchFilters(groups, hierarchyOrErr.value);
+		if (rewrittenOrErr.isLeft()) {
+			return left(new BadRequestError(rewrittenOrErr.value));
+		}
+
+		const processedFilters = await this.#resolveFilters(ctx, rewrittenOrErr.value);
+		return this.context.repository.countMatching(processedFilters);
+	}
+
 	/** True when the tenant can embed queries and store vectors. */
 	supportsSemanticSearch(): boolean {
 		return this.context.repository.supportsEmbeddings() && !!this.context.embeddingsProvider;

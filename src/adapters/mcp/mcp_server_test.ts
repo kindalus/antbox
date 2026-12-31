@@ -4,12 +4,29 @@ import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configurat
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
 import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import { AspectsService } from "application/aspects/aspects_service.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { APP_NAME, APP_VERSION } from "shared/app_metadata.ts";
-import { MCP_PROTOCOL_VERSION, type McpRequestContext, processMcpRequest } from "./mcp_server.ts";
+import {
+	type JsonRpcResponse,
+	MCP_PROTOCOL_VERSION,
+	type McpPromptDefinition,
+	type McpRequestContext,
+	processMcpRequest,
+} from "./mcp_server.ts";
+
+function toolResultOf<T = unknown>(
+	response: JsonRpcResponse | null,
+): ResultEnvelope & { isError?: boolean; structuredContent?: T } {
+	if (!response || !response.result || typeof response.result !== "object") {
+		throw new Error(`Expected MCP result response, got: ${JSON.stringify(response)}`);
+	}
+	return response.result as ResultEnvelope & { isError?: boolean; structuredContent?: T };
+}
 
 const PROTOCOL_META_KEY = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities";
@@ -42,11 +59,16 @@ interface ResultEnvelope {
 }
 
 async function createFixture() {
+	const configRepo = new InMemoryConfigurationRepository();
+	const repository = new InMemoryNodeRepository();
+	const aspectHierarchy = new AspectHierarchy(configRepo);
+	const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
 	const nodeService = new NodeService({
-		repository: new InMemoryNodeRepository(),
+		repository,
 		storage: new InMemoryStorageProvider(),
 		bus: new InMemoryEventBus(),
-		configRepo: new InMemoryConfigurationRepository(),
+		configRepo,
+		aspectHierarchy,
 	});
 
 	const adminAuthContext: AuthenticationContext = {
@@ -156,9 +178,19 @@ async function createFixture() {
 	const base = {
 		tenant: "default",
 		nodeService,
+		aspectsService,
 	};
 
 	return {
+		repository,
+		nodeService,
+		aspectsService,
+		adminAuthContext,
+		adminContext: {
+			...base,
+			authContext: adminAuthContext,
+			toolsEnabled: true,
+		} satisfies McpRequestContext,
 		memberContext: {
 			...base,
 			authContext: memberAuthContext,
@@ -193,13 +225,14 @@ describe("mcp_server", () => {
 		expect(response?.error).toBeUndefined();
 		const result = response?.result as ResultEnvelope & {
 			supportedVersions: string[];
-			capabilities: { tools?: unknown; resources: unknown };
+			capabilities: { tools?: unknown; prompts?: unknown; resources: unknown };
 			instructions: string;
 		};
 
 		expect(result.supportedVersions).toEqual(["2026-07-28"]);
 		expect(result.capabilities.resources).toBeDefined();
 		expect(result.capabilities.tools).toBeDefined();
+		expect(result.capabilities.prompts).toBeDefined();
 		expect(typeof result.instructions).toBe("string");
 		expect(result.resultType).toBe("complete");
 		expect(result.ttlMs).toBe(0);
@@ -210,7 +243,7 @@ describe("mcp_server", () => {
 		});
 	});
 
-	it("omits tools capability during anonymous discover", async () => {
+	it("omits tools and prompts capabilities during anonymous discover", async () => {
 		const fixture = await createFixture();
 
 		const response = await processMcpRequest(
@@ -220,10 +253,11 @@ describe("mcp_server", () => {
 
 		expect(response?.error).toBeUndefined();
 		const result = response?.result as {
-			capabilities: { tools?: unknown; resources: unknown };
+			capabilities: { tools?: unknown; prompts?: unknown; resources: unknown };
 		};
 		expect(result.capabilities.resources).toBeDefined();
 		expect(result.capabilities.tools).toBeUndefined();
+		expect(result.capabilities.prompts).toBeUndefined();
 	});
 
 	it("requires modern request metadata on every request", async () => {
@@ -465,6 +499,11 @@ describe("mcp_server", () => {
 			"nodes.get",
 			"nodes.find",
 			"nodes.list",
+			"nodes.content",
+			"aspects.list",
+			"aspects.get",
+			"aspects.validate",
+			"aspects.upload",
 		]);
 		expect(result.resultType).toBe("complete");
 		expect(result.ttlMs).toBe(300000);
@@ -744,5 +783,526 @@ describe("mcp_server", () => {
 		);
 		expect(outsiderRestricted?.error?.code).toBe(-32602);
 		expect(outsiderRestricted?.result).toBeUndefined();
+	});
+
+	describe("prompts", () => {
+		const samplePrompt: McpPromptDefinition = {
+			name: "sample-prompt",
+			description: "A test prompt",
+			arguments: [{ name: "mode", description: "Mode", required: false }],
+			render: (args) =>
+				Promise.resolve({
+					description: "A test prompt",
+					messages: [{
+						role: "user",
+						content: { type: "text", text: `mode=${args.mode ?? "default"}` },
+					}],
+				}),
+		};
+
+		it("hides prompts/list and prompts/get when unauthenticated", async () => {
+			const fixture = await createFixture();
+
+			const listRes = await processMcpRequest(
+				modernRequest(100, "prompts/list"),
+				{ ...fixture.anonymousContext, prompts: [samplePrompt] },
+			);
+			expect(listRes?.error?.code).toBe(-32601);
+
+			const getRes = await processMcpRequest(
+				modernRequest(101, "prompts/get", { name: "sample-prompt" }),
+				{ ...fixture.anonymousContext, prompts: [samplePrompt] },
+			);
+			expect(getRes?.error?.code).toBe(-32601);
+		});
+
+		it("lists prompts with private cache hints and renders known prompts", async () => {
+			const fixture = await createFixture();
+			const ctx = { ...fixture.memberContext, prompts: [samplePrompt] };
+
+			const listRes = await processMcpRequest(modernRequest(102, "prompts/list"), ctx);
+			expect(listRes?.error).toBeUndefined();
+			const listResult = listRes?.result as ResultEnvelope & {
+				prompts: Array<{ name: string; description: string; arguments?: unknown[] }>;
+			};
+			expect(listResult.prompts).toEqual([{
+				name: "sample-prompt",
+				description: "A test prompt",
+				arguments: [{ name: "mode", description: "Mode", required: false }],
+			}]);
+			expect(listResult.ttlMs).toBe(300000);
+			expect(listResult.cacheScope).toBe("private");
+
+			const getRes = await processMcpRequest(
+				modernRequest(103, "prompts/get", {
+					name: "sample-prompt",
+					arguments: { mode: "expand" },
+				}),
+				ctx,
+			);
+			expect(getRes?.error).toBeUndefined();
+			const getResult = getRes?.result as ResultEnvelope & {
+				description: string;
+				messages: Array<{ role: string; content: { type: string; text: string } }>;
+			};
+			expect(getResult.description).toBe("A test prompt");
+			expect(getResult.messages).toEqual([{
+				role: "user",
+				content: { type: "text", text: "mode=expand" },
+			}]);
+
+			const unknownRes = await processMcpRequest(
+				modernRequest(104, "prompts/get", { name: "does-not-exist" }),
+				ctx,
+			);
+			expect(unknownRes?.error?.code).toBe(-32602);
+		});
+	});
+
+	describe("nodes.content tool", () => {
+		it("returns stripped body, truncates by code points, reports unindexed nodes, and enforces Read permission", async () => {
+			const fixture = await createFixture();
+
+			// Unindexed node (frontmatter only, empty body)
+			const unindexedRes = await processMcpRequest(
+				modernRequest(200, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "public-file" },
+				}),
+				fixture.memberContext,
+			);
+			expect(unindexedRes?.error).toBeUndefined();
+			expect(toolResultOf(unindexedRes).structuredContent)
+				.toEqual({ text: "", indexed: false });
+
+			// Indexed node with YAML frontmatter and emoji characters
+			await fixture.repository.saveContent("public-file", {
+				markdown: "---\ntitle: public.txt\n---\n\nOlá 🚀🌍 mundo",
+			});
+
+			const fullRes = await processMcpRequest(
+				modernRequest(201, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "public-file" },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(fullRes).structuredContent).toEqual({
+				text: "Olá 🚀🌍 mundo",
+				indexed: true,
+				truncated: false,
+			});
+
+			// Truncate by code points (must not split emoji surrogate pairs)
+			const truncRes = await processMcpRequest(
+				modernRequest(202, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "public-file", maxChars: 6 },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(truncRes).structuredContent).toEqual({
+				text: "Olá 🚀🌍",
+				indexed: true,
+				truncated: true,
+			});
+
+			// Unreadable node returns isError
+			const deniedRes = await processMcpRequest(
+				modernRequest(203, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "restricted-file" },
+				}),
+				fixture.outsiderContext,
+			);
+			expect(toolResultOf(deniedRes).isError).toBe(true);
+
+			// Invalid maxChars returns isError
+			const invalidRes = await processMcpRequest(
+				modernRequest(204, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "public-file", maxChars: 100_000 },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(invalidRes).isError).toBe(true);
+		});
+	});
+
+	describe("aspects tools", () => {
+		it("aspects.list lists summaries and counts only readable nodes (including descendants) when withUsage is true", async () => {
+			const fixture = await createFixture();
+
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "document",
+				title: "Document",
+				description: "Base doc",
+				filters: [],
+				properties: [{ name: "date", title: "Date", type: "date" }],
+			});
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "invoice",
+				title: "Invoice",
+				description: "Fiscal invoice",
+				extends: ["document"],
+				locations: ["/Invoices/"],
+				locationPolicy: "create-if-missing",
+				filters: [],
+				properties: [{ name: "amount", title: "Amount", type: "number" }],
+			});
+
+			// 1 readable invoice in public-folder, 1 unreadable document in restricted-folder
+			await fixture.nodeService.create(fixture.adminAuthContext, {
+				title: "Readable Invoice",
+				parent: "public-folder",
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["invoice"],
+				properties: { "document:date": "2026-01-01", "invoice:amount": 100 },
+			});
+			await fixture.nodeService.create(fixture.adminAuthContext, {
+				title: "Secret Document",
+				parent: "restricted-folder",
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["document"],
+				properties: { "document:date": "2026-01-02" },
+			});
+
+			const memberRes = await processMcpRequest(
+				modernRequest(300, "tools/call", {
+					name: "aspects.list",
+					arguments: { withUsage: true },
+				}),
+				fixture.memberContext,
+			);
+			const memberBody = toolResultOf<{
+				aspects: Array<{
+					uuid: string;
+					extends: string[];
+					ownPropertiesCount: number;
+					hasLocations: boolean;
+					usage?: number;
+				}>;
+			}>(memberRes).structuredContent!;
+
+			// member cannot read restricted-folder, so document counts 1 (the invoice descendant), invoice counts 1
+			const docForMember = memberBody.aspects.find((a) => a.uuid === "document");
+			const invForMember = memberBody.aspects.find((a) => a.uuid === "invoice");
+			expect(docForMember).toMatchObject({
+				uuid: "document",
+				extends: [],
+				ownPropertiesCount: 1,
+				hasLocations: false,
+				usage: 1,
+			});
+			expect(invForMember).toMatchObject({
+				uuid: "invoice",
+				extends: ["document"],
+				ownPropertiesCount: 1,
+				hasLocations: true,
+				usage: 1,
+			});
+
+			// admin can read both -> document usage is 2
+			const adminRes = await processMcpRequest(
+				modernRequest(301, "tools/call", {
+					name: "aspects.list",
+					arguments: { withUsage: true },
+				}),
+				fixture.adminContext,
+			);
+			const adminBody = toolResultOf<{
+				aspects: Array<{ uuid: string; usage?: number }>;
+			}>(adminRes).structuredContent!;
+			expect(adminBody.aspects.find((a) => a.uuid === "document")?.usage).toBe(2);
+
+			// Invalid argument
+			const badRes = await processMcpRequest(
+				modernRequest(302, "tools/call", {
+					name: "aspects.list",
+					arguments: { withUsage: "yes" },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(badRes).isError).toBe(true);
+		});
+
+		it("aspects.get returns full AspectData and effective properties with defining aspect", async () => {
+			const fixture = await createFixture();
+
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "document",
+				title: "Document",
+				description: "Base doc",
+				filters: [],
+				properties: [{ name: "date", title: "Date", type: "date" }],
+			});
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "invoice",
+				title: "Invoice",
+				description: "Invoice",
+				extends: ["document"],
+				filters: [],
+				refinements: { "document:date": { required: true } },
+				properties: [{ name: "amount", title: "Amount", type: "number", required: true }],
+			});
+
+			const getRes = await processMcpRequest(
+				modernRequest(310, "tools/call", {
+					name: "aspects.get",
+					arguments: { uuid: "invoice" },
+				}),
+				fixture.memberContext,
+			);
+			const body = toolResultOf<{
+				uuid: string;
+				effectiveProperties: Array<{
+					key: string;
+					definedBy: string;
+					inherited: boolean;
+					refined: boolean;
+				}>;
+			}>(getRes);
+			expect(body.isError).toBeUndefined();
+			expect(body.structuredContent?.uuid).toBe("invoice");
+			expect(body.structuredContent?.effectiveProperties).toEqual([
+				expect.objectContaining({
+					key: "invoice:amount",
+					definedBy: "invoice",
+					inherited: false,
+				}),
+				expect.objectContaining({
+					key: "document:date",
+					definedBy: "document",
+					inherited: true,
+					refined: true,
+				}),
+			]);
+
+			const missingRes = await processMcpRequest(
+				modernRequest(311, "tools/call", {
+					name: "aspects.get",
+					arguments: { uuid: "does-not-exist" },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(missingRes).isError).toBe(true);
+		});
+
+		it("aspects.validate validates drafts against existing + draft overlay (extends, cycles, widening refinements, draft targets, invalid locations)", async () => {
+			const fixture = await createFixture();
+
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "document",
+				title: "Document",
+				description: "Base document",
+				filters: [],
+				properties: [
+					{
+						name: "status",
+						title: "Status",
+						type: "string",
+						validationList: ["draft", "final"],
+					},
+				],
+			});
+
+			// 1. Valid draft: extends existing `document`, references draft `client` as target, no createdTime/modifiedTime
+			const validRes = await processMcpRequest(
+				modernRequest(320, "tools/call", {
+					name: "aspects.validate",
+					arguments: {
+						aspects: [
+							{
+								uuid: "client",
+								title: "Client",
+								description: "Customer entity",
+								properties: [],
+							},
+							{
+								uuid: "invoice",
+								title: "Invoice",
+								description: "Invoice",
+								extends: ["document"],
+								refinements: { "document:status": { validationList: ["final"] } },
+								locations: ["/Invoices/{document:status}/"],
+								properties: [
+									{
+										name: "customer",
+										title: "Customer",
+										type: "uuid",
+										target: "client",
+									},
+								],
+							},
+						],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const validBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[]; warnings: string[] }>;
+			}>(validRes);
+			expect(validBody.isError).toBeUndefined();
+			expect(validBody.structuredContent?.valid).toBe(true);
+			// Target `client` is in the draft so no "target does not exist" warning!
+			const invoiceResult = validBody.structuredContent?.results.find((r) =>
+				r.uuid === "invoice"
+			);
+			expect(invoiceResult?.errors).toEqual([]);
+			expect(invoiceResult?.warnings.some((w) => w.includes("client"))).toBe(false);
+
+			// Confirm nothing was saved
+			expect(
+				(await fixture.aspectsService.getAspect(fixture.adminAuthContext, "invoice")).isLeft(),
+			).toBe(true);
+
+			// 2. Cycle within draft
+			const cycleRes = await processMcpRequest(
+				modernRequest(321, "tools/call", {
+					name: "aspects.validate",
+					arguments: {
+						aspects: [
+							{ uuid: "alpha", title: "Alpha", extends: ["beta"], properties: [] },
+							{ uuid: "beta", title: "Beta", extends: ["alpha"], properties: [] },
+						],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const cycleBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[] }>;
+			}>(cycleRes).structuredContent!;
+			expect(cycleBody.valid).toBe(false);
+			expect(
+				cycleBody.results.some((r) => r.errors.some((e) => e.toLowerCase().includes("cycle"))),
+			).toBe(true);
+
+			// 3. Widening refinement & invalid location (< 3 char literal segment)
+			const badRes = await processMcpRequest(
+				modernRequest(322, "tools/call", {
+					name: "aspects.validate",
+					arguments: {
+						aspects: [
+							{
+								uuid: "widening-invoice",
+								title: "Widening Invoice",
+								description: "Widens validationList",
+								extends: ["document"],
+								refinements: {
+									"document:status": {
+										validationList: ["draft", "final", "widened"],
+									},
+								},
+								properties: [],
+							},
+							{
+								uuid: "bad-loc-invoice",
+								title: "Bad Loc Invoice",
+								description: "Invalid short literal location",
+								extends: ["document"],
+								locations: ["/AB/"],
+								properties: [],
+							},
+						],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const badBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[] }>;
+			}>(badRes).structuredContent!;
+			expect(badBody.valid).toBe(false);
+			expect(
+				badBody.results.find((r) => r.uuid === "widening-invoice")?.errors.length,
+			).toBeGreaterThan(0);
+			expect(
+				badBody.results.find((r) => r.uuid === "bad-loc-invoice")?.errors.length,
+			).toBeGreaterThan(0);
+		});
+
+		it("aspects.upload enforces admin-only, saves parents before children, and saves nothing on validation errors", async () => {
+			const fixture = await createFixture();
+
+			// 1. Non-admin -> Forbidden (isError: true)
+			const forbiddenRes = await processMcpRequest(
+				modernRequest(330, "tools/call", {
+					name: "aspects.upload",
+					arguments: {
+						aspects: [{ uuid: "note", title: "Note", description: "Note", properties: [] }],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const forbiddenBody = toolResultOf<{ errorCode?: string }>(forbiddenRes);
+			expect(forbiddenBody.isError).toBe(true);
+			expect(forbiddenBody.structuredContent?.errorCode).toBe("ForbiddenError");
+
+			// 2. Validation error saves NOTHING (even valid sibling aspect in same batch)
+			const invalidUploadRes = await processMcpRequest(
+				modernRequest(331, "tools/call", {
+					name: "aspects.upload",
+					arguments: {
+						aspects: [
+							{ uuid: "good-one", title: "Good One", description: "Valid", properties: [] },
+							{
+								uuid: "broken-one",
+								title: "Broken One",
+								extends: ["nonexistent-parent"],
+								properties: [],
+							},
+						],
+					},
+				}),
+				fixture.adminContext,
+			);
+			expect(toolResultOf(invalidUploadRes).isError).toBe(true);
+			expect(
+				(await fixture.aspectsService.getAspect(fixture.adminAuthContext, "good-one")).isLeft(),
+			).toBe(true);
+
+			// 3. Reverse order [child, parent] -> saved topologically ["parent-doc", "child-invoice"]
+			const okRes = await processMcpRequest(
+				modernRequest(332, "tools/call", {
+					name: "aspects.upload",
+					arguments: {
+						aspects: [
+							{
+								uuid: "child-invoice",
+								title: "Child Invoice",
+								extends: ["parent-doc"],
+								properties: [{ name: "total", title: "Total", type: "number" }],
+							},
+							{
+								uuid: "parent-doc",
+								title: "Parent Document",
+								description: "Base",
+								properties: [{ name: "date", title: "Date", type: "date" }],
+							},
+						],
+					},
+				}),
+				fixture.adminContext,
+			);
+			const okBody = toolResultOf<{
+				saved: string[];
+				warnings: Record<string, string[]>;
+			}>(okRes);
+			expect(okBody.isError).toBeUndefined();
+			expect(okBody.structuredContent?.saved).toEqual(["parent-doc", "child-invoice"]);
+			// child-invoice has no description -> warning recorded under child-invoice
+			expect(okBody.structuredContent?.warnings["child-invoice"]?.length).toBeGreaterThan(0);
+
+			expect(
+				(await fixture.aspectsService.getAspect(fixture.adminAuthContext, "parent-doc"))
+					.isRight(),
+			).toBe(true);
+			expect(
+				(await fixture.aspectsService.getAspect(fixture.adminAuthContext, "child-invoice"))
+					.isRight(),
+			).toBe(true);
+		});
 	});
 });

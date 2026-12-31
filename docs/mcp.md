@@ -38,15 +38,15 @@ Missing or invalid metadata is rejected with HTTP 400 and JSON-RPC error `-32602
 | `Accept: application/json, text/event-stream` | All requests                   | MUST list both media types                                      |
 | `MCP-Protocol-Version`                        | All requests                   | MUST be supported and match the body's `_meta` protocol version |
 | `Mcp-Method`                                  | All requests                   | MUST match the JSON-RPC `method`                                |
-| `Mcp-Name`                                    | `tools/call`, `resources/read` | MUST match `params.name` / `params.uri`                         |
-| `Authorization: Bearer <token>`               | Optional                       | Antbox API key secret; enables the tools capability             |
+| `Mcp-Name`                                    | `tools/call`, `resources/read`, `prompts/get` | MUST match `params.name` / `params.uri`                         |
+| `Authorization: Bearer <token>`               | Optional                       | Antbox API key secret; enables tools and prompts capabilities   |
 | `X-Tenant: <tenant-name>`                     | Optional                       | Tenant selection                                                |
 
 Header names are case-insensitive; header values are compared to the body case-sensitively.
 
-`Mcp-Name` is conditionally required: it MUST be present for `tools/call` and `resources/read`,
-where it must match `params.name` and `params.uri` respectively, and it MUST be omitted for every
-other method.
+`Mcp-Name` is conditionally required: it MUST be present for `tools/call`, `resources/read`, and
+`prompts/get`, where it must match `params.name`, `params.uri`, and `params.name` respectively, and
+it MUST be omitted for every other method.
 
 A value that cannot be carried safely as a plain ASCII header value is Base64-encoded from its UTF-8
 representation using the sentinel form `=?base64?{Base64EncodedValue}?=`. The `=?base64?` prefix and
@@ -62,9 +62,10 @@ rejected with HTTP 400 and JSON-RPC error `-32020` (`HeaderMismatch`).
 ## Authentication and tenant selection
 
 - Bearer auth: `Authorization: Bearer <token>`, where `<token>` is an Antbox API key secret
-- A valid bearer token exposes tools and resources
+- A valid bearer token exposes tools, prompts, and resources
 - An invalid bearer token is rejected with HTTP 401
-- Without a bearer token the endpoint runs in resource-only mode and does not advertise tools
+- Without a bearer token the endpoint runs in resource-only mode and does not advertise tools or
+  prompts
 - Cookie auth and query auth are not accepted on this endpoint
 - Tenant selection uses `X-Tenant: <tenant-name>` or `?x-tenant=<tenant-name>`
 - The tenant name must match a configured tenant `name` exactly (for example `demo`, `sandbox`,
@@ -96,6 +97,8 @@ Available only with a valid bearer token:
 
 - `tools/list`
 - `tools/call`
+- `prompts/list`
+- `prompts/get`
 
 Clients must send JSON-RPC requests or notifications only; JSON-RPC response envelopes are rejected.
 A notification that the server accepts returns HTTP 202 with no body.
@@ -126,6 +129,7 @@ Every successful result has `resultType: "complete"` and
 | -------------------------- | ------- | ------------ |
 | `server/discover`          | 0       | `private`    |
 | `tools/list`               | 300000  | `private`    |
+| `prompts/list`             | 300000  | `private`    |
 | `resources/list`           | 300000  | `private`    |
 | `resources/templates/list` | 300000  | `private`    |
 | `resources/read` (docs)    | 300000  | `public`     |
@@ -136,8 +140,28 @@ Every successful result has `resultType: "complete"` and
 - `nodes.get` — read node metadata by UUID/FID
 - `nodes.find` — search nodes by filters or query text
 - `nodes.list` — list nodes under a parent folder
+- `nodes.content` — read a node's indexed text body (without YAML frontmatter), truncated to
+  `maxChars` code points (default 20 000, max 60 000); returns `{ text: "", indexed: false }` when
+  no body is indexed
+- `aspects.list` — list aspects with summary metadata (`extends`, own property count, `hasLocations`)
+  and optional `withUsage: true` counting readable nodes carrying each aspect or its descendants
+- `aspects.get` — read full `AspectData` together with all effective properties (own and inherited)
+  and their defining aspect
+- `aspects.validate` — validate a draft array of new or modified aspects against the current
+  hierarchy overlaid with the draft, without persisting anything
+- `aspects.upload` — admin only; validates the full draft first and saves all aspects in topological
+  order (parents before children), replacing existing UUIDs with upload semantics. The upload is
+  non-atomic: if a save fails midway, execution stops and reports which aspects were saved and which
+  one failed
 
 All tool calls use existing Antbox authorization checks.
+
+## Prompts
+
+Authenticated requests advertise the `prompts` capability and support `prompts/list` and
+`prompts/get`. `prompts/get` requires the `Mcp-Name` header matching `params.name`, accepts optional
+string `arguments`, and returns `{ description, messages: [{ role: "user", content: { type: "text", text } }] }`.
+Unknown prompt names return JSON-RPC error `-32602`.
 
 ## Resources
 

@@ -4,6 +4,8 @@ import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configurat
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
 import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import { AspectsService } from "application/aspects/aspects_service.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import { ApiKeysService } from "application/security/api_keys_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
@@ -147,11 +149,14 @@ function rawStreamPost(
 
 async function createFixture(options: McpHttpOptions = {}): Promise<Fixture> {
 	const configRepo = new InMemoryConfigurationRepository();
+	const aspectHierarchy = new AspectHierarchy(configRepo);
+	const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
 	const nodeService = new NodeService({
 		repository: new InMemoryNodeRepository(),
 		storage: new InMemoryStorageProvider(),
 		bus: new InMemoryEventBus(),
 		configRepo,
+		aspectHierarchy,
 	});
 	const apiKeysService = new ApiKeysService(configRepo);
 
@@ -200,6 +205,7 @@ async function createFixture(options: McpHttpOptions = {}): Promise<Fixture> {
 	const tenant = {
 		name: "default",
 		nodeService,
+		aspectsService,
 		apiKeysService,
 	} as unknown as AntboxTenant;
 
@@ -820,5 +826,64 @@ describe("mcp_http_handler", () => {
 		expect(authenticatedTools.status).toBe(200);
 		const toolsPayload = await authenticatedTools.json() as { result: { tools: unknown[] } };
 		expect(toolsPayload.result.tools.length).toBeGreaterThan(0);
+	});
+
+	it("enforces Mcp-Name and authentication for prompts/list and prompts/get", async () => {
+		const fixture = await createFixture();
+
+		// Anonymous prompts/list and prompts/get -> 404 (-32601)
+		const anonList = await fixture.handler(post({ method: "prompts/list" }));
+		expect(anonList.status).toBe(404);
+		expect((await anonList.json() as { error: { code: number } }).error.code).toBe(-32601);
+
+		const anonGet = await fixture.handler(
+			post({
+				method: "prompts/get",
+				params: { name: "ontology-planner" },
+				name: "ontology-planner",
+			}),
+		);
+		expect(anonGet.status).toBe(404);
+
+		// Authenticated prompts/list -> 200
+		const authList = await fixture.handler(
+			post({ method: "prompts/list", token: fixture.validToken }),
+		);
+		expect(authList.status).toBe(200);
+
+		// Missing Mcp-Name on prompts/get -> HTTP 400 (-32020)
+		const missingName = await fixture.handler(
+			post({
+				method: "prompts/get",
+				params: { name: "ontology-planner" },
+				token: fixture.validToken,
+			}),
+		);
+		expect(missingName.status).toBe(400);
+		expect((await missingName.json() as { error: { code: number } }).error.code).toBe(-32020);
+
+		// Mismatched Mcp-Name on prompts/get -> HTTP 400 (-32020)
+		const mismatchName = await fixture.handler(
+			post({
+				method: "prompts/get",
+				params: { name: "ontology-planner" },
+				name: "other-prompt",
+				token: fixture.validToken,
+			}),
+		);
+		expect(mismatchName.status).toBe(400);
+		expect((await mismatchName.json() as { error: { code: number } }).error.code).toBe(-32020);
+
+		// Matching Mcp-Name with unknown prompt -> HTTP 200 (-32602)
+		const unknownPrompt = await fixture.handler(
+			post({
+				method: "prompts/get",
+				params: { name: "unknown-prompt" },
+				name: "unknown-prompt",
+				token: fixture.validToken,
+			}),
+		);
+		expect(unknownPrompt.status).toBe(200);
+		expect((await unknownPrompt.json() as { error: { code: number } }).error.code).toBe(-32602);
 	});
 });

@@ -14,6 +14,8 @@ import type { NodeLike } from "domain/node_like.ts";
 import type { NodeFilters } from "domain/nodes/node_filter.ts";
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
+import { Groups } from "domain/users_groups/groups.ts";
+import { Users } from "domain/users_groups/users.ts";
 import type { AntboxError } from "shared/antbox_error.ts";
 import { BadRequestError, ForbiddenError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
@@ -25,6 +27,67 @@ import { AspectHierarchy } from "./aspect_hierarchy.ts";
 export interface CreateAspectData extends Omit<AspectData, "createdTime" | "modifiedTime"> {}
 
 export type AspectUploadResult = AspectData & { warnings?: string[] };
+
+export interface AspectDraftValidationItem {
+	readonly uuid: string;
+	readonly errors: string[];
+	readonly warnings: string[];
+}
+
+export interface AspectDraftValidationResult {
+	readonly valid: boolean;
+	readonly results: AspectDraftValidationItem[];
+}
+
+export interface AspectDraftUploadSuccess {
+	readonly ok: true;
+	readonly saved: string[];
+	readonly warnings: Record<string, string[]>;
+}
+
+export interface AspectDraftUploadValidationFailure {
+	readonly ok: false;
+	readonly kind: "validation";
+	readonly results: AspectDraftValidationItem[];
+}
+
+export interface AspectDraftUploadPartialFailure {
+	readonly ok: false;
+	readonly kind: "partial";
+	readonly saved: string[];
+	readonly failed: { readonly uuid: string; readonly error: string };
+	readonly warnings: Record<string, string[]>;
+}
+
+export type AspectDraftUploadResult =
+	| AspectDraftUploadSuccess
+	| AspectDraftUploadValidationFailure
+	| AspectDraftUploadPartialFailure;
+
+/**
+ * Extracts the accepted aspect fields from a raw JSON payload, stripping undeclared keys and
+ * filling default empty arrays for `filters` and `properties`.
+ */
+export function extractCreateAspectData(
+	rawPayload: Record<string, unknown>,
+	uuid: string,
+): CreateAspectData {
+	const raw = rawPayload as Partial<CreateAspectData>;
+	return {
+		uuid,
+		title: raw.title ?? "",
+		...(raw.description !== undefined ? { description: raw.description } : {}),
+		...(raw.labels !== undefined ? { labels: raw.labels } : {}),
+		...(raw.aliases !== undefined ? { aliases: raw.aliases } : {}),
+		...(raw.scopeNote !== undefined ? { scopeNote: raw.scopeNote } : {}),
+		...(raw.extends !== undefined ? { extends: raw.extends } : {}),
+		...(raw.refinements !== undefined ? { refinements: raw.refinements } : {}),
+		...(raw.locations !== undefined ? { locations: raw.locations } : {}),
+		...(raw.locationPolicy !== undefined ? { locationPolicy: raw.locationPolicy } : {}),
+		filters: raw.filters ?? [],
+		properties: raw.properties ?? [],
+	};
+}
 
 export interface AspectsServiceOptions {
 	readonly hierarchy?: AspectHierarchy;
@@ -111,6 +174,252 @@ export class AspectsService {
 		allAspects.sort((a, b) => a.title.localeCompare(b.title));
 
 		return right(allAspects);
+	}
+
+	async getHierarchy(): Promise<Either<AntboxError, AspectHierarchySnapshot>> {
+		return this.#hierarchy.get();
+	}
+
+	/**
+	 * Validates a batch of draft aspects without persisting anything.
+	 * Drafts overlay existing stored aspects with the same UUID so cross-references (`extends`,
+	 * refinements, `target`, `locations`, cycles) within the draft are validated together.
+	 * Available to any authenticated (non-anonymous) user.
+	 */
+	async validateDraft(
+		ctx: AuthenticationContext,
+		rawDrafts: readonly unknown[],
+	): Promise<Either<AntboxError, AspectDraftValidationResult>> {
+		if (this.#isAnonymous(ctx)) {
+			return left(new ForbiddenError("Anonymous users cannot validate aspect drafts"));
+		}
+
+		const preparedOrErr = await this.#prepareDraftValidation(rawDrafts);
+		if (preparedOrErr.isLeft()) {
+			return left(preparedOrErr.value);
+		}
+		return right(preparedOrErr.value.result);
+	}
+
+	/**
+	 * Validates an entire draft set and, when error-free, saves aspects in topological order
+	 * (parents before children). Admins only. Non-atomic: if a save fails midway, stops and
+	 * reports which aspects were saved and which one failed.
+	 */
+	async uploadDraft(
+		ctx: AuthenticationContext,
+		rawDrafts: readonly unknown[],
+	): Promise<Either<AntboxError, AspectDraftUploadResult>> {
+		if (!this.#isAdmin(ctx)) {
+			return left(new ForbiddenError("Only admins can upload aspects"));
+		}
+
+		const preparedOrErr = await this.#prepareDraftValidation(rawDrafts);
+		if (preparedOrErr.isLeft()) {
+			return left(preparedOrErr.value);
+		}
+
+		const { result, validDrafts } = preparedOrErr.value;
+		if (!result.valid) {
+			return right({
+				ok: false,
+				kind: "validation",
+				results: result.results,
+			});
+		}
+
+		const ordered = topologicalSortAspects(validDrafts);
+		const warningsByUuid = new Map<string, string[]>(
+			result.results
+				.filter((r) => r.warnings.length > 0)
+				.map((r) => [r.uuid, r.warnings]),
+		);
+
+		const saved: string[] = [];
+		const warnings: Record<string, string[]> = {};
+
+		for (const item of ordered) {
+			const createData = extractCreateAspectData(
+				item as unknown as Record<string, unknown>,
+				item.uuid,
+			);
+			const savedOrErr = await this.createAspect(ctx, createData);
+			if (savedOrErr.isLeft()) {
+				return right({
+					ok: false,
+					kind: "partial",
+					saved,
+					failed: { uuid: item.uuid, error: savedOrErr.value.message },
+					warnings,
+				});
+			}
+			saved.push(savedOrErr.value.uuid);
+			const draftWarnings = warningsByUuid.get(item.uuid);
+			if (draftWarnings && draftWarnings.length > 0) {
+				warnings[item.uuid] = draftWarnings;
+			}
+		}
+
+		return right({
+			ok: true,
+			saved,
+			warnings,
+		});
+	}
+
+	async #prepareDraftValidation(
+		rawDrafts: readonly unknown[],
+	): Promise<
+		Either<AntboxError, { result: AspectDraftValidationResult; validDrafts: AspectData[] }>
+	> {
+		const existingListOrErr = await this.configRepo.list("aspects");
+		if (existingListOrErr.isLeft()) {
+			return left(existingListOrErr.value);
+		}
+		const existingAspects = [...BUILTIN_ASPECTS, ...existingListOrErr.value];
+		const now = new Date().toISOString();
+
+		interface ParsedEntry {
+			readonly uuid: string;
+			readonly errors: string[];
+			readonly warnings: string[];
+			readonly parsed?: AspectData;
+		}
+
+		const entries: ParsedEntry[] = [];
+		const seenUuids = new Set<string>();
+
+		for (const raw of rawDrafts) {
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+				entries.push({
+					uuid: "",
+					errors: ["Aspect must be a JSON object"],
+					warnings: [],
+				});
+				continue;
+			}
+
+			const record = raw as Record<string, unknown>;
+			const rawUuid = typeof record.uuid === "string" ? record.uuid.trim() : "";
+			if (!rawUuid) {
+				entries.push({
+					uuid: "",
+					errors: ["uuid: Aspect uuid is required"],
+					warnings: [],
+				});
+				continue;
+			}
+
+			if (seenUuids.has(rawUuid)) {
+				entries.push({
+					uuid: rawUuid,
+					errors: [`Duplicate aspect uuid in draft: '${rawUuid}'`],
+					warnings: [],
+				});
+				continue;
+			}
+			seenUuids.add(rawUuid);
+
+			const extracted = extractCreateAspectData(record, rawUuid);
+			const candidateInput: AspectData = {
+				...extracted,
+				createdTime: now,
+				modifiedTime: now,
+			};
+
+			const validation = AspectDataSchema.safeParse(candidateInput);
+			if (!validation.success) {
+				entries.push({
+					uuid: rawUuid,
+					errors: validation.error.issues.map((issue) =>
+						issue.path.length > 0
+							? `${issue.path.join(".")}: ${issue.message}`
+							: issue.message
+					),
+					warnings: [],
+				});
+				continue;
+			}
+
+			entries.push({
+				uuid: validation.data.uuid,
+				errors: [],
+				warnings: [],
+				parsed: validation.data as AspectData,
+			});
+		}
+
+		const validDrafts = entries
+			.map((e) => e.parsed)
+			.filter((a): a is AspectData => a !== undefined);
+		const draftUuidSet = new Set(validDrafts.map((a) => a.uuid));
+		const overlayAspects: AspectData[] = [
+			...existingAspects.filter((a) => !draftUuidSet.has(a.uuid)),
+			...validDrafts,
+		];
+
+		const currentHierarchy = new AspectHierarchySnapshot(existingAspects);
+		const overlayHierarchy = new AspectHierarchySnapshot(overlayAspects);
+
+		for (const entry of entries) {
+			if (!entry.parsed) continue;
+			const candidate = entry.parsed;
+
+			const hierarchyErrors = validateAspectInHierarchy(candidate, overlayAspects);
+			entry.errors.push(...hierarchyErrors);
+
+			if (hierarchyErrors.length === 0 && this.#findNodesPage) {
+				const previous = existingAspects.find((a) => a.uuid === candidate.uuid);
+				if (previous !== undefined) {
+					const extendsChanged = !sameStringSet(
+						previous.extends ?? [],
+						candidate.extends ?? [],
+					);
+					if (extendsChanged) {
+						const impactOrErr = await this.#validateExistingNodesForHierarchyChange(
+							candidate.uuid,
+							currentHierarchy,
+							overlayHierarchy,
+						);
+						if (impactOrErr.isLeft()) {
+							entry.errors.push(impactOrErr.value.message);
+						}
+					}
+
+					const newlyLocatedAspects = overlayHierarchy
+						.selfAndDescendantsOf(candidate.uuid)
+						.filter(
+							(uuid) =>
+								currentHierarchy.effectiveLocationsOf(uuid) === undefined &&
+								overlayHierarchy.effectiveLocationsOf(uuid) !== undefined,
+						);
+					if (newlyLocatedAspects.length > 0) {
+						const locImpactOrErr = await this.#validateExistingNodesForLocationConflicts(
+							candidate.uuid,
+							newlyLocatedAspects,
+							overlayHierarchy,
+						);
+						if (locImpactOrErr.isLeft()) {
+							entry.errors.push(locImpactOrErr.value.message);
+						}
+					}
+				}
+			}
+
+			entry.warnings.push(...aspectWarnings(candidate, overlayAspects));
+		}
+
+		const results: AspectDraftValidationItem[] = entries.map((e) => ({
+			uuid: e.uuid,
+			errors: e.errors,
+			warnings: e.warnings,
+		}));
+		const valid = results.every((r) => r.errors.length === 0);
+
+		return right({
+			result: { valid, results },
+			validDrafts,
+		});
 	}
 
 	async updateAspect(
@@ -436,6 +745,60 @@ export class AspectsService {
 	#isAdmin(ctx: AuthenticationContext): boolean {
 		return ctx.principal.groups.includes(ADMINS_GROUP_UUID);
 	}
+
+	#isAnonymous(ctx: AuthenticationContext): boolean {
+		return ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
+			ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID);
+	}
+}
+
+function topologicalSortAspects(aspects: readonly AspectData[]): AspectData[] {
+	const byUuid = new Map(aspects.map((a) => [a.uuid, a]));
+	const inDegree = new Map<string, number>();
+	const children = new Map<string, string[]>();
+
+	for (const aspect of aspects) {
+		inDegree.set(aspect.uuid, 0);
+		children.set(aspect.uuid, []);
+	}
+
+	for (const aspect of aspects) {
+		for (const parentUuid of aspect.extends ?? []) {
+			if (!byUuid.has(parentUuid)) continue;
+			inDegree.set(aspect.uuid, (inDegree.get(aspect.uuid) ?? 0) + 1);
+			children.get(parentUuid)!.push(aspect.uuid);
+		}
+	}
+
+	const queue: string[] = [];
+	for (const aspect of aspects) {
+		if ((inDegree.get(aspect.uuid) ?? 0) === 0) {
+			queue.push(aspect.uuid);
+		}
+	}
+
+	const ordered: AspectData[] = [];
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		ordered.push(byUuid.get(current)!);
+		for (const child of children.get(current) ?? []) {
+			const next = (inDegree.get(child) ?? 1) - 1;
+			inDegree.set(child, next);
+			if (next === 0) {
+				queue.push(child);
+			}
+		}
+	}
+
+	// Fallback for any unexpected cycle (already rejected by validateDraft)
+	if (ordered.length < aspects.length) {
+		const seen = new Set(ordered.map((a) => a.uuid));
+		for (const aspect of aspects) {
+			if (!seen.has(aspect.uuid)) ordered.push(aspect);
+		}
+	}
+
+	return ordered;
 }
 
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {

@@ -21,6 +21,7 @@ interface CurlExample {
 const NAME_PARAMETER_BY_METHOD: Record<string, "name" | "uri"> = {
 	"tools/call": "name",
 	"resources/read": "uri",
+	"prompts/get": "name",
 };
 
 async function readDocs(): Promise<Docs> {

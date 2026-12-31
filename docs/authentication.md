@@ -139,6 +139,35 @@ Subsequent requests must use a JWT signed by a key trusted through the tenant's 
 response does not grant signing authority. Antbox resolves groups on every request from the local
 Antbox user record.
 
+## External Token Validation
+
+External JWTs are verified against the tenant's JWKS and `exp`. Additional claim checks can be
+configured globally in `config.toml` under `[externalTokens]` and overridden per tenant under
+`[tenants.externalTokens]` (or `[externalTokens]` in `tenants.d/<name>.toml`):
+
+```toml
+[externalTokens]
+issuers = ["lightray"]
+audiences = ["antbox"]
+requireTenantClaim = false
+```
+
+- **`issuers`**: when non-empty, `iss` must be one of the listed values. Empty or omitted skips
+  issuer checking (current compatibility mode).
+- **`audiences`**: when non-empty, `aud` (string or string array) must contain one of the listed
+  values. Empty or omitted skips audience checking.
+- **`token_use`**: when present, must be `"access"` (or omitted). ID tokens (`token_use: "id"`) and
+  other token types are always rejected.
+- **`tenant`**: whenever the token carries a `tenant` claim (even if `requireTenantClaim = false`),
+  it is resolved with the same rule as `X-Tenant` (`"default"` maps to the first configured tenant
+  when no tenant is named `"default"`) and must match the request's resolved tenant. Setting
+  `requireTenantClaim = true` also rejects tokens that omit the `tenant` claim.
+- **MCP resource tokens**: any token whose `aud` matches a tenant's configured `mcpOAuth.resource`
+  URL is always rejected on the REST API.
+- **Startup warning**: when `issuers` or `audiences` is not configured, Antbox logs one warning at
+  startup noting that external tokens do not verify issuer or audience.
+- Root login (`iss: "urn:antbox"`) and API keys are unaffected by `[externalTokens]`.
+
 ## Token Expiration
 
 - Root JWTs expire after 4 hours. External JWTs use their issuer's `exp` claim.

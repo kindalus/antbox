@@ -12,7 +12,7 @@ import { ANONYMOUS_USER_EMAIL, ROOT_USER_EMAIL } from "domain/configuration/buil
 import type { AntboxTenant } from "./antbox_tenant.ts";
 import { authenticationMiddleware } from "./authentication_middleware.ts";
 import { getAuthenticationContext } from "./get_authentication_context.ts";
-import { getTenant } from "./get_tenant.ts";
+import { getTenant, resolveTenantByName } from "./get_tenant.ts";
 import { rootHandler } from "./login_handler.ts";
 
 describe("authenticationMiddleware", () => {
@@ -343,5 +343,125 @@ describe("authenticationMiddleware", () => {
 			);
 			expect((await response.json()).principal.email).toBe(ANONYMOUS_USER_EMAIL);
 		}
+	});
+
+	it("enforces external token policy across tenants while leaving root login and API keys intact", async () => {
+		const { publicKey, privateKey } = await generateKeyPair("RS256");
+		const rawJwks = {
+			keys: [{ ...(await exportJWK(publicKey)), alg: "RS256", kid: "shared-key" }],
+		};
+		const tenantNames = [{ name: "vsco" }, { name: "acme" }];
+		const resolveTenantName = (claim: string) => resolveTenantByName(claim, tenantNames)?.name;
+
+		async function makeConfiguredTenant(name: string): Promise<AntboxTenant> {
+			const repo = new InMemoryConfigurationRepository();
+			const usersService = new UsersService(repo);
+			const createdUser = await usersService.createUser(adminCtx, {
+				email: "ana@example.com",
+				title: "Ana Silva",
+				group: "editors",
+				groups: ["editors"],
+				hasWhatsapp: false,
+				active: true,
+			});
+			expect(createdUser.isRight()).toBe(true);
+			const apiKeysService = new ApiKeysService(repo);
+			return {
+				name,
+				rootPasswd: "test-password",
+				symmetricKey: "shared-test-symmetric-key",
+				apiKeysService,
+				usersService,
+				externalLoginService: new ExternalLoginService(
+					usersService,
+					{ type: "local", jwks: rawJwks },
+					{
+						tenantName: name,
+						resolveTenantName,
+						issuers: ["lightray"],
+						audiences: ["antbox"],
+						forbiddenAudiences: ["https://vsco.lightray.example/mcp"],
+					},
+				),
+			} as unknown as AntboxTenant;
+		}
+
+		const vsco = await makeConfiguredTenant("vsco");
+		const acme = await makeConfiguredTenant("acme");
+		const tenants = [vsco, acme];
+		const handler = contextHandler(tenants);
+
+		// 1. Valid Lightray token with tenant: "default" works on first tenant (vsco), fails on acme
+		const defaultTenantJwt = await new SignJWT({
+			email: "ana@example.com",
+			tenant: "default",
+		})
+			.setProtectedHeader({ alg: "RS256", kid: "shared-key" })
+			.setIssuedAt()
+			.setIssuer("lightray")
+			.setAudience("antbox")
+			.setExpirationTime("1h")
+			.sign(privateKey);
+
+		const onVsco = await handler(
+			new Request("http://localhost/v2/nodes", {
+				headers: { Authorization: `Bearer ${defaultTenantJwt}`, "X-Tenant": "default" },
+			}),
+		);
+		expect((await onVsco.json()).principal.email).toBe("ana@example.com");
+
+		const onAcme = await handler(
+			new Request("http://localhost/v2/nodes", {
+				headers: { Authorization: `Bearer ${defaultTenantJwt}`, "X-Tenant": "acme" },
+			}),
+		);
+		expect((await onAcme.json()).principal.email).toBe(ANONYMOUS_USER_EMAIL);
+
+		// 2. MCP OAuth token is rejected on REST API
+		const mcpJwt = await new SignJWT({
+			email: "ana@example.com",
+			tenant: "vsco",
+			token_use: "access",
+		})
+			.setProtectedHeader({ alg: "RS256", kid: "shared-key" })
+			.setIssuedAt()
+			.setIssuer("lightray")
+			.setAudience("https://vsco.lightray.example/mcp")
+			.setExpirationTime("1h")
+			.sign(privateKey);
+
+		const mcpOnRest = await handler(
+			new Request("http://localhost/v2/nodes", {
+				headers: { Authorization: `Bearer ${mcpJwt}`, "X-Tenant": "vsco" },
+			}),
+		);
+		expect((await mcpOnRest.json()).principal.email).toBe(ANONYMOUS_USER_EMAIL);
+
+		// 3. Root login (urn:antbox) and API keys continue working unchanged
+		const rootJwt = await new SignJWT({})
+			.setProtectedHeader({ alg: "HS256" })
+			.setIssuer("urn:antbox")
+			.setAudience("vsco")
+			.setExpirationTime("1h")
+			.sign(new TextEncoder().encode(vsco.symmetricKey));
+		const rootRes = await handler(
+			new Request("http://localhost/v2/nodes", {
+				headers: { Authorization: `Bearer ${rootJwt}`, "X-Tenant": "vsco" },
+			}),
+		);
+		expect((await rootRes.json()).principal.email).toBe(ROOT_USER_EMAIL);
+
+		const key = await vsco.apiKeysService.createApiKey(adminCtx, {
+			title: "Test Key",
+			group: "editors",
+			active: true,
+		});
+		if (key.isLeft()) throw key.value;
+		const keyRes = await handler(
+			new Request("http://localhost/v2/nodes", {
+				headers: { Authorization: `ApiKey ${key.value.secret}`, "X-Tenant": "vsco" },
+			}),
+		);
+		expect((await keyRes.json()).principal.email).toBe("apikey@antbox.io");
 	});
 });

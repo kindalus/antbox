@@ -6,8 +6,12 @@ import { stub } from "shared/testing/stub.ts";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { Logger } from "shared/logger.ts";
 import { UsersService } from "./users_service.ts";
-import { ExternalLoginService } from "./external_login_service.ts";
+import {
+	ExternalLoginService,
+	type ExternalTokenValidationOptions,
+} from "./external_login_service.ts";
 import type { AuthenticationContext } from "./authentication_context.ts";
+import { resolveTenantByName } from "api/get_tenant.ts";
 import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
 
 describe("ExternalLoginService", () => {
@@ -20,7 +24,7 @@ describe("ExternalLoginService", () => {
 		mode: "Action",
 	};
 
-	async function createFixture() {
+	async function createFixture(validation: ExternalTokenValidationOptions = {}) {
 		const repo = new InMemoryConfigurationRepository();
 		const usersService = new UsersService(repo);
 		const { publicKey, privateKey } = await generateKeyPair("RS256");
@@ -38,10 +42,11 @@ describe("ExternalLoginService", () => {
 			active: true,
 		});
 
-		const service = new ExternalLoginService(usersService, {
-			type: "local",
-			jwks: rawJwks,
-		});
+		const service = new ExternalLoginService(
+			usersService,
+			{ type: "local", jwks: rawJwks },
+			validation,
+		);
 
 		return { privateKey, service };
 	}
@@ -49,13 +54,16 @@ describe("ExternalLoginService", () => {
 	async function signToken(
 		privateKey: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"],
 		claims: Record<string, unknown>,
+		issuer: string | undefined = "external-idp",
 	): Promise<string> {
-		return new SignJWT(claims)
+		const jwt = new SignJWT(claims)
 			.setProtectedHeader({ alg: "RS256", kid: "test-key" })
 			.setIssuedAt()
-			.setIssuer("external-idp")
-			.setExpirationTime("1h")
-			.sign(privateKey);
+			.setExpirationTime("1h");
+		if (issuer !== undefined) {
+			jwt.setIssuer(issuer);
+		}
+		return jwt.sign(privateKey);
 	}
 
 	it("challenge succeeds for a user found by email", async () => {
@@ -167,5 +175,177 @@ describe("ExternalLoginService", () => {
 		} finally {
 			loggerWarn.restore();
 		}
+	});
+
+	it("validates issuer and audience (string and array) when configured", async () => {
+		const { privateKey, service } = await createFixture({
+			issuers: ["lightray"],
+			audiences: ["antbox"],
+		});
+
+		const validStringAud = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(validStringAud)).isRight()).toBe(true);
+
+		const validArrayAud = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: ["other", "antbox"] },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(validArrayAud)).isRight()).toBe(true);
+
+		const wrongIssuer = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			"other-idp",
+		);
+		expect((await service.resolvePrincipal(wrongIssuer)).isLeft()).toBe(true);
+
+		const missingIssuer = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			undefined,
+		);
+		expect((await service.resolvePrincipal(missingIssuer)).isLeft()).toBe(true);
+
+		const wrongAud = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "some-oauth-client" },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(wrongAud)).isLeft()).toBe(true);
+
+		const missingAud = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com" },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(missingAud)).isLeft()).toBe(true);
+	});
+
+	it("accepts token_use absent or 'access' and rejects 'id' or other values", async () => {
+		const { privateKey, service } = await createFixture({
+			issuers: ["lightray"],
+			audiences: ["antbox"],
+		});
+
+		const accessToken = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "antbox", token_use: "access" },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(accessToken)).isRight()).toBe(true);
+
+		for (const tokenUse of ["id", "refresh", "", 123]) {
+			const rejected = await signToken(
+				privateKey,
+				{ email: "john.doe@example.com", aud: "antbox", token_use: tokenUse },
+				"lightray",
+			);
+			const res = await service.resolvePrincipal(rejected);
+			expect(res.isLeft()).toBe(true);
+			if (res.isLeft()) expect(res.value.errorCode).toBe("UnauthorizedError");
+		}
+	});
+
+	it("validates tenant claim using resolved tenant semantics ('default' maps to first tenant)", async () => {
+		const tenants = [{ name: "vsco" }, { name: "acme" }];
+		const resolveTenantName = (claim: string) => resolveTenantByName(claim, tenants)?.name;
+
+		const vsco = await createFixture({
+			tenantName: "vsco",
+			resolveTenantName,
+			issuers: ["lightray"],
+			audiences: ["antbox"],
+			requireTenantClaim: false,
+		});
+		const acme = await createFixture({
+			tenantName: "acme",
+			resolveTenantName,
+			issuers: ["lightray"],
+			audiences: ["antbox"],
+			requireTenantClaim: true,
+		});
+
+		// Missing tenant is allowed when requireTenantClaim is false
+		const noTenant = await signToken(
+			vsco.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			"lightray",
+		);
+		expect((await vsco.service.resolvePrincipal(noTenant)).isRight()).toBe(true);
+
+		// Missing tenant is rejected when requireTenantClaim is true
+		const noTenantAcme = await signToken(
+			acme.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			"lightray",
+		);
+		expect((await acme.service.resolvePrincipal(noTenantAcme)).isLeft()).toBe(true);
+
+		// tenant: "default" resolves to first tenant ("vsco") -> accepted on vsco, rejected on acme
+		const defaultForVsco = await signToken(
+			vsco.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox", tenant: "default" },
+			"lightray",
+		);
+		expect((await vsco.service.resolvePrincipal(defaultForVsco)).isRight()).toBe(true);
+
+		const defaultForAcme = await signToken(
+			acme.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox", tenant: "default" },
+			"lightray",
+		);
+		expect((await acme.service.resolvePrincipal(defaultForAcme)).isLeft()).toBe(true);
+
+		// Wrong tenant is rejected even when requireTenantClaim is false
+		const acmeTokenOnVsco = await signToken(
+			vsco.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox", tenant: "acme" },
+			"lightray",
+		);
+		expect((await vsco.service.resolvePrincipal(acmeTokenOnVsco)).isLeft()).toBe(true);
+
+		// Exact match on second tenant succeeds
+		const acmeTokenOnAcme = await signToken(
+			acme.privateKey,
+			{ email: "john.doe@example.com", aud: "antbox", tenant: "acme" },
+			"lightray",
+		);
+		expect((await acme.service.resolvePrincipal(acmeTokenOnAcme)).isRight()).toBe(true);
+	});
+
+	it("rejects tokens whose audience matches any configured MCP resource URL even without externalTokens config", async () => {
+		const { privateKey, service } = await createFixture({
+			forbiddenAudiences: ["https://vsco.lightray.example/mcp"],
+		});
+
+		for (
+			const aud of [
+				"https://vsco.lightray.example/mcp",
+				"https://VSCO.lightray.example/mcp/",
+				["antbox", "https://vsco.lightray.example/mcp"],
+			]
+		) {
+			const mcpToken = await signToken(
+				privateKey,
+				{ email: "john.doe@example.com", aud, token_use: "access" },
+				"https://vsco.lightray.example",
+			);
+			const res = await service.resolvePrincipal(mcpToken);
+			expect(res.isLeft()).toBe(true);
+			if (res.isLeft()) expect(res.value.errorCode).toBe("UnauthorizedError");
+		}
+
+		// Regular REST token still passes when externalTokens is unconfigured
+		const restToken = await signToken(
+			privateKey,
+			{ email: "john.doe@example.com", aud: "antbox" },
+			"lightray",
+		);
+		expect((await service.resolvePrincipal(restToken)).isRight()).toBe(true);
 	});
 });

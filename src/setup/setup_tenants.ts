@@ -2,17 +2,20 @@ import { Logger } from "shared/logger.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 
 import type { AntboxTenant } from "api/antbox_tenant.ts";
-import type {
-	ModuleConfiguration,
-	ServerConfiguration,
-	TenantConfiguration,
+import { resolveTenantByName } from "api/get_tenant.ts";
+import {
+	canonicalizeResourceUrl,
+	type ExternalTokensConfiguration,
+	type ModuleConfiguration,
+	RootPasswordSchema,
+	type ServerConfiguration,
+	type TenantConfiguration,
 } from "api/http_server_configuration.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import type { StorageProvider } from "application/nodes/storage_provider.ts";
 import type { NodeRepository } from "domain/nodes/node_repository.ts";
 import type { EventStoreRepository } from "domain/audit/event_store_repository.ts";
 import type { ConfigurationRepository } from "domain/configuration/configuration_repository.ts";
-import { RootPasswordSchema } from "api/http_server_configuration.ts";
 import { assertNoLegacySqliteLayout, databaseModules } from "./database_configuration.ts";
 import { providerFrom } from "adapters/module_configuration_parser.ts";
 import { FeaturesService } from "application/features/features_service.ts";
@@ -79,6 +82,36 @@ export async function setupTenants(
 	const adminTenantName = cfg.adminTenantName === undefined
 		? cfg.tenants.find((tenant) => tenant.name === "default")?.name ?? cfg.tenants[0]?.name
 		: cfg.adminTenantName;
+	const tenantDescriptors = cfg.tenants.map((tenant) => ({ name: tenant.name }));
+	const resolveTenantName = (claim: string): string | undefined =>
+		resolveTenantByName(claim, tenantDescriptors)?.name;
+	const mcpResourceAudiences = cfg.tenants
+		.map((tenant) => tenant.mcpOAuth?.resource)
+		.filter((resource): resource is string => typeof resource === "string" && resource.length > 0)
+		.map((resource) => canonicalizeResourceUrl(resource));
+
+	const unverifiedIssuers: string[] = [];
+	const unverifiedAudiences: string[] = [];
+	for (const tenantCfg of cfg.tenants) {
+		const effective = resolveExternalTokensConfig(cfg, tenantCfg);
+		if (!effective.issuers || effective.issuers.length === 0) {
+			unverifiedIssuers.push(tenantCfg.name);
+		}
+		if (!effective.audiences || effective.audiences.length === 0) {
+			unverifiedAudiences.push(tenantCfg.name);
+		}
+	}
+	if (unverifiedIssuers.length > 0 || unverifiedAudiences.length > 0) {
+		const missing: string[] = [];
+		if (unverifiedIssuers.length > 0) missing.push("issuer");
+		if (unverifiedAudiences.length > 0) missing.push("audience");
+		Logger.warn(
+			`External tokens do not verify ${
+				missing.join(" or ")
+			}; configure [externalTokens] issuers and audiences to enforce validation`,
+		);
+	}
+
 	const tenants: AntboxTenant[] = [];
 	const providers = new Set<unknown>();
 	const loadProvider = async <T>(configuration?: ModuleConfiguration): Promise<T | undefined> => {
@@ -88,7 +121,16 @@ export async function setupTenants(
 	};
 	try {
 		for (const tenantCfg of cfg.tenants) {
-			tenants.push(await setupTenant(cfg, tenantCfg, adminTenantName, loadProvider));
+			tenants.push(
+				await setupTenant(
+					cfg,
+					tenantCfg,
+					adminTenantName,
+					resolveTenantName,
+					mcpResourceAudiences,
+					loadProvider,
+				),
+			);
 		}
 		return tenants;
 	} catch (error) {
@@ -107,10 +149,24 @@ export async function setupTenants(
 	}
 }
 
+function resolveExternalTokensConfig(
+	serverCfg: ServerConfiguration,
+	tenantCfg: TenantConfiguration,
+): ExternalTokensConfiguration {
+	return {
+		issuers: tenantCfg.externalTokens?.issuers ?? serverCfg.externalTokens?.issuers,
+		audiences: tenantCfg.externalTokens?.audiences ?? serverCfg.externalTokens?.audiences,
+		requireTenantClaim: tenantCfg.externalTokens?.requireTenantClaim ??
+			serverCfg.externalTokens?.requireTenantClaim,
+	};
+}
+
 async function setupTenant(
 	serverCfg: ServerConfiguration,
 	cfg: TenantConfiguration,
 	adminTenantName: string | null | undefined,
+	resolveTenantName: (claim: string) => string | undefined,
+	mcpResourceAudiences: readonly string[],
 	loadProvider: typeof providerFrom,
 ): Promise<AntboxTenant> {
 	validateTenantLimits(cfg);
@@ -228,7 +284,15 @@ async function setupTenant(
 	const groupsService = new GroupsService(configRepo);
 	const usersService = new UsersService(configRepo);
 	const apiKeysService = new ApiKeysService(configRepo);
-	const externalLoginService = new ExternalLoginService(usersService, externalJwks);
+	const externalTokens = resolveExternalTokensConfig(serverCfg, cfg);
+	const externalLoginService = new ExternalLoginService(usersService, externalJwks, {
+		tenantName: cfg.name,
+		resolveTenantName,
+		issuers: externalTokens.issuers,
+		audiences: externalTokens.audiences,
+		requireTenantClaim: externalTokens.requireTenantClaim,
+		forbiddenAudiences: mcpResourceAudiences,
+	});
 	const aspectsService = new AspectsService(configRepo, {
 		hierarchy: aspectHierarchy,
 		findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {

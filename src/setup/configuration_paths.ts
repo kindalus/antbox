@@ -55,6 +55,13 @@ export function resolveTenantConfigurationPaths(
 	if (tenant.jwks && !tenant.jwks.startsWith("http://") && !tenant.jwks.startsWith("https://")) {
 		tenant.jwks = resolveConfigPath(configDir, tenant.jwks);
 	}
+	if (
+		tenant.mcpOAuth?.jwks &&
+		!tenant.mcpOAuth.jwks.startsWith("http://") &&
+		!tenant.mcpOAuth.jwks.startsWith("https://")
+	) {
+		tenant.mcpOAuth.jwks = resolveConfigPath(configDir, tenant.mcpOAuth.jwks);
+	}
 	if (tenant.ai?.skillsPath) {
 		tenant.ai.skillsPath = resolveConfigPath(configDir, tenant.ai.skillsPath);
 	}

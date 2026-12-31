@@ -51,6 +51,67 @@ export const McpHttpConfigurationSchema = z.object({
 	mcpMaxRequestBodyBytes: McpMaxRequestBodyBytesSchema.optional(),
 });
 
+export const ExternalTokensConfigurationSchema = z.object({
+	issuers: z.array(z.string().trim().min(1)).optional(),
+	audiences: z.array(z.string().trim().min(1)).optional(),
+	requireTenantClaim: z.boolean().optional(),
+}).strict();
+
+export const ServerExternalTokensConfigurationSchema = z.object({
+	externalTokens: ExternalTokensConfigurationSchema.optional(),
+});
+
+export function tryCanonicalizeResourceUrl(raw: string): string | undefined {
+	try {
+		const parsed = new URL(raw.trim());
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		if (parsed.hash) return undefined;
+		const pathname = parsed.pathname.replace(/\/+$/, "");
+		return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
+	} catch {
+		return undefined;
+	}
+}
+
+export function canonicalizeResourceUrl(raw: string): string {
+	const canonical = tryCanonicalizeResourceUrl(raw);
+	if (!canonical) {
+		throw new Error(`Invalid resource URL: ${raw}`);
+	}
+	return canonical;
+}
+
+const HttpUrlSchema = z.string().trim().min(1).refine(
+	(raw) => tryCanonicalizeResourceUrl(raw) !== undefined,
+	"must be a valid http(s) URL without fragment",
+);
+
+export const McpOAuthConfigurationSchema = z.object({
+	resource: HttpUrlSchema,
+	issuer: HttpUrlSchema,
+	jwks: OptionalNonEmptyStringSchema,
+}).strict();
+
+/** External JWT validation policy (server-level default or per-tenant override). */
+export interface ExternalTokensConfiguration {
+	/** Accepted `iss` claim values; empty or omitted skips issuer validation. */
+	issuers?: string[];
+	/** Accepted `aud` claim values; empty or omitted skips audience validation. */
+	audiences?: string[];
+	/** When true, external tokens must carry a `tenant` claim matching the resolved tenant. */
+	requireTenantClaim?: boolean;
+}
+
+/** Per-tenant OAuth resource-server configuration for `/mcp`. */
+export interface McpOAuthConfiguration {
+	/** Canonical MCP resource URL (e.g. `https://tenant.example/mcp`). */
+	resource: string;
+	/** Expected OAuth authorization server issuer URL. */
+	issuer: string;
+	/** Optional JWKS URL or path; defaults to the tenant/server `jwks`. */
+	jwks?: string;
+}
+
 /** Resolved MCP HTTP boundary settings. */
 export interface McpHttpOptions {
 	/** Exact Origin allowlist. Empty means browser requests are rejected. */
@@ -135,6 +196,8 @@ const TenantObjectSchema = z.object({
 	rootPasswd: RootPasswordSchema.optional(),
 	key: OptionalNonEmptyStringSchema,
 	jwks: OptionalNonEmptyStringSchema,
+	externalTokens: ExternalTokensConfigurationSchema.optional(),
+	mcpOAuth: McpOAuthConfigurationSchema.optional(),
 	storage: ModuleConfigurationSchema,
 	database: DatabaseConfigurationSchema,
 	ai: AIConfigurationSchema.optional(),
@@ -188,6 +251,7 @@ export interface ServerConfiguration {
 	rootPasswd?: string;
 	key?: string;
 	jwks?: string;
+	externalTokens?: ExternalTokensConfiguration;
 	tenants: TenantConfiguration[];
 	/** Exact Origin allowlist for the MCP endpoint. Defaults to no allowed origins. */
 	mcpAllowedOrigins?: string[];
@@ -220,6 +284,8 @@ export interface TenantConfiguration {
 	rootPasswd?: string;
 	key?: string;
 	jwks?: string;
+	externalTokens?: ExternalTokensConfiguration;
+	mcpOAuth?: McpOAuthConfiguration;
 	storage: ModuleConfiguration;
 	database: DatabaseConfiguration;
 	ai?: AIConfiguration;

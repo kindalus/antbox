@@ -53,6 +53,16 @@ storage = "pay-as-you-go"
 tokens = 0
 ```
 
+Optional external JWT validation (`[externalTokens]` globally, overridable per tenant under
+`[tenants.externalTokens]` or `[externalTokens]` in `tenants.d/<name>.toml`):
+
+```toml
+[externalTokens]
+issuers = ["lightray"]
+audiences = ["antbox"]
+requireTenantClaim = false
+```
+
 Notes:
 
 - `storage` and `database` are required for every tenant. `database` is

@@ -300,4 +300,59 @@ describe("loadConfiguration", () => {
 			},
 		);
 	});
+
+	it("loads server/tenant externalTokens and tenant mcpOAuth configuration", async () => {
+		await withConfigDir({
+			externalTokens: {
+				issuers: ["lightray"],
+				audiences: ["antbox"],
+				requireTenantClaim: false,
+			},
+			tenants: [
+				{
+					...tenant("vsco"),
+					externalTokens: { requireTenantClaim: true },
+					mcpOAuth: {
+						resource: "https://vsco.lightray.example/mcp",
+						issuer: "https://vsco.lightray.example",
+						jwks: "mcp.jwks",
+					},
+				},
+			],
+		}, async (dir) => {
+			const config = await loadConfiguration(dir);
+			expect(config.externalTokens).toEqual({
+				issuers: ["lightray"],
+				audiences: ["antbox"],
+				requireTenantClaim: false,
+			});
+			expect(config.tenants[0].externalTokens).toEqual({ requireTenantClaim: true });
+			expect(config.tenants[0].mcpOAuth).toEqual({
+				resource: "https://vsco.lightray.example/mcp",
+				issuer: "https://vsco.lightray.example",
+				jwks: join(dir, "mcp.jwks"),
+			});
+		});
+
+		await withConfigDir({
+			externalTokens: { issuers: [""] },
+			tenants: [tenant("default")],
+		}, async (dir) => {
+			await expect(loadConfiguration(dir)).rejects.toThrow("externalTokens");
+		});
+
+		await withConfigDir({
+			tenants: [
+				{
+					...tenant("default"),
+					mcpOAuth: {
+						resource: "not-a-url",
+						issuer: "https://vsco.lightray.example",
+					},
+				},
+			],
+		}, async (dir) => {
+			await expect(loadConfiguration(dir)).rejects.toThrow("mcpOAuth");
+		});
+	});
 });

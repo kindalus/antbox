@@ -24,6 +24,18 @@ export function getTenantBySearchParams(req: Request, tenants: AntboxTenant[]) {
 	return tenants.find((t) => t.name === tenant);
 }
 
+export function resolveTenantByName<T extends { readonly name: string }>(
+	requested: string | undefined,
+	tenants: readonly T[],
+): T | undefined {
+	if (!requested) return tenants[0];
+
+	const namedTenant = tenants.find((tenant) => tenant.name === requested);
+	if (namedTenant) return namedTenant;
+
+	return requested === "default" ? tenants[0] : undefined;
+}
+
 export function resolveTenant(req: Request, tenants: AntboxTenant[]): AntboxTenant | undefined {
 	const params = getQuery(req);
 	const paramTenant = params["x-tenant"];
@@ -31,12 +43,7 @@ export function resolveTenant(req: Request, tenants: AntboxTenant[]): AntboxTena
 
 	const requested = paramTenant?.length ? paramTenant : headerTenant;
 
-	if (!requested) return tenants[0];
-
-	const namedTenant = tenants.find((tenant) => tenant.name === requested);
-	if (namedTenant) return namedTenant;
-
-	return requested === "default" ? tenants[0] : undefined;
+	return resolveTenantByName(requested, tenants);
 }
 
 export function getTenant(req: Request, tenants: AntboxTenant[]) {

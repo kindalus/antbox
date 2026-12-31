@@ -3,6 +3,7 @@ import {
 	DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
 	McpHttpConfigurationSchema,
 	ServerConfiguration,
+	ServerExternalTokensConfigurationSchema,
 } from "api/http_server_configuration.ts";
 import { fileExistsSync } from "shared/os_helpers.ts";
 import { PORT } from "./server_defaults.ts";
@@ -109,8 +110,24 @@ tokens = 0
 		throw error;
 	}
 
+	const externalTokensValidation = ServerExternalTokensConfigurationSchema.safeParse(
+		state.rawConfig,
+	);
+	if (!externalTokensValidation.success) {
+		const details = externalTokensValidation.error.issues.map((issue) => {
+			const field = issue.path.length ? `${issue.path.join(".")}: ` : "";
+			return `${field}${issue.message}`;
+		}).join("; ");
+		const error = new Error(`Invalid configuration at ${state.configPath}: ${details}`);
+		Logger.error(error.message);
+		throw error;
+	}
+
 	const config = {
 		...state.rawConfig,
+		...(externalTokensValidation.data.externalTokens !== undefined
+			? { externalTokens: externalTokensValidation.data.externalTokens }
+			: {}),
 		mcpAllowedOrigins: mcpValidation.data.mcpAllowedOrigins ?? [],
 		mcpMaxRequestBodyBytes: mcpValidation.data.mcpMaxRequestBodyBytes ??
 			DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,

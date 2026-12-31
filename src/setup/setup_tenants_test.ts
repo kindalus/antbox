@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import fs from "node:fs/promises";
 import process from "node:process";
 import { tempPath } from "shared/temp_path.ts";
+import { Logger } from "shared/logger.ts";
+import { stub } from "shared/testing/stub.ts";
 
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import { ADMINS_GROUP_UUID } from "domain/configuration/builtin_groups.ts";
@@ -360,6 +362,112 @@ describe("setupTenants", () => {
 				.toEqual(["repository", "repository/nodes.db"]);
 		} finally {
 			await fs.rm(folder, { recursive: true });
+			await fs.unlink(jwksPath);
+		}
+	});
+
+	it("warns once per startup when externalTokens is unconfigured and wires policy + mcpOAuth forbidden audiences", async () => {
+		const { jwksPath, privateKey } = await createJwksFile();
+		try {
+			// 1. Two tenants without externalTokens -> exactly ONE warning
+			const warnings: string[] = [];
+			const warnStub = stub(Logger, "warn", (msg: unknown) => {
+				if (typeof msg === "string" && msg.includes("External tokens do not verify")) {
+					warnings.push(msg);
+				}
+			});
+			try {
+				await setupTenants({
+					rootPasswd: "global-root",
+					key: "c2VydmVyLXNlY3JldA==",
+					jwks: jwksPath,
+					tenants: [createTenantConfig("vsco"), createTenantConfig("acme")],
+				});
+			} finally {
+				warnStub.restore();
+			}
+			expect(warnings).toHaveLength(1);
+
+			// 2. Configured externalTokens (with per-tenant override and mcpOAuth) -> 0 startup warnings
+			const configuredWarnings: string[] = [];
+			const warnStub2 = stub(Logger, "warn", (msg: unknown) => {
+				if (typeof msg === "string" && msg.includes("External tokens do not verify")) {
+					configuredWarnings.push(msg);
+				}
+			});
+			let tenants: Awaited<ReturnType<typeof setupTenants>>;
+			try {
+				tenants = await setupTenants({
+					rootPasswd: "global-root",
+					key: "c2VydmVyLXNlY3JldA==",
+					jwks: jwksPath,
+					externalTokens: {
+						issuers: ["lightray"],
+						audiences: ["antbox"],
+					},
+					tenants: [
+						{
+							...createTenantConfig("vsco"),
+							mcpOAuth: {
+								resource: "https://vsco.lightray.example/mcp",
+								issuer: "https://vsco.lightray.example",
+							},
+						},
+						{
+							...createTenantConfig("acme"),
+							externalTokens: {
+								requireTenantClaim: true,
+							},
+						},
+					],
+				});
+			} finally {
+				warnStub2.restore();
+			}
+			expect(configuredWarnings).toHaveLength(0);
+
+			const [vsco, acme] = tenants;
+			for (const t of [vsco, acme]) {
+				const createdUser = await t.usersService.createUser(createAdminContext(t.name), {
+					email: "ana@example.com",
+					title: "Ana Silva",
+					group: "editors",
+					groups: ["editors"],
+					hasWhatsapp: false,
+					active: true,
+				});
+				expect(createdUser.isRight()).toBe(true);
+			}
+
+			// Token with tenant: "default" resolves to first tenant (vsco), rejected on acme
+			const defaultToken = await new SignJWT({ email: "ana@example.com", tenant: "default" })
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuedAt()
+				.setIssuer("lightray")
+				.setAudience("antbox")
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			expect((await vsco.externalLoginService.resolvePrincipal(defaultToken)).isRight()).toBe(
+				true,
+			);
+			expect((await acme.externalLoginService.resolvePrincipal(defaultToken)).isLeft()).toBe(
+				true,
+			);
+
+			// Token with vsco's MCP resource audience is rejected even on acme's REST API
+			const mcpToken = await new SignJWT({
+				email: "ana@example.com",
+				tenant: "acme",
+				token_use: "access",
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuedAt()
+				.setIssuer("lightray")
+				.setAudience("https://vsco.lightray.example/mcp")
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			expect((await acme.externalLoginService.resolvePrincipal(mcpToken)).isLeft()).toBe(true);
+		} finally {
 			await fs.unlink(jwksPath);
 		}
 	});

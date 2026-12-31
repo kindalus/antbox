@@ -28,16 +28,57 @@ export type ExternalJwksSource =
 	| { readonly type: "remote"; readonly url: string }
 	| { readonly type: "local"; readonly jwks: JSONWebKeySet };
 
+export interface ExternalTokenValidationOptions {
+	/** Resolved name of the tenant this service belongs to. */
+	readonly tenantName?: string;
+	/**
+	 * Resolves a token's `tenant` claim to a configured tenant name using the same rule as
+	 * request tenant resolution (`"default"` maps to the first tenant when no tenant is named
+	 * `"default"`).
+	 */
+	readonly resolveTenantName?: (requested: string) => string | undefined;
+	/** Accepted `iss` claim values; empty or omitted skips issuer validation. */
+	readonly issuers?: readonly string[];
+	/** Accepted `aud` claim values; empty or omitted skips audience validation. */
+	readonly audiences?: readonly string[];
+	/** When true, external tokens must carry a `tenant` claim matching `tenantName`. */
+	readonly requireTenantClaim?: boolean;
+	/**
+	 * Canonical MCP resource URLs (`mcpOAuth.resource` across all tenants) that are forbidden as
+	 * audiences on the REST API.
+	 */
+	readonly forbiddenAudiences?: readonly string[];
+}
+
 export class ExternalLoginService {
 	readonly #jwks: ReturnType<typeof createRemoteJWKSet> | ReturnType<typeof createLocalJWKSet>;
+	readonly #tenantName?: string;
+	readonly #resolveTenantName: (requested: string) => string | undefined;
+	readonly #issuers: readonly string[];
+	readonly #audiences: readonly string[];
+	readonly #requireTenantClaim: boolean;
+	readonly #forbiddenAudiences: ReadonlySet<string>;
 
 	constructor(
 		private readonly usersService: UsersService,
 		source: ExternalJwksSource,
+		validation: ExternalTokenValidationOptions = {},
 	) {
 		this.#jwks = source.type === "remote"
 			? createRemoteJWKSet(new URL(source.url))
 			: createLocalJWKSet(source.jwks);
+		this.#tenantName = validation.tenantName;
+		this.#resolveTenantName = validation.resolveTenantName ?? ((claim) => claim);
+		this.#issuers = [...(validation.issuers ?? [])];
+		this.#audiences = [...(validation.audiences ?? [])];
+		this.#requireTenantClaim = validation.requireTenantClaim === true;
+		const forbidden = new Set<string>();
+		for (const resource of validation.forbiddenAudiences ?? []) {
+			forbidden.add(resource);
+			const canonical = tryCanonicalizeUrl(resource);
+			if (canonical) forbidden.add(canonical);
+		}
+		this.#forbiddenAudiences = forbidden;
 	}
 
 	async challenge(token: string): Promise<Either<AntboxError, void>> {
@@ -100,6 +141,15 @@ export class ExternalLoginService {
 		}
 
 		const payload = verification.value.payload;
+		const policyError = this.#validateClaims(payload);
+		if (policyError) {
+			Logger.warn("External token rejected by claim policy", {
+				issuer: payload.iss,
+				reason: policyError,
+			});
+			return left(new UnauthorizedError());
+		}
+
 		const identity = extractIdentity(payload);
 		if (
 			(identity.email && payload.email_verified !== undefined &&
@@ -114,6 +164,88 @@ export class ExternalLoginService {
 		}
 
 		return right(identity);
+	}
+
+	#validateClaims(payload: JWTPayload): string | undefined {
+		if (this.#issuers.length > 0) {
+			if (typeof payload.iss !== "string" || !this.#issuers.includes(payload.iss)) {
+				return "untrusted issuer";
+			}
+		}
+
+		const tokenAudiences = extractAudiences(payload.aud);
+		if (
+			tokenAudiences === undefined &&
+			(this.#audiences.length > 0 || this.#forbiddenAudiences.size > 0)
+		) {
+			return "malformed audience";
+		}
+
+		if (this.#forbiddenAudiences.size > 0 && tokenAudiences) {
+			for (const aud of tokenAudiences) {
+				const canonical = tryCanonicalizeUrl(aud);
+				if (
+					this.#forbiddenAudiences.has(aud) ||
+					(canonical !== undefined && this.#forbiddenAudiences.has(canonical))
+				) {
+					return "MCP resource token cannot be used on REST API";
+				}
+			}
+		}
+
+		if (this.#audiences.length > 0) {
+			if (!tokenAudiences || !tokenAudiences.some((aud) => this.#audiences.includes(aud))) {
+				return "untrusted audience";
+			}
+		}
+
+		if (payload.token_use !== undefined && payload.token_use !== "access") {
+			return `unsupported token_use '${String(payload.token_use)}'`;
+		}
+
+		if (payload.tenant === undefined) {
+			if (this.#requireTenantClaim) {
+				return "missing tenant claim";
+			}
+		} else {
+			if (typeof payload.tenant !== "string" || payload.tenant.trim().length === 0) {
+				return "malformed tenant claim";
+			}
+			if (this.#tenantName !== undefined) {
+				const resolvedClaim = this.#resolveTenantName(payload.tenant.trim());
+				if (resolvedClaim !== this.#tenantName) {
+					return "tenant claim mismatch";
+				}
+			}
+		}
+
+		return undefined;
+	}
+}
+
+function extractAudiences(aud: unknown): string[] | undefined {
+	if (aud === undefined) return [];
+	if (typeof aud === "string") return aud.length > 0 ? [aud] : undefined;
+	if (Array.isArray(aud)) {
+		const result: string[] = [];
+		for (const item of aud) {
+			if (typeof item !== "string" || item.length === 0) return undefined;
+			result.push(item);
+		}
+		return result;
+	}
+	return undefined;
+}
+
+function tryCanonicalizeUrl(raw: string): string | undefined {
+	try {
+		const parsed = new URL(raw.trim());
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		if (parsed.hash) return undefined;
+		const pathname = parsed.pathname.replace(/\/+$/, "");
+		return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
+	} catch {
+		return undefined;
 	}
 }
 

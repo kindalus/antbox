@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, it } from "bdd";
+import { describe, it } from "bdd";
 import { expect } from "expect";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { BUILTIN_USERS } from "domain/configuration/builtin_users.ts";
@@ -12,7 +12,6 @@ import { UsersService } from "./security/users_service.ts";
 import { GroupsService } from "./security/groups_service.ts";
 import { FeaturesService } from "./features/features_service.ts";
 import { AgentsService } from "./ai/agents_service.ts";
-import { customAgentRegistry, customAgents } from "./ai/custom_agents/index.ts";
 import { WorkflowsService } from "./workflows/workflows_service.ts";
 import type { AuthenticationContext } from "./security/authentication_context.ts";
 
@@ -40,20 +39,6 @@ function identifier(value: object): string {
 }
 
 describe("built-in configuration reads cannot change another tenant's definitions", () => {
-	const custom = { ...structuredClone(BUILTIN_AGENTS[0]), uuid: "snapshot-custom-agent" };
-	beforeAll(() => {
-		customAgents.push(custom);
-		customAgentRegistry.set(custom.uuid, {
-			data: custom,
-			create() {
-				throw new Error("This test only reads agent configuration");
-			},
-		});
-	});
-	afterAll(() => {
-		customAgentRegistry.delete(custom.uuid);
-		customAgents.splice(customAgents.indexOf(custom), 1);
-	});
 	const cases: ConfigurationCase[] = [
 		{
 			name: "users",
@@ -79,8 +64,8 @@ describe("built-in configuration reads cannot change another tenant's definition
 				new FeaturesService({ configRepo: repo }).getFeature(ctx, BUILTIN_FEATURES[0].uuid),
 			list: (repo, ctx) => new FeaturesService({ configRepo: repo }).listFeatures(ctx),
 		},
-		...([BUILTIN_AGENTS[0], custom].map((agent) => ({
-			name: agent === custom ? "registered agents" : "built-in agents",
+		...([BUILTIN_AGENTS[0]].map((agent) => ({
+			name: "built-in agents",
 			builtin: agent,
 			field: "description",
 			nested: "tools",

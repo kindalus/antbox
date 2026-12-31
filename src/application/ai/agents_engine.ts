@@ -13,10 +13,8 @@ import { type AgentsService, resolveAgentSystemPrompt } from "./agents_service.t
 import type { NodeService } from "../nodes/node_service.ts";
 import type { AspectsService } from "../aspects/aspects_service.ts";
 import type { FeaturesService } from "application/features/features_service.ts";
-import { NodeServiceProxy } from "../nodes/node_service_proxy.ts";
 import { type LoadedSkill } from "./skills_loader.ts";
 import type { TenantLimitsEnforcer } from "application/metrics/tenant_limits_guard.ts";
-import { getCustomAgent } from "application/ai/custom_agents/index.ts";
 import type { AgentModelRuntime } from "./resolve_model.ts";
 import type { AgentSessionRunner, PiAgentSessionRunInput } from "./pi_agent_session.ts";
 import { buildToolSet, type BuiltToolSet } from "./build_tools.ts";
@@ -243,14 +241,6 @@ export class AgentsEngine implements IAgentsEngineInternal {
 		const agentData = agentOrErr.value;
 		if (agentData.exposedToUsers === false) {
 			return left(new ForbiddenError(`Agent ${agentData.name} is not available`));
-		}
-		if (getCustomAgent(agentUuid)) {
-			return left(
-				new AntboxError(
-					"PersistentSessionUnsupported",
-					"Custom agents do not support persisted sessions",
-				),
-			);
 		}
 		const limitsOrErr = await this.#tenantLimitsGuard?.ensureCanRunAgent() ?? right(undefined);
 		if (limitsOrErr.isLeft()) return left(limitsOrErr.value);
@@ -649,47 +639,18 @@ export class AgentsEngine implements IAgentsEngineInternal {
 			const modelString = modelName(modelSelection);
 			const model = this.#modelRuntime.resolveModel(modelString);
 			const historyMessages = chatHistoryToPiMessages(history, model);
-			const customAgent = getCustomAgent(agentUuid);
-			let result: AgentRunOutput;
-
-			if (customAgent) {
-				const created = customAgent.create({
-					sdk: {
-						nodes: new NodeServiceProxy(this.#nodeService, authContext),
-					},
-					authContext,
-					defaultModel: modelName(this.#defaultModel),
-					additionalInstructions: options.instructions,
-				});
-				result = await created.run({
-					messages: [
-						...historyMessages,
-						{ role: "user", content: text, timestamp: Date.now() },
-					],
-					userText: text,
-					additionalInstructions: options.instructions,
-				});
-				this.#publishUsage(
-					authContext,
-					agentUuid,
-					modelString,
-					result.usage,
-					options.interactionType,
-				);
-			} else {
-				result = await this.#runLlmAgent(
-					agentData,
-					authContext,
-					modelString,
-					model,
-					thinkingLevel(modelSelection),
-					historyMessages,
-					options.instructions,
-					options.interactionType,
-					text,
-					debugLogger,
-				);
-			}
+			let result = await this.#runLlmAgent(
+				agentData,
+				authContext,
+				modelString,
+				model,
+				thinkingLevel(modelSelection),
+				historyMessages,
+				options.instructions,
+				options.interactionType,
+				text,
+				debugLogger,
+			);
 
 			result = ensureTerminalModelMessage(result);
 

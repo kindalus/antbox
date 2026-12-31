@@ -20,7 +20,6 @@ import type { AuthenticationContext } from "application/security/authentication_
 import { FeaturesEngine } from "application/features/features_engine.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import { AgentInteractionCompletedEvent } from "domain/ai/agent_interaction_completed_event.ts";
-import { customAgentRegistry } from "./custom_agents/index.ts";
 import { ragAgent } from "./builtin_agents/rag_agent.ts";
 import type {
 	AgentSessionRunner,
@@ -457,47 +456,6 @@ describe("AgentsEngine", () => {
 
 			const firstPrompt = mockModel.getContexts()[0].systemPrompt;
 			expect(firstPrompt).toContain("Custom prompt.\n\nToday's date: 2026-05-02 (Saturday).");
-		});
-
-		it("chat guards custom agents from ending with a tool response", async () => {
-			const uuid = "custom-tool-agent";
-			customAgentRegistry.set(uuid, {
-				data: makeAgent({ uuid }),
-				create: () =>
-					({
-						run: async () => ({
-							text: "Custom final answer",
-							messages: [
-								{
-									role: "model",
-									parts: [{ toolCall: { id: "c1", name: "custom_tool", args: {} } }],
-								},
-								{
-									role: "tool",
-									parts: [{ toolResponse: { id: "c1", name: "custom_tool", text: "{}" } }],
-								},
-							],
-						}),
-					}) as unknown as import("./custom_agents/base_antbox_agent.ts").BaseAntboxAgent,
-			});
-
-			try {
-				const engine = new AgentsEngine(makeContext());
-				const result = await engine.chat(mockAuthContext, uuid, "hi");
-
-				expect(result.isRight()).toBe(true);
-				if (result.isLeft()) throw result.value;
-
-				expect(result.value.map((message) => message.role)).toEqual([
-					"user",
-					"model",
-					"tool",
-					"model",
-				]);
-				expect(result.value.at(-1)?.parts).toEqual([{ text: "Custom final answer" }]);
-			} finally {
-				customAgentRegistry.delete(uuid);
-			}
 		});
 	});
 

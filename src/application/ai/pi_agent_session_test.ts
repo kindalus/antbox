@@ -15,7 +15,7 @@ import {
 	type Message,
 } from "@earendil-works/pi-ai";
 import { int, obj } from "@earendil-works/pi-schema";
-import { PiAgentSessionRunner } from "./pi_agent_session.ts";
+import { PI_SESSION_SETTINGS, PiAgentSessionRunner } from "./pi_agent_session.ts";
 import { loadPiCodingAgent } from "./pi_coding_agent.ts";
 
 const pi = await loadPiCodingAgent();
@@ -344,5 +344,121 @@ describe("PiAgentSessionRunner", () => {
 		});
 
 		expect(seenParams).toEqual([{ count: 42, typeofCount: "number" }]);
+	});
+
+	it("preserves initialMessages history in the model context and keeps the agent system prompt", async () => {
+		const faux = fauxProvider({ provider: "history-test" });
+		let seenSystemPrompt = "";
+		let seenUserTexts: string[] = [];
+		let seenAssistantTexts: string[] = [];
+
+		faux.setResponses([
+			(context) => {
+				seenSystemPrompt = getCurrentSystemPrompt(context.messages) ?? "";
+				seenUserTexts = context.messages
+					.filter((m) => m.role === "user")
+					.map((m) =>
+						typeof m.content === "string"
+							? m.content
+							: m.content.filter((c) => c.type === "text").map((c) => c.text).join("")
+					);
+				seenAssistantTexts = context.messages
+					.filter((m) => m.role === "assistant")
+					.map((m) => m.content.filter((c) => c.type === "text").map((c) => c.text).join(""));
+				return fauxAssistantMessage("second reply");
+			},
+		]);
+
+		const runtime = await pi.ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(faux.provider);
+		const runner = new PiAgentSessionRunner(runtime, 5_000);
+		const manager = await runner.createInMemoryManager(process.cwd());
+		const initialMessages: Message[] = [
+			{ role: "user", content: "first question", timestamp: Date.now() - 2_000 },
+			fauxAssistantMessage("first answer"),
+		];
+
+		const output = await runner.run({
+			cwd: process.cwd(),
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			systemPrompt: "Agent custom system prompt.",
+			tools: [],
+			skills: [],
+			sessionManager: manager,
+			initialMessages,
+			userText: "follow-up question",
+		});
+
+		expect(seenSystemPrompt).toContain("Agent custom system prompt.");
+		expect(seenUserTexts).toEqual(["first question", "follow-up question"]);
+		expect(seenAssistantTexts).toEqual(["first answer"]);
+		expect(output.messages.every((m) => m.role === "assistant" || m.role === "toolResult"))
+			.toBe(true);
+		expect(output.messages.length).toBe(1);
+	});
+
+	it("accepts extra unexpected arguments for tools defined with open: true", async () => {
+		const faux = fauxProvider({ provider: "open-schema-test" });
+		const seenParams: Array<{ count: number }> = [];
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("open_tool", { count: 5, extraField: "ignored-or-passed" }, {
+					id: "open-call",
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("ok"),
+		]);
+
+		const runtime = await pi.ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			refreshOnCreate: false,
+		});
+		runtime.registerNativeProvider(faux.provider);
+		const runner = new PiAgentSessionRunner(runtime, 5_000);
+		const parameters = obj({ count: int({ minimum: 1 }) }, { open: true });
+		const openTool: AgentTool<typeof parameters> = {
+			name: "open_tool",
+			label: "Open tool",
+			description: "Accepts extra properties",
+			parameters,
+			execute: (_id, params) => {
+				seenParams.push({ count: params.count });
+				return Promise.resolve({
+					content: [{ type: "text", text: `counted:${params.count}` }],
+					details: {},
+				});
+			},
+		};
+
+		const manager = await runner.createInMemoryManager(process.cwd());
+		const output = await runner.run({
+			cwd: process.cwd(),
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			systemPrompt: "Test open schema",
+			tools: [openTool],
+			skills: [],
+			sessionManager: manager,
+			userText: "run",
+		});
+
+		expect(seenParams).toEqual([{ count: 5 }]);
+		expect(output.messages.some((m) => m.role === "toolResult" && m.isError)).toBe(false);
+	});
+
+	it("disables background cacheWarming in Pi in-memory session settings", () => {
+		expect(PI_SESSION_SETTINGS.cacheWarming).toBe("off");
+		const settings = pi.SettingsManager.inMemory(PI_SESSION_SETTINGS);
+		expect(settings.getCacheWarmingMode()).toBe("off");
 	});
 });

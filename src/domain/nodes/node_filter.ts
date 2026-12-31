@@ -20,7 +20,7 @@ export const FilterOperatorSchema = z.enum([
 const arrayOperators = new Set(["in", "not-in", "contains-all", "contains-any", "contains-none"]);
 
 export const SELF_REFERENCE_FILTER_ERROR =
-	"${field} values are only supported in folder child filters and aspect validationFilters";
+	"${field} values are not supported in searches or smart folders";
 
 const SELF_REFERENCE = /^\$\{(.*)\}$/s;
 const REFERENCE_FIELD = /^[^@\s{}$][^\s{}$]*$/;
@@ -73,8 +73,8 @@ export function hasFulltextFilter(filters: readonly unknown[]): boolean {
 }
 
 /**
- * True when 1D or 2D filters have a `${field}` value. Such values read the node being written, so
- * only folder child filters and aspect validationFilters can use them.
+ * True when 1D or 2D filters have a `${field}` value. Searches and smart folders have no single
+ * target node to read from, so they reject `${field}` values.
  */
 export function hasSelfReference(filters: readonly unknown[]): boolean {
 	return filters.some((item) =>

@@ -9,7 +9,7 @@ import {
 	NodeFiltersSchema,
 } from "domain/nodes/node_filter.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
-import { NodesFilters } from "domain/nodes_filters.ts";
+import { NodesFilters, resolveSelfReferences } from "domain/nodes_filters.ts";
 import { type AntboxError, BadRequestError } from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import type { ValidationResult } from "shared/specification.ts";
@@ -49,12 +49,16 @@ export async function filtersSatisfiedBy(
 	node: NodeLike,
 	getNode: GetNode,
 	hierarchy?: AspectHierarchySnapshot,
+	resolveSelf = true,
 ): Promise<ValidationResult> {
 	if (!NodeFiltersSchema.safeParse(filters).success) {
 		return NodesFilters.satisfiedBy(filters, node);
 	}
 
-	const effectiveFilters = hierarchy ? expandAspectHierarchy(filters, hierarchy) : filters;
+	const expandedFilters = hierarchy ? expandAspectHierarchy(filters, hierarchy) : filters;
+	const effectiveFilters = resolveSelf
+		? resolveSelfReferences(expandedFilters, node, hierarchy)
+		: expandedFilters;
 
 	if (!hasParentFilter(effectiveFilters)) {
 		return NodesFilters.satisfiedBy(effectiveFilters, node);

@@ -218,8 +218,8 @@ strings. They are checked against one node at a time, so `fulltext` filters are 
 `@field` conditions are checked against that node's parent folder, for example
 `["@aspects", "contains", "reseller"]` limits an aspect to nodes in folders with the `reseller`
 aspect (see [Parent-folder filters](node-querying.md#parent-folder-filters-field)). `${field}`
-values, which read the node being written, are accepted in `validationFilters` and rejected in
-`filters` (see [Values from the node being written](node-querying.md#values-from-the-node-being-written-field)).
+values read the node itself in `filters` and the node holding the property in `validationFilters`
+(see [Values from the node being evaluated](node-querying.md#values-from-the-node-being-evaluated-field)).
 
 ### AspectProperty
 
@@ -552,7 +552,17 @@ Example report:
 }
 ```
 
-Possible per-node statuses are `applied`, `no_match`, `no_candidates`, `no_content`, and `failed`.
+Possible per-node statuses and their closed `reason` codes (`applied`, `no_candidates`, and
+`no_content` do not carry a `reason` field):
+
+| Field / Status | Closed codes | Notes |
+| --- | --- | --- |
+| `status` | `applied`, `no_match`, `no_candidates`, `no_content`, `failed` | One per node in `results` |
+| `reason` when `no_match` | `model_no_match`, `validation_failed` | `model_no_match` when model returns `aspect: null`; `validation_failed` when no candidate survives validation |
+| `reason` when `failed` | `read_failed`, `invalid_response`, `limit_exceeded`, `model_error`, `update_failed` | `read_failed` before the model call (missing/unreadable node, `getContents` or clone error); `update_failed` on write/permission/lock/concurrent-change error; human-readable message in `error` |
+| `rejectedTargets[].reason` | `filters`, `not_chosen`, `superseded`, `invalid` | Optional `detail` (e.g. superseding aspect UUID or validation error) |
+| `discarded[].reason` | `type`, `validationList`, `validationRegex`, `minItems`, `maxItems`, `refinement`, `reference_not_found`, `reference_ambiguous`, `reference_invalid` | Optional `detail` |
+
 A failure on one node does not abort the remaining nodes in the batch.
 
 #### Last Extraction Summary (`propertiesExtraction`)

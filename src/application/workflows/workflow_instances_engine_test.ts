@@ -819,4 +819,49 @@ describe("WorkflowInstancesEngine", () => {
 			expect(result.isLeft()).toBe(true);
 		});
 	});
+
+	describe("${field} self-reference filters", () => {
+		it("resolves ${field} in workflow start filters and transition filters", async () => {
+			const { engine, workflowsService, nodeStub } = makeHarness({
+				properties: { "budget:spent": 80, "budget:limit": 100 },
+			});
+			const def = await createWorkflowDef(workflowsService, {
+				filters: [["budget:spent", "<=", "${budget:limit}"]],
+				availableStateNames: ["draft", "approved"],
+				states: [
+					{
+						name: "draft",
+						isInitial: true,
+						transitions: [{
+							signal: "approve",
+							targetState: "approved",
+							filters: [["budget:spent", "<=", "${budget:limit}"]],
+						}],
+					},
+					{ name: "approved", isFinal: true },
+				],
+			});
+
+			// Spent <= limit -> start succeeds
+			const started = await engine.startWorkflow(ownerCtx, "node-001", def.uuid);
+			expect(started.isRight(), started.isLeft() ? started.value.message : undefined).toBe(true);
+			if (started.isLeft()) return;
+
+			// Exceed limit -> transition filter fails
+			nodeStub.nodeMetadata = {
+				...nodeStub.nodeMetadata,
+				properties: { "budget:spent": 120, "budget:limit": 100 },
+			};
+			const blocked = await engine.transition(ownerCtx, started.value.uuid, "approve");
+			expect(blocked.isLeft()).toBe(true);
+
+			// Back within limit -> transition succeeds
+			nodeStub.nodeMetadata = {
+				...nodeStub.nodeMetadata,
+				properties: { "budget:spent": 90, "budget:limit": 100 },
+			};
+			const allowed = await engine.transition(ownerCtx, started.value.uuid, "approve");
+			expect(allowed.isRight(), allowed.isLeft() ? allowed.value.message : undefined).toBe(true);
+		});
+	});
 });

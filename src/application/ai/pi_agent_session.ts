@@ -10,6 +10,12 @@ import type { ThinkingLevel } from "domain/ai/model_selection.ts";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 
+export const PI_SESSION_SETTINGS = {
+	compaction: { enabled: false },
+	retry: { enabled: false },
+	cacheWarming: "off" as const,
+};
+
 export interface PiAgentSessionRunInput {
 	readonly cwd: string;
 	readonly model: Model<Api>;
@@ -97,10 +103,10 @@ export class PiAgentSessionRunner implements AgentSessionRunner {
 			}),
 		});
 		await resourceLoader.reload();
-		const settingsManager = pi.SettingsManager.inMemory({
-			compaction: { enabled: false },
-			retry: { enabled: false },
-		});
+		const settingsManager = pi.SettingsManager.inMemory(PI_SESSION_SETTINGS);
+		for (const message of input.initialMessages ?? []) {
+			input.sessionManager.appendMessage(message as Message);
+		}
 		const toolNames = input.tools.map((tool) => tool.name);
 		const created = await pi.createAgentSession({
 			cwd: input.cwd,
@@ -116,10 +122,11 @@ export class PiAgentSessionRunner implements AgentSessionRunner {
 			customTools: input.tools as unknown as ToolDefinition[],
 		});
 		const { session } = created;
-		if (input.initialMessages) session.agent.state.messages = [...input.initialMessages];
 		const initialMessageCount = session.agent.state.messages.length;
 		const generatedMessages = () =>
-			session.agent.state.messages.slice(initialMessageCount + 1) as Message[];
+			(session.agent.state.messages.slice(initialMessageCount) as Message[]).filter(
+				(m) => m.role === "assistant" || m.role === "toolResult",
+			);
 		let timedOut = false;
 		const timeout = setTimeout(() => {
 			timedOut = true;

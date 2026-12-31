@@ -21,7 +21,6 @@ import { NodeFileNotFoundError } from "domain/nodes/node_file_not_found_error.ts
 import { NodeNotFoundError } from "domain/nodes/node_not_found_error.ts";
 import type { NodeFilterResult } from "domain/nodes/node_repository.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
-import { resolveSelfReferences } from "domain/nodes_filters.ts";
 import { SmartFolderNode } from "domain/nodes/smart_folder_node.ts";
 import { SmartFolderNodeNotFoundError } from "domain/nodes/smart_folder_node_not_found_error.ts";
 import type { FolderNode } from "domain/nodes/folder_node.ts";
@@ -203,6 +202,7 @@ export class NodeService {
 	async filtersSatisfiedBy(
 		filters: NodeFilters,
 		node: NodeLike | NodeMetadata,
+		resolveSelf = true,
 	): Promise<ValidationResult> {
 		const hierarchyOrErr = await this.aspectHierarchy.get();
 		if (hierarchyOrErr.isLeft()) {
@@ -213,7 +213,56 @@ export class NodeService {
 			node as NodeLike,
 			(uuid) => this.nodeLookup.get(uuid),
 			hierarchyOrErr.value,
+			resolveSelf,
 		);
+	}
+
+	/**
+	 * Checks whether `ctx` is currently allowed to modify `uuid` (parent Write permission, lock
+	 * status, and workflow restriction) without mutating anything.
+	 */
+	async canModify(
+		ctx: AuthenticationContext,
+		uuid: string,
+	): Promise<Either<AntboxError, void>> {
+		const nodeOrErr = await this.nodeLookup.get(uuid);
+		if (nodeOrErr.isLeft()) {
+			return left(nodeOrErr.value);
+		}
+
+		const parentOrErr = await this.nodeLookup.getFolder(nodeOrErr.value.parent);
+		if (parentOrErr.isLeft()) {
+			return left(
+				new UnknownError(`Parent folder not found for node uuid='${uuid}'`),
+			);
+		}
+
+		const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
+			ctx,
+			parentOrErr.value,
+			"Write",
+		);
+		if (allowedOrErr.isLeft()) {
+			return left(allowedOrErr.value);
+		}
+
+		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, nodeOrErr.value);
+		if (lockCheckOrErr.isLeft()) {
+			return left(lockCheckOrErr.value);
+		}
+
+		if (
+			nodeOrErr.value.metadata.workflowInstanceUuid &&
+			ctx.principal.email !== Users.WORKFLOW_INSTANCE_USER_EMAIL
+		) {
+			return left(
+				new BadRequestError(
+					"Cannot modify node involved in a workflow instance. Use workflow transitions to modify.",
+				),
+			);
+		}
+
+		return right(undefined);
 	}
 
 	/** Child filters of a folder, whose `@` conditions read that same folder. */
@@ -223,9 +272,8 @@ export class NodeService {
 			return left(ValidationError.from(hierarchyOrErr.value));
 		}
 		const hierarchy = hierarchyOrErr.value;
-		// The child is the node being written, so ${field} values read the child itself.
 		return filtersSatisfiedBy(
-			resolveSelfReferences(folder.filters, node, hierarchy),
+			folder.filters,
 			node,
 			(uuid) =>
 				uuid === folder.uuid ? Promise.resolve(right(folder)) : this.nodeLookup.get(uuid),

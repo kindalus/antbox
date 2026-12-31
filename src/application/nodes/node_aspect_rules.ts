@@ -269,7 +269,7 @@ export class NodeAspectRules {
 				const filters = resolveSelfReferences(rawFilters, node, hierarchy);
 				const results = await Promise.all(
 					nodesOrErrs.map((result) =>
-						filtersSatisfiedBy(filters, result.right, getNode, hierarchy)
+						filtersSatisfiedBy(filters, result.right, getNode, hierarchy, false)
 					),
 				);
 				errors.push(

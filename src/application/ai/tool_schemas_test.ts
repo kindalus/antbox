@@ -67,10 +67,9 @@ const SAMPLE_FEATURE: FeatureData = {
 
 /**
  * Normalizes inevitable structural differences between TypeBox (0.84.1) and pi-schema (1.12.0):
- * 1. `obj()` emits `additionalProperties: false` on closed objects (TypeBox omitted it).
- * 2. `map(unknown())` emits `additionalProperties: {}` instead of TypeBox's
+ * 1. `map(unknown())` emits `additionalProperties: {}` instead of TypeBox's
  *    `patternProperties: { "^.*$": {} }`.
- * 3. Object keys are sorted recursively for order-independent comparison.
+ * 2. Object keys are sorted recursively for order-independent comparison.
  */
 function normalizeSchema(value: unknown): unknown {
 	if (Array.isArray(value)) {
@@ -84,9 +83,6 @@ function normalizeSchema(value: unknown): unknown {
 	const out: Record<string, unknown> = {};
 
 	for (const key of Object.keys(input).sort()) {
-		if (key === "additionalProperties" && input[key] === false) {
-			continue;
-		}
 		if (
 			key === "patternProperties" &&
 			typeof input[key] === "object" &&

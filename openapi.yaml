@@ -594,9 +594,9 @@ paths:
             (1–10 `uuids`, 1–10 existing aspect UUIDs in `parameters.targets`, non-anonymous caller);
             returns `{ results: [...] }` with per-node statuses (`applied`, `no_match`,
             `no_candidates`, `no_content`, `failed`), `modelChoice`, `reason` (`model_no_match`,
-            `validation_failed`, `invalid_response`, `limit_exceeded`, `model_error`,
-            `update_failed`), filled/discarded properties, rejected targets (`filters`,
-            `not_chosen`, `superseded`, `invalid`), `truncated`, and final `parent`.
+            `validation_failed`, `read_failed`, `invalid_response`, `limit_exceeded`,
+            `model_error`, `update_failed`), filled/discarded properties, rejected targets
+            (`filters`, `not_chosen`, `superseded`, `invalid`), `truncated`, and final `parent`.
          parameters:
             - $ref: "#/components/parameters/UUID"
          requestBody:
@@ -4682,6 +4682,7 @@ components:
                enum:
                   - model_no_match
                   - validation_failed
+                  - read_failed
                   - invalid_response
                   - limit_exceeded
                   - model_error

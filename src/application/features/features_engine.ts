@@ -160,7 +160,11 @@ export class FeaturesEngine {
 			) {
 				return left(new ForbiddenError("Anonymous users cannot run extract_properties"));
 			}
-			return this.#run(ctx, feature.uuid, { ...params, uuids });
+			try {
+				return await this.#run(ctx, feature.uuid, { ...params, uuids });
+			} catch (error) {
+				return left(new UnknownError(`Action error: ${(error as Error).message}`));
+			}
 		}
 
 		const nodesOrErrs = await Promise.all(uuids.map((uuid) => this.#nodeService.get(ctx, uuid)));

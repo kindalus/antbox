@@ -3,6 +3,7 @@ import type { AgentAnswerExecutor } from "application/features/builtin_feature_e
 import type { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import { embeddingMarkdownBody } from "application/nodes/node_markdown.ts";
 import type { NodeService } from "application/nodes/node_service.ts";
+import { resolveSelfReferences } from "domain/nodes_filters.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import type { UsersService } from "application/security/users_service.ts";
 import type {
@@ -43,6 +44,7 @@ export type NodeExtractionStatus =
 export type NoMatchReason = "model_no_match" | "validation_failed";
 
 export type FailedReason =
+	| "read_failed"
 	| "invalid_response"
 	| "limit_exceeded"
 	| "model_error"
@@ -78,7 +80,7 @@ export interface RejectedTarget {
 
 export interface NodeExtractionResult {
 	readonly uuid: string;
-	readonly title: string;
+	readonly title?: string;
 	readonly status: NodeExtractionStatus;
 	readonly modelChoice?: string | null;
 	readonly aspect?: string;
@@ -114,6 +116,9 @@ const MAX_BATCH_NODES = 10;
 const MAX_TARGETS = 10;
 const BATCH_CONCURRENCY = 2;
 const MAX_CONTENT_CODE_POINTS = 60_000;
+const REF_PREFILTER_PAGE_SIZE = 100;
+const REF_FALLBACK_PAGE_SIZE = 200;
+const REF_MAX_PAGES = 5;
 const SIMPLE_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 const SPACE_DATETIME_PATTERN =
 	/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)$/i;
@@ -248,7 +253,7 @@ export class PropertyExtractionService {
 
 	/**
 	 * Validates a manual `extract_properties` request (before any model call) and extracts up to
-	 * 10 nodes with concurrency 2.
+	 * 10 unique nodes with concurrency 2.
 	 */
 	async extractBatch(
 		ctx: AuthenticationContext,
@@ -275,6 +280,11 @@ export class PropertyExtractionService {
 			);
 		}
 
+		const uniqueUuids = dedupePreserveOrder(nodeUuids);
+		if (uniqueUuids.length === 0) {
+			return left(new BadRequestError("Parameter 'uuids' must be a non-empty array"));
+		}
+
 		if (!Array.isArray(targets) || targets.length === 0) {
 			return left(new BadRequestError("Parameter 'targets' must be a non-empty array"));
 		}
@@ -299,7 +309,7 @@ export class PropertyExtractionService {
 		}
 
 		const results = await mapWithConcurrency(
-			nodeUuids,
+			uniqueUuids,
 			BATCH_CONCURRENCY,
 			async (uuid): Promise<NodeExtractionResult> => {
 				const resOrErr = await this.extract(ctx, uuid, uniqueTargets, {
@@ -308,9 +318,8 @@ export class PropertyExtractionService {
 				if (resOrErr.isLeft()) {
 					const failed: NodeExtractionResult = {
 						uuid,
-						title: "",
 						status: "failed",
-						reason: "update_failed",
+						reason: "read_failed",
 						error: resOrErr.value.message,
 					};
 					logNodeResult(failed);
@@ -359,9 +368,8 @@ export class PropertyExtractionService {
 		if (nodeOrErr.isLeft()) {
 			const res: NodeExtractionResult = {
 				uuid: nodeUuid,
-				title: "",
 				status: "failed",
-				reason: "update_failed",
+				reason: "read_failed",
 				error: nodeOrErr.value.message,
 			};
 			logNodeResult(res);
@@ -403,7 +411,7 @@ export class PropertyExtractionService {
 				uuid: node.uuid,
 				title: node.title,
 				status: "failed",
-				reason: "update_failed",
+				reason: "read_failed",
 				error: contentsOrErr.value.message,
 			};
 			await this.#saveSummarySilently(node.uuid, res);
@@ -430,7 +438,7 @@ export class PropertyExtractionService {
 				uuid: node.uuid,
 				title: node.title,
 				status: "failed",
-				reason: "update_failed",
+				reason: "read_failed",
 				error: nodeCloneOrErr.value.message,
 			};
 			await this.#saveSummarySilently(node.uuid, res);
@@ -458,6 +466,21 @@ export class PropertyExtractionService {
 				title: node.title,
 				status: "no_candidates",
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
+			};
+			await this.#saveSummarySilently(node.uuid, res);
+			logNodeResult(res);
+			return right(res);
+		}
+
+		// Cost guard: verify write permission, lock, and workflow before paying for a model call
+		const canModifyOrErr = await this.#nodeService.canModify(ctx, node.uuid);
+		if (canModifyOrErr.isLeft()) {
+			const res: NodeExtractionResult = {
+				uuid: node.uuid,
+				title: node.title,
+				status: "failed",
+				reason: "update_failed",
+				error: canModifyOrErr.value.message,
 			};
 			await this.#saveSummarySilently(node.uuid, res);
 			logNodeResult(res);
@@ -561,6 +584,7 @@ export class PropertyExtractionService {
 				uuid: node.uuid,
 				title: node.title,
 				status: "failed",
+				modelChoice,
 				reason: "invalid_response",
 				error: `Model selected aspect '${modelChoice}' which is not in the candidate list`,
 				truncated,
@@ -581,14 +605,11 @@ export class PropertyExtractionService {
 			}
 		}
 
-		// Only keys effective on the chosen aspect (and requested) count
-		const chosenEffectiveKeys = new Set(
-			hierarchy.effectivePropertiesOf(modelChoice).map((entry) => entry.key),
-		);
-		const requestedForRemaining = collectRequestedProperties(
-			candidates,
-			existingProperties,
-			hierarchy,
+		// Only keys effective on the chosen aspect (and requested) count, validated against the
+		// chosen aspect's effective property (including refinements) so a bad optional refined
+		// value is discarded instead of causing the chosen aspect to fail in Step 3.
+		const chosenEffectiveByKey = new Map<string, EffectiveAspectProperty>(
+			hierarchy.effectivePropertiesOf(modelChoice).map((entry) => [entry.key, entry]),
 		);
 
 		// Step 2 — Validate & coerce each returned property belonging to the chosen aspect
@@ -596,16 +617,15 @@ export class PropertyExtractionService {
 		const discarded: DiscardedProperty[] = [];
 
 		for (const [key, rawValue] of Object.entries(parsedResponse.properties)) {
-			if (!chosenEffectiveKeys.has(key)) continue;
-			const entries = requestedForRemaining.get(key);
-			if (!entries || entries.length === 0) continue;
+			const chosenEntry = chosenEffectiveByKey.get(key);
+			if (!chosenEntry) continue;
+			if (chosenEntry.property.readonly) continue;
+			if (!Aspects.isEmptyValue(chosenEntry.property, existingProperties[key])) continue;
+			if (Aspects.isEmptyValue(chosenEntry.property, rawValue)) continue;
 
-			const baseProperty = entries[0].property;
-			if (Aspects.isEmptyValue(baseProperty, rawValue)) continue;
-
-			const validated = await this.#coerceAndValidateProperty(
+			const validated = await this.#coerceAndValidateForChosen(
 				ctx,
-				entries,
+				chosenEntry,
 				rawValue,
 				hierarchy,
 			);
@@ -618,6 +638,117 @@ export class PropertyExtractionService {
 					reason: validated.reason,
 					...(validated.detail ? { detail: validated.detail } : {}),
 				});
+			}
+		}
+
+		// Step 2b — Validate validationFilters (including refined extraValidationFilters) on
+		// accepted uuid/array<uuid> references against the chosen aspect's effective rules
+		const acceptedRefKeys = Object.keys(acceptedValues).filter((key) => {
+			const entry = chosenEffectiveByKey.get(key);
+			if (!entry) return false;
+			if (entry.property.type !== "uuid" && entry.property.arrayType !== "uuid") return false;
+			return Boolean(
+				entry.property.validationFilters?.length ||
+					entry.extraValidationFilters.some((f) => f.length > 0),
+			);
+		});
+
+		if (acceptedRefKeys.length > 0) {
+			const nodeForRefValidationOrErr = NodeFactory.from<NodeLike>({
+				...structuredClone(node),
+				aspects: mergeCandidateAspect(node.aspects ?? [], modelChoice, hierarchy),
+				properties: { ...structuredClone(existingProperties), ...acceptedValues },
+			});
+			const nodeForRefValidation = nodeForRefValidationOrErr.isRight()
+				? nodeForRefValidationOrErr.value
+				: nodeLike;
+
+			for (const key of acceptedRefKeys) {
+				const entry = chosenEffectiveByKey.get(key)!;
+				const rawVal = parsedResponse.properties[key];
+				const val = acceptedValues[key];
+				const uuids = Array.isArray(val) ? (val as string[]) : [val as string];
+
+				const refNodes: NodeMetadata[] = [];
+				let missingRef = false;
+				for (const refUuid of uuids) {
+					const refOrErr = await this.#nodeService.get(ctx, refUuid);
+					if (refOrErr.isLeft()) {
+						missingRef = true;
+						break;
+					}
+					refNodes.push(refOrErr.value);
+				}
+				if (missingRef) {
+					delete acceptedValues[key];
+					discarded.push({ key, value: rawVal, reason: "reference_not_found" });
+					continue;
+				}
+
+				const definingAspect = hierarchy.get(entry.definedBy);
+				const baseProperty = definingAspect?.properties.find(
+					(p) => `${definingAspect.uuid}:${p.name}` === entry.key,
+				);
+				const baseHasValidationFilters = Boolean(baseProperty?.validationFilters?.length);
+
+				let failedReason: DiscardedPropertyReason | undefined;
+				let failedDetail: string | undefined;
+
+				if (entry.property.validationFilters?.length) {
+					const resolved = resolveSelfReferences(
+						entry.property.validationFilters,
+						nodeForRefValidation,
+						hierarchy,
+					);
+					for (const refNode of refNodes) {
+						const ok = await this.#nodeService.filtersSatisfiedBy(
+							resolved,
+							refNode,
+							false,
+						);
+						if (ok.isLeft()) {
+							failedReason = entry.refined && !baseHasValidationFilters
+								? "refinement"
+								: "reference_invalid";
+							failedDetail = ok.value.errors[0]?.message ?? ok.value.message;
+							break;
+						}
+					}
+				}
+
+				if (!failedReason) {
+					for (const extraFilter of entry.extraValidationFilters) {
+						if (!extraFilter.length) continue;
+						const resolved = resolveSelfReferences(
+							extraFilter,
+							nodeForRefValidation,
+							hierarchy,
+						);
+						for (const refNode of refNodes) {
+							const ok = await this.#nodeService.filtersSatisfiedBy(
+								resolved,
+								refNode,
+								false,
+							);
+							if (ok.isLeft()) {
+								failedReason = "refinement";
+								failedDetail = ok.value.errors[0]?.message ?? ok.value.message;
+								break;
+							}
+						}
+						if (failedReason) break;
+					}
+				}
+
+				if (failedReason) {
+					delete acceptedValues[key];
+					discarded.push({
+						key,
+						value: rawVal,
+						reason: failedReason,
+						...(failedDetail ? { detail: failedDetail } : {}),
+					});
+				}
 			}
 		}
 
@@ -637,10 +768,16 @@ export class PropertyExtractionService {
 			for (const entry of hierarchy.effectivePropertiesOf(candidateAspect)) {
 				if (entry.property.readonly) continue;
 				if (!Aspects.isEmptyValue(entry.property, candidateProps[entry.key])) continue;
-				if (Object.hasOwn(acceptedValues, entry.key)) {
-					candidateProps[entry.key] = acceptedValues[entry.key];
-					filledForCandidate[entry.key] = acceptedValues[entry.key];
+				if (!Object.hasOwn(acceptedValues, entry.key)) continue;
+
+				const val = acceptedValues[entry.key];
+				if (
+					Aspects.validateValue(entry.property, val, entry.extraValidationRegexes).isLeft()
+				) {
+					continue;
 				}
+				candidateProps[entry.key] = val;
+				filledForCandidate[entry.key] = val;
 			}
 
 			const cloneOrErr = NodeFactory.from<NodeLike>({
@@ -693,7 +830,7 @@ export class PropertyExtractionService {
 			}
 		}
 
-		// Step 5 — Choose first surviving candidate and save via NodeService.update
+		// Step 5 — Choose first surviving candidate, re-check concurrent edits, and save
 		if (specificCandidates.length === 0) {
 			const res: NodeExtractionResult = {
 				uuid: node.uuid,
@@ -711,6 +848,79 @@ export class PropertyExtractionService {
 		}
 
 		const chosen = specificCandidates[0];
+		let finalAspects = chosen.aspects;
+		let finalFilled = chosen.filled;
+
+		// Re-read node before writing so concurrent edits during the model call are never
+		// overwritten and aspect merges remain valid.
+		const freshOrErr = await this.#nodeService.get(ctx, node.uuid);
+		if (freshOrErr.isLeft()) {
+			const res: NodeExtractionResult = {
+				uuid: node.uuid,
+				title: node.title,
+				status: "failed",
+				modelChoice,
+				aspect: chosen.aspect,
+				reason: "update_failed",
+				error: freshOrErr.value.message,
+				...(discarded.length ? { discarded } : {}),
+				...(rejectedTargets.length ? { rejectedTargets } : {}),
+				truncated,
+			};
+			logNodeResult(res);
+			return right(res);
+		}
+
+		const freshNode = freshOrErr.value;
+		if (freshNode.modifiedTime !== node.modifiedTime) {
+			const freshProps = (freshNode.properties ?? {}) as Record<string, unknown>;
+			const remergedAspects = mergeCandidateAspect(
+				freshNode.aspects ?? [],
+				chosen.aspect,
+				hierarchy,
+			);
+			const nextFilled: Record<string, unknown> = {};
+			const effectiveByKey = new Map(
+				hierarchy.effectivePropertiesOf(chosen.aspect).map((e) => [e.key, e]),
+			);
+			for (const [k, v] of Object.entries(chosen.filled)) {
+				const entry = effectiveByKey.get(k);
+				if (!entry) continue;
+				if (!Aspects.isEmptyValue(entry.property, freshProps[k])) continue;
+				nextFilled[k] = v;
+			}
+
+			const remergedClone = NodeFactory.from<NodeLike>({
+				...structuredClone(freshNode),
+				aspects: remergedAspects,
+				properties: { ...structuredClone(freshProps), ...nextFilled },
+			});
+			const remergedValid = remergedClone.isRight()
+				? await this.#nodeAspectRules.validateWithHierarchy(remergedClone.value, hierarchy)
+				: left(remergedClone.value);
+
+			if (remergedValid.isLeft()) {
+				const res: NodeExtractionResult = {
+					uuid: node.uuid,
+					title: freshNode.title,
+					status: "failed",
+					modelChoice,
+					aspect: chosen.aspect,
+					reason: "update_failed",
+					error: "node changed during extraction",
+					...(discarded.length ? { discarded } : {}),
+					...(rejectedTargets.length ? { rejectedTargets } : {}),
+					truncated,
+				};
+				await this.#saveSummarySilently(node.uuid, res);
+				logNodeResult(res);
+				return right(res);
+			}
+
+			finalAspects = remergedAspects;
+			finalFilled = nextFilled;
+		}
+
 		const appliedSummary: PropertiesExtractionSummary = {
 			status: "applied",
 			aspect: chosen.aspect,
@@ -720,8 +930,8 @@ export class PropertyExtractionService {
 			ctx,
 			node.uuid,
 			{
-				aspects: chosen.aspects,
-				properties: chosen.filled,
+				aspects: finalAspects,
+				properties: finalFilled,
 				propertiesExtraction: appliedSummary,
 			},
 			{ allowSystemPropertiesExtraction: true },
@@ -729,7 +939,7 @@ export class PropertyExtractionService {
 		if (updateOrErr.isLeft()) {
 			const res: NodeExtractionResult = {
 				uuid: node.uuid,
-				title: node.title,
+				title: freshNode.title,
 				status: "failed",
 				modelChoice,
 				aspect: chosen.aspect,
@@ -744,22 +954,19 @@ export class PropertyExtractionService {
 			return right(res);
 		}
 
-		// Re-read node so title and parent reflect auto-filing when applicable
+		// Re-read node so title and parent reflect auto-filing; if unreadable after move, omit both
 		const updatedOrErr = await this.#nodeService.get(ctx, node.uuid);
-		const finalTitle = updatedOrErr.isRight() ? updatedOrErr.value.title : node.title;
-		const finalParent = updatedOrErr.isRight() ? updatedOrErr.value.parent : node.parent;
-
 		const res: NodeExtractionResult = {
 			uuid: node.uuid,
-			title: finalTitle,
+			...(updatedOrErr.isRight() ? { title: updatedOrErr.value.title } : {}),
 			status: "applied",
 			modelChoice,
 			aspect: chosen.aspect,
-			filled: chosen.filled,
+			filled: finalFilled,
 			...(discarded.length ? { discarded } : {}),
 			...(rejectedTargets.length ? { rejectedTargets } : {}),
 			truncated,
-			parent: finalParent,
+			...(updatedOrErr.isRight() ? { parent: updatedOrErr.value.parent } : {}),
 		};
 		logNodeResult(res);
 		return right(res);
@@ -778,38 +985,45 @@ export class PropertyExtractionService {
 		return true;
 	}
 
-	async #coerceAndValidateProperty(
+	async #coerceAndValidateForChosen(
 		ctx: AuthenticationContext,
-		entries: readonly EffectiveAspectProperty[],
+		chosenEntry: EffectiveAspectProperty,
 		rawValue: unknown,
 		hierarchy: AspectHierarchySnapshot,
 	): Promise<
 		{ ok: true; value: unknown } | { ok: false; reason: DiscardedPropertyReason; detail?: string }
 	> {
-		const baseProperty = entries[0].property;
-		const coerced = await this.#coerceValue(ctx, baseProperty, rawValue, hierarchy);
+		const coerced = await this.#coerceValue(ctx, chosenEntry.property, rawValue, hierarchy);
 		if (!coerced.ok) {
 			return coerced;
 		}
 
-		// Accept if valid against at least one remaining candidate's effective property; Step 3
-		// enforces each candidate's specific refinements individually.
-		let firstFailure: { reason: DiscardedPropertyReason; detail?: string } | undefined;
-		for (const entry of entries) {
-			const result = Aspects.validateValue(
-				entry.property,
-				coerced.value,
-				entry.extraValidationRegexes,
+		const result = Aspects.validateValue(
+			chosenEntry.property,
+			coerced.value,
+			chosenEntry.extraValidationRegexes,
+		);
+		if (result.isRight()) {
+			return { ok: true, value: coerced.value };
+		}
+
+		// If the value passes the defining aspect's unrefined property and only fails a refinement
+		// on the chosen aspect, report `refinement` with the concrete error message in `detail`.
+		if (chosenEntry.refined) {
+			const definingAspect = hierarchy.get(chosenEntry.definedBy);
+			const baseProperty = definingAspect?.properties.find(
+				(p) => `${definingAspect.uuid}:${p.name}` === chosenEntry.key,
 			);
-			if (result.isRight()) {
-				return { ok: true, value: coerced.value };
-			}
-			if (!firstFailure) {
-				firstFailure = classifyValidationError(result.value.errors[0], entry.refined);
+			if (baseProperty && Aspects.validateValue(baseProperty, coerced.value).isRight()) {
+				return {
+					ok: false,
+					reason: "refinement",
+					detail: result.value.errors[0]?.message,
+				};
 			}
 		}
 
-		return { ok: false, ...(firstFailure ?? { reason: "type" as const }) };
+		return { ok: false, ...classifyValidationError(result.value.errors[0], chosenEntry.refined) };
 	}
 
 	async #coerceValue(
@@ -888,7 +1102,6 @@ export class PropertyExtractionService {
 			: [property.target];
 
 		if (targets.length === 0) {
-			// Without target: only accept an existing readable uuid or fid
 			const direct = await this.#lookupReadableByUuidOrFid(ctx, trimmed);
 			if (direct) return { ok: true, value: direct.uuid };
 			return { ok: false, reason: "reference_not_found" };
@@ -902,11 +1115,8 @@ export class PropertyExtractionService {
 
 		// Accept an existing readable uuid or fid that satisfies target
 		const direct = await this.#lookupReadableByUuidOrFid(ctx, trimmed);
-		if (direct) {
-			if (matchesTarget(direct)) {
-				return { ok: true, value: direct.uuid };
-			}
-			// Fall through to title lookup only if no target node has this title; remember mismatch
+		if (direct && matchesTarget(direct)) {
+			return { ok: true, value: direct.uuid };
 		}
 
 		const allowedList = [...allowedTargetAspects];
@@ -923,10 +1133,10 @@ export class PropertyExtractionService {
 		);
 		if (exactRes.isRight()) {
 			const exactMatches = exactRes.value.nodes.filter((n) => n.title === trimmed);
-			if (exactMatches.length === 1) {
+			if (exactMatches.length === 1 && exactRes.value.nodes.length < 20) {
 				return { ok: true, value: exactMatches[0].uuid };
 			}
-			if (exactMatches.length > 1) {
+			if (exactMatches.length > 1 || exactRes.value.nodes.length === 20) {
 				return { ok: false, reason: "reference_ambiguous" };
 			}
 		}
@@ -937,45 +1147,77 @@ export class PropertyExtractionService {
 			return { ok: false, reason: direct ? "reference_invalid" : "reference_not_found" };
 		}
 
-		let pool: NodeMetadata[] = [];
-		const prefiltered = await this.#nodeService.find(
+		const prefiltered = await this.#scanNormalizedTitleMatches(
 			ctx,
 			[
 				["aspects", "contains-any", allowedList],
 				["title", "match", normalizedTarget],
 			],
-			50,
-			1,
+			normalizedTarget,
+			REF_PREFILTER_PAGE_SIZE,
 		);
-		if (prefiltered.isRight()) {
-			pool = prefiltered.value.nodes;
+		if (prefiltered.ambiguous) {
+			return { ok: false, reason: "reference_ambiguous" };
+		}
+		if (prefiltered.matches.length === 1) {
+			return { ok: true, value: prefiltered.matches[0].uuid };
 		}
 
-		let normMatches = pool.filter((n) => normalizeLookupTitle(n.title) === normalizedTarget);
-
-		// Fallback scan (bounded) in case DB `match` did not fold diacritics or punctuation
-		if (normMatches.length === 0 && pool.length === 0) {
-			const fallback = await this.#nodeService.find(
+		// Fallback scan when DB `match` returned nothing (e.g. diacritic/punctuation mismatch)
+		if (prefiltered.totalScanned === 0) {
+			const fallback = await this.#scanNormalizedTitleMatches(
 				ctx,
 				[["aspects", "contains-any", allowedList]],
-				200,
-				1,
+				normalizedTarget,
+				REF_FALLBACK_PAGE_SIZE,
 			);
-			if (fallback.isRight()) {
-				normMatches = fallback.value.nodes.filter(
-					(n) => normalizeLookupTitle(n.title) === normalizedTarget,
-				);
+			if (fallback.ambiguous) {
+				return { ok: false, reason: "reference_ambiguous" };
+			}
+			if (fallback.matches.length === 1) {
+				return { ok: true, value: fallback.matches[0].uuid };
 			}
 		}
 
-		if (normMatches.length === 1) {
-			return { ok: true, value: normMatches[0].uuid };
-		}
-		if (normMatches.length > 1) {
-			return { ok: false, reason: "reference_ambiguous" };
+		return { ok: false, reason: direct ? "reference_invalid" : "reference_not_found" };
+	}
+
+	async #scanNormalizedTitleMatches(
+		ctx: AuthenticationContext,
+		filters: [string, "==" | "match" | "contains-any", unknown][],
+		normalizedTarget: string,
+		pageSize: number,
+	): Promise<{ matches: NodeMetadata[]; ambiguous: boolean; totalScanned: number }> {
+		const matches: NodeMetadata[] = [];
+		const seen = new Set<string>();
+		let totalScanned = 0;
+
+		for (let pageToken = 1; pageToken <= REF_MAX_PAGES; pageToken++) {
+			const res = await this.#nodeService.find(ctx, filters, pageSize, pageToken);
+			if (res.isLeft()) {
+				return { matches: [], ambiguous: false, totalScanned };
+			}
+			const nodes = res.value.nodes;
+			totalScanned += nodes.length;
+
+			for (const node of nodes) {
+				if (seen.has(node.uuid)) continue;
+				seen.add(node.uuid);
+				if (normalizeLookupTitle(node.title) === normalizedTarget) {
+					matches.push(node);
+					if (matches.length > 1) {
+						return { matches, ambiguous: true, totalScanned };
+					}
+				}
+			}
+
+			if (nodes.length === 0 || nodes.length < pageSize) {
+				return { matches, ambiguous: false, totalScanned };
+			}
 		}
 
-		return { ok: false, reason: direct ? "reference_invalid" : "reference_not_found" };
+		// Exhausted page cap with full pages: cannot prove uniqueness
+		return { matches, ambiguous: matches.length >= 1, totalScanned };
 	}
 
 	async #saveSummarySilently(
@@ -1127,9 +1369,6 @@ function buildExtractionPrompt(
 	hierarchy: AspectHierarchySnapshot,
 ): string {
 	const lines: string[] = [];
-	lines.push("## Document");
-	lines.push(content);
-	lines.push("");
 	lines.push("## Candidate aspects");
 
 	for (const aspectUuid of candidates) {
@@ -1156,6 +1395,11 @@ function buildExtractionPrompt(
 			lines.push(formatPropertyPromptLine(key, entries));
 		}
 	}
+
+	lines.push("");
+	lines.push("<document>");
+	lines.push(content.replace(/<\/document\s*>/gi, ""));
+	lines.push("</document>");
 
 	return lines.join("\n").trimEnd();
 }
@@ -1191,7 +1435,6 @@ function formatPropertyPromptLine(
 		metaParts.push(prop.type);
 	}
 
-	// Merge validationList across candidates (union so no candidate's valid value is hidden)
 	const listValues: Array<string | number> = [];
 	const allHaveList = entries.every((e) => e.property.validationList !== undefined);
 	if (allHaveList) {

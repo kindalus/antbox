@@ -6,9 +6,7 @@ import { areAllFilterGroupsContradictory } from "domain/nodes/filter_contradicti
 import {
 	FULLTEXT_FILTER_ERROR,
 	hasFulltextFilter,
-	hasSelfReference,
 	NodeFiltersSchema as AnyNodeFiltersSchema,
-	SELF_REFERENCE_FILTER_ERROR,
 } from "domain/nodes/node_filter.ts";
 
 // Aspect filters are checked against one node in memory, where fulltext search is unavailable.
@@ -16,10 +14,7 @@ const NodeFiltersSchema = AnyNodeFiltersSchema.refine((filters) => !hasFulltextF
 	message: FULLTEXT_FILTER_ERROR,
 });
 
-// The aspect's own filters already test the node itself: ${field} values are for validationFilters.
-const AspectFiltersSchema = NodeFiltersSchema.refine((filters) => !hasSelfReference(filters), {
-	message: SELF_REFERENCE_FILTER_ERROR,
-});
+const AspectFiltersSchema = NodeFiltersSchema;
 
 const ASPECT_UUID_REGEX = /^([a-z][a-z0-9-]{3,}|--[a-z][a-z0-9-]+--)$/;
 const BCP47_LANGUAGE_TAG_REGEX = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;

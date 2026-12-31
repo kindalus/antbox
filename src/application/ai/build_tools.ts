@@ -174,7 +174,7 @@ async function buildAllToolEntries(
 						description:
 							"ESM JavaScript/TypeScript module code with a default export function",
 					}),
-				}),
+				}, { open: true }),
 				executionMode: "sequential",
 				execute: async (_id, params) => {
 					const { code } = params as { code: string };
@@ -197,7 +197,7 @@ async function buildAllToolEntries(
 					}),
 					page_size: opt(int({ minimum: 1, maximum: 200 })),
 					page_token: opt(int({ minimum: 1 })),
-				}),
+				}, { open: true }),
 				execute: async (_id, params) => {
 					const { filters, page_size, page_token } = params as {
 						filters: string;
@@ -221,7 +221,7 @@ async function buildAllToolEntries(
 				name: "get_node",
 				label: "Get node",
 				description: "Get a single node by UUID.",
-				parameters: obj({ uuid: str({ minLength: 1 }) }),
+				parameters: obj({ uuid: str({ minLength: 1 }) }, { open: true }),
 				execute: async (_id, params) => {
 					const { uuid } = params as { uuid: string };
 					const result = await nodeProxy.get(uuid);
@@ -238,7 +238,7 @@ async function buildAllToolEntries(
 				label: "Semantic search",
 				description:
 					"Run semantic search over indexed node content: the top 10 readable nodes closest in meaning, with their text. It cannot filter by attributes or count; when find_documents is available, use it for that.",
-				parameters: obj({ query: str({ minLength: 1 }) }),
+				parameters: obj({ query: str({ minLength: 1 }) }, { open: true }),
 				execute: async (_id, params) => {
 					const { query } = params as { query: string };
 					const result = await nodeProxy.semanticQuery(query);
@@ -290,7 +290,7 @@ async function buildAllToolEntries(
 							description: "Characters of text per node, default 4000, max 8000",
 						}),
 					),
-				}),
+				}, { open: true }),
 				execute: async (_id, params) => {
 					const { filters, query, limit, include_content, max_chars_per_node } = params as {
 						filters?: unknown;
@@ -427,7 +427,7 @@ function featureParametersToSchema(
 		const schema = featureParameterSchema(parameter, description);
 		properties[exposedName] = parameter.required ? schema : opt(schema);
 	}
-	return obj(properties);
+	return obj(properties, { open: true });
 }
 
 function featureParameterSchema(parameter: FeatureParameter, description: string): Schema {

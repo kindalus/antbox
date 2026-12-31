@@ -8,7 +8,6 @@ import {
 	hasFulltextFilter,
 	hasSelfReference,
 	NodeFiltersSchema,
-	SELF_REFERENCE_FILTER_ERROR,
 } from "./node_filter.ts";
 
 const now = new Date().toISOString();
@@ -101,8 +100,6 @@ describe("filters checked against one node", () => {
 });
 
 describe("${field} values", () => {
-	const messages = (result: { success: boolean; error?: { issues: { message: string }[] } }) =>
-		result.error?.issues.map((issue) => issue.message) ?? [];
 	const reference = ["process:date", "<=", "${invoice:date}"];
 	const aspect = {
 		uuid: "invoice",
@@ -129,7 +126,7 @@ describe("${field} values", () => {
 		}
 	});
 
-	it("are accepted in aspect validationFilters and rejected in aspect filters", () => {
+	it("are accepted in aspect filters and validationFilters, while ${@field} is rejected", () => {
 		const property = {
 			name: "process",
 			title: "Process",
@@ -137,13 +134,15 @@ describe("${field} values", () => {
 			validationFilters: [reference],
 		};
 		expect(AspectDataSchema.safeParse({ ...aspect, properties: [property] }).success).toBe(true);
-		expect(messages(AspectDataSchema.safeParse({ ...aspect, filters: [reference] })))
-			.toContain(SELF_REFERENCE_FILTER_ERROR);
+		expect(AspectDataSchema.safeParse({ ...aspect, filters: [reference] }).success).toBe(true);
 		const atParent = { ...property, validationFilters: [["title", "==", "${@title}"]] };
 		expect(AspectDataSchema.safeParse({ ...aspect, properties: [atParent] }).success).toBe(false);
+		expect(
+			AspectDataSchema.safeParse({ ...aspect, filters: [["title", "==", "${@title}"]] }).success,
+		).toBe(false);
 	});
 
-	it("are rejected in feature and workflow filters", () => {
+	it("are accepted in feature and workflow filters, while ${@field} is rejected", () => {
 		const feature = {
 			uuid: "invoiceFeature",
 			title: "Invoice feature",
@@ -154,7 +153,11 @@ describe("${field} values", () => {
 			createdTime: now,
 			modifiedTime: now,
 		};
-		expect(messages(FeatureDataSchema.safeParse(feature))).toContain(SELF_REFERENCE_FILTER_ERROR);
+		expect(FeatureDataSchema.safeParse(feature).success).toBe(true);
+		expect(
+			FeatureDataSchema.safeParse({ ...feature, filters: [["title", "==", "${@title}"]] })
+				.success,
+		).toBe(false);
 		const workflow = {
 			uuid: "invoice-flow",
 			title: "Invoice flow",
@@ -167,15 +170,15 @@ describe("${field} values", () => {
 				{ name: "done", isFinal: true },
 			],
 			availableStateNames: ["draft", "done"],
-			filters: [],
+			filters: [reference],
 			participants: [],
 			createdTime: now,
 			modifiedTime: now,
 		};
-		expect(messages(WorkflowDataSchema.safeParse(workflow))).toContain(
-			SELF_REFERENCE_FILTER_ERROR,
-		);
-		expect(messages(WorkflowDataSchema.safeParse({ ...workflow, filters: [reference] })))
-			.toContain(SELF_REFERENCE_FILTER_ERROR);
+		expect(WorkflowDataSchema.safeParse(workflow).success).toBe(true);
+		expect(
+			WorkflowDataSchema.safeParse({ ...workflow, filters: [["title", "==", "${@title}"]] })
+				.success,
+		).toBe(false);
 	});
 });

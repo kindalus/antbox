@@ -174,20 +174,24 @@ For example, an aspect with
 `[["mimetype", "==", "application/vnd.antbox.metanode"], ["@aspects", "contains", "reseller"]]`
 applies only to metanodes whose parent folder has the `reseller` aspect.
 
-### Values from the node being written (`${field}`)
+### Values from the node being evaluated (`${field}`)
 
-A filter value written exactly as `${field}` is replaced by that field of the node being created or
-updated, read with the same field names as filters (`aspectUuid:propertyName`, `title`, `parent`,
-and so on). Only two kinds of filters accept it, both checked when a node is written:
+A filter value written exactly as `${field}` is replaced by that field of the node being evaluated,
+read with the same field names as filters (`aspectUuid:propertyName`, `title`, `parent`, and so on).
+It is resolved in every in-memory filter check against a node:
 
-- **Folder child filters.** The node being written is the child, so `${field}` compares two fields
-  of the child: `[["contract:end", ">=", "${contract:start}"]]` accepts only contracts that end on
-  or after their start.
+- **Folder child filters.** Compares two fields of the child being written:
+  `[["contract:end", ">=", "${contract:start}"]]` accepts only contracts that end on or after their
+  start.
 - **Aspect `validationFilters`.** The filters are checked against each referenced node, and
   `${field}` reads the node that holds the uuid property. An `invoice:process` property with
   `[["process:date", "<=", "${invoice:date}"]]` accepts only processes dated on or before the
   invoice. The node's properties are read after aspect validation: defaults are applied and values
   of aspects the node does not have are dropped.
+- **Aspect `filters`, feature/action `filters`, workflow and transition `filters`, and
+  `extract_properties`.** Compares two fields of the node being checked (for example, an action with
+  `[["invoice:paid", "<=", "${invoice:total}"]]` or an aspect restricted to nodes matching a field
+  relationship).
 
 The rules:
 
@@ -197,13 +201,14 @@ The rules:
   `["uuid", "in", "${invoice:processes}"]` (in notation, `uuid in ${invoice:processes}`).
 - A condition fails when its field has no value (absent, `null` or `""`), or when an array operator
   gets a value that is not a list.
-- `${field}` reads only the node being written: `${@title}` is rejected. The filter field can still
-  start with `@`, so `["@title", "==", "${project:folder-name}"]` compares the parent folder's title
-  with a property of the node.
-- Searches, smart folders, and aspect, feature and workflow filters reject `${field}` values.
-- The check runs when the node is written. Changing a referenced node later does not re-check the
-  nodes that reference it. Changing a folder's filters checks each existing child, reading
-  `${field}` from that child.
+- `${field}` reads only the node itself: `${@title}` is rejected everywhere. The filter field can
+  still start with `@`, so `["@title", "==", "${project:folder-name}"]` compares the parent folder's
+  title with a property of the node.
+- Searches (`find`) and smart folders reject `${field}` values because there is no single node
+  context.
+- For folder child filters and `validationFilters`, the check runs when the node is written.
+  Changing a referenced node later does not re-check the nodes that reference it. Changing a
+  folder's filters checks each existing child, reading `${field}` from that child.
 - In JavaScript or TypeScript, write the value in quotes, never in backticks: a template literal
   interpolates `${…}` itself.
 

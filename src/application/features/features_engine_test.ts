@@ -1741,4 +1741,58 @@ describe("FeaturesEngine", () => {
 			expect(nodeOrErr.value.description).toBeUndefined();
 		}
 	});
+
+	it("resolves ${field} self-references in action filters", async () => {
+		const harness = createHarness();
+
+		await harness.aspectsService.createAspect(adminCtx, {
+			uuid: "invoice",
+			title: "Invoice",
+			description: "Invoice aspect",
+			filters: [],
+			properties: [
+				{ name: "paid", title: "Paid", type: "number" },
+				{ name: "total", title: "Total", type: "number" },
+			],
+		});
+
+		const folder = (await harness.nodeService.create(adminCtx, {
+			title: "Invoices",
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			parent: Nodes.ROOT_FOLDER_UUID,
+		})).right;
+
+		const validInv = (await harness.nodeService.create(adminCtx, {
+			title: "Valid Invoice",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			parent: folder.uuid,
+			aspects: ["invoice"],
+			properties: { "invoice:paid": 50, "invoice:total": 100 },
+		})).right;
+
+		const overpaidInv = (await harness.nodeService.create(adminCtx, {
+			title: "Overpaid Invoice",
+			mimetype: Nodes.META_NODE_MIMETYPE,
+			parent: folder.uuid,
+			aspects: ["invoice"],
+			properties: { "invoice:paid": 150, "invoice:total": 100 },
+		})).right;
+
+		const actionUuid = await createFeature(harness, {
+			exposeAction: true,
+			filters: [["invoice:paid", "<=", "${invoice:total}"]],
+			run: createFeatureRun({
+				exposeAction: true,
+				filters: [["invoice:paid", "<=", "${invoice:total}"]],
+				runBody: `return { received: args.uuids };`,
+			}),
+		});
+
+		const res = await harness.engine.runAction(adminCtx, actionUuid, [
+			validInv.uuid,
+			overpaidInv.uuid,
+		]);
+		expect(res.isRight(), res.isLeft() ? res.value.message : undefined).toBe(true);
+		expect(res.right).toEqual({ received: [validInv.uuid] });
+	});
 });

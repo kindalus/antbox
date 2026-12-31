@@ -15,7 +15,7 @@ export default function (tenants: AntboxTenant[], options?: McpHttpOptions): Hon
 	// Standalone fallback: when mounted in server.ts, app.notFound handles 405/Allow using app.routes.
 	router.notFound((ctx) => {
 		const path = ctx.req.path.replace(/\/+$/, "").toLowerCase();
-		if (path === "/mcp") {
+		if (path === "/mcp" && ctx.req.method !== "POST") {
 			if (ctx.req.method === "OPTIONS") {
 				return new Response(null, { status: 200, headers: { Allow: "POST" } });
 			}

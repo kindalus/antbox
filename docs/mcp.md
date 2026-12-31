@@ -13,9 +13,9 @@ and client capabilities in `params._meta`, and capabilities are computed per req
 
 - `POST /mcp`
 
-Other HTTP methods on `/mcp` (including `GET` and `DELETE`) return HTTP 405 with `Allow: POST`.
-Responses are JSON. The endpoint advertises no list-change notifications and keeps deterministic
-list ordering.
+`GET`, `DELETE` and other standard methods on `/mcp` return HTTP 405 with `Allow: POST`; `OPTIONS`
+returns 200 with the same header. Responses are JSON. The endpoint advertises no list-change
+notifications and keeps deterministic list ordering.
 
 ## Request metadata
 
@@ -106,18 +106,18 @@ A notification that the server accepts returns HTTP 202 with no body.
 
 ## Errors
 
-| Condition                                                              | HTTP | JSON-RPC                                  |
-| ---------------------------------------------------------------------- | ---- | ----------------------------------------- |
-| Unsupported HTTP method (e.g. `GET`, `DELETE`)                         | 405  | — (`Allow: POST`)                         |
-| Header missing, malformed, or mismatched with the body                 | 400  | `-32020`                                  |
-| Unsupported protocol version (or legacy `initialize` without `_meta`)  | 400  | `-32022` with `supported` and `requested` |
-| Missing or invalid `_meta` metadata                                    | 400  | `-32602`                                  |
-| Resource not found                                     | 200  | `-32602`                                  |
-| Unknown method                                         | 404  | `-32601`                                  |
-| Invalid `Origin`                                       | 403  | —                                         |
-| Request body over `mcpMaxRequestBodyBytes`             | 413  | —                                         |
-| Invalid bearer token                                   | 401  | —                                         |
-| Accepted notification                                  | 202  | no body                                   |
+| Condition                                                             | HTTP | JSON-RPC                                  |
+| --------------------------------------------------------------------- | ---- | ----------------------------------------- |
+| Unsupported HTTP method (e.g. `GET`, `DELETE`)                        | 405  | — (`Allow: POST`)                         |
+| Header missing, malformed, or mismatched with the body                | 400  | `-32020`                                  |
+| Unsupported protocol version (or legacy `initialize` without `_meta`) | 400  | `-32022` with `supported` and `requested` |
+| Missing or invalid `_meta` metadata                                   | 400  | `-32602`                                  |
+| Resource not found                                                    | 200  | `-32602`                                  |
+| Unknown method                                                        | 404  | `-32601`                                  |
+| Invalid `Origin`                                                      | 403  | —                                         |
+| Request body over `mcpMaxRequestBodyBytes`                            | 413  | —                                         |
+| Invalid bearer token                                                  | 401  | —                                         |
+| Accepted notification                                                 | 202  | no body                                   |
 
 Tool business failures are returned as results with `isError: true`, not as JSON-RPC errors.
 

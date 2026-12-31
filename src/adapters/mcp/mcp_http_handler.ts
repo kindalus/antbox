@@ -541,16 +541,16 @@ export function mcpHttpHandler(
 	const maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MCP_MAX_REQUEST_BODY_BYTES;
 
 	return async (req: Request): Promise<Response> => {
+		const originResponse = ensureAllowedOrigin(req, allowedOrigins);
+		if (originResponse) {
+			return originResponse;
+		}
+
 		if (req.method !== "POST") {
 			return new Response(null, {
 				status: 405,
 				headers: { Allow: "POST" },
 			});
-		}
-
-		const originResponse = ensureAllowedOrigin(req, allowedOrigins);
-		if (originResponse) {
-			return originResponse;
 		}
 
 		if (hasUnsupportedQueryAuth(req)) {

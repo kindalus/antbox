@@ -15,6 +15,7 @@ import type { AntboxTenant } from "api/antbox_tenant.ts";
 import type { McpHttpOptions } from "api/http_server_configuration.ts";
 import { MCP_PROTOCOL_VERSION } from "./mcp_server.ts";
 import { mcpHttpHandler } from "./mcp_http_handler.ts";
+import mcpRouter from "adapters/hono/mcp_v2_router.ts";
 
 const PROTOCOL_META_KEY = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities";
@@ -730,7 +731,7 @@ describe("mcp_http_handler", () => {
 		expect((await response.json() as { error: { code: number } }).error.code).toBe(-32600);
 	});
 
-	it("returns 405 with Allow: POST for GET and DELETE requests", async () => {
+	it("returns 405 with Allow: POST for GET and DELETE requests and checks Origin first", async () => {
 		const fixture = await createFixture();
 
 		for (const method of ["GET", "DELETE"]) {
@@ -740,6 +741,24 @@ describe("mcp_http_handler", () => {
 			expect(response.status).toBe(405);
 			expect(response.headers.get("Allow")).toBe("POST");
 		}
+
+		const badOrigin = await fixture.handler(
+			new Request("http://localhost:7180/mcp", {
+				method: "GET",
+				headers: { Origin: "https://evil.example" },
+			}),
+		);
+		expect(badOrigin.status).toBe(403);
+
+		const router = mcpRouter([]);
+		const routerGet = await router.fetch(new Request("http://localhost/mcp", { method: "GET" }));
+		expect(routerGet.status).toBe(405);
+		expect(routerGet.headers.get("Allow")).toBe("POST");
+		const routerDelete = await router.fetch(
+			new Request("http://localhost/mcp", { method: "DELETE" }),
+		);
+		expect(routerDelete.status).toBe(405);
+		expect(routerDelete.headers.get("Allow")).toBe("POST");
 	});
 
 	it("returns 400 with -32022 and supported versions for legacy initialize without _meta", async () => {

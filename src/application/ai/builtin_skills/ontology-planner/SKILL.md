@@ -146,10 +146,12 @@ Use five columns: `Name`, `Title and description`, `Type`, `Constraints`, and `E
 
 Use three columns: `Order`, `Template`, and `Examples` (concrete resulting paths and titles for 2–3
 sampled documents), plus `locationPolicy` (`existing` or `create-if-missing`). Order templates from
-most specific to most general, ending with a literal folder-only fallback. Remember that Antbox
-applies `locations` to files, folders, and metanodes. If the aspect/class uses no auto-filing, show
-a one-row table stating "No locations" and the reason (for example, files stay inside the parent
-process folder).
+most specific to most general, ending with a literal folder-only fallback. When the aspect/class has
+a required single `uuid` relation to a container folder (such as a process, project, or client
+folder), propose a folder-anchored template (`$uuid={aspect:prop}/` or `$uuid={aspect:prop}/Sub/`)
+plus a literal fallback. Remember that Antbox applies `locations` to files, folders, and metanodes.
+If the aspect/class uses no auto-filing, show a one-row table stating "No locations" and the reason
+(for example, files stay inside the parent process folder).
 
 **Example Phase 3 output:**
 
@@ -223,7 +225,9 @@ and validated in the cumulative draft.
      parents before children and is non-atomic. If `aspects.upload` returns `Forbidden`, do not
      retry; inform the user, provide the Antbox JSON file, and offer export instead. On
      `PartialUploadError`, report `saved` and `failed`, fix the failing aspect, and re-upload the
-     full draft.
+     full draft. When adding or changing a `$uuid=` anchored location on an aspect with existing
+     nodes, tell the admin to run `POST /v2/aspects/{uuid}/-/refile` right after upload (first with
+     `{ "dryRun": true }`, then `{ "dryRun": false }`).
    - **Export as Antbox JSON:** write the validated array to `aspects.json` (or show it in a `json`
      code block). Inform the user that `POST /v2/aspects/-/upload` accepts this JSON array directly
      (admin only, topological order) and also accepts one file per aspect (`<uuid>.json`).

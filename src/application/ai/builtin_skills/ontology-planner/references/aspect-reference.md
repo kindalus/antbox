@@ -21,7 +21,7 @@ the server validates the complete set and saves parents before children in topol
 | `scopeNote` | `string` | no | Trimmed non-empty string describing inclusions and exclusions |
 | `extends` | `string[]` | no | Existing or in-draft aspect UUIDs; unique; no cycles |
 | `refinements` | `Record<string, AspectPropertyRefinement>` | no | Keys must be `<definingAspect>:<propertyName>` of inherited properties |
-| `locations` | `string[]` | no | Non-empty array of auto-filing path templates starting with `/` |
+| `locations` | `string[]` | no | Non-empty array of auto-filing path templates starting with `/` or `$uuid=` |
 | `locationPolicy` | `"existing" \| "create-if-missing"` | no | Defaults to `"existing"`; requires `locations` |
 | `filters` | `NodeFilters` | no | 1D (AND) or 2D (OR) filter tuples; defaults to `[]`; no `fulltext`; no contradictions |
 | `properties` | `AspectProperty[]` | no | Defaults to `[]`; unique `name` within the aspect |
@@ -75,6 +75,8 @@ Only these keys are valid (the server rejects extra keys):
 
 ## Location Template Formatting
 
+- Anchors: start with `/` (from root), `$uuid=<folderUuid>/...`, or `$uuid={aspect:prop}/...`
+  (single `uuid` property; never auto-created; `$uuid=` allowed only as the first segment).
 - Interpolations: `{field}` or `{field, format}` (one-level dot-navigation allowed on `uuid`
   properties, for example `{invoice:customer.title, %.10s}`).
 - Dates (LDML): `yyyy`, `MM`, `dd`, `yyyy-MM`, `yyyy-MM-dd`.
@@ -182,6 +184,47 @@ Only these keys are valid (the server rejects extra keys):
         "description": "Customer to whom the invoice was issued.",
         "type": "uuid",
         "target": "client",
+        "onDelete": "restrict",
+        "required": true
+      }
+    ]
+  },
+  {
+    "uuid": "project",
+    "title": "Projeto",
+    "description": "Project container folder holding related documents.",
+    "filters": [
+      ["mimetype", "==", "application/vnd.antbox.folder"]
+    ],
+    "properties": [
+      {
+        "name": "code",
+        "title": "Código",
+        "description": "Unique project code.",
+        "type": "string",
+        "required": true,
+        "searchable": true
+      }
+    ]
+  },
+  {
+    "uuid": "project-note",
+    "title": "Nota de Projeto",
+    "description": "Document filed inside its referenced project folder.",
+    "extends": ["document"],
+    "locations": [
+      "$uuid={project-note:project}/Notas/",
+      "/Projetos/Por classificar/"
+    ],
+    "locationPolicy": "create-if-missing",
+    "filters": [],
+    "properties": [
+      {
+        "name": "project",
+        "title": "Projeto",
+        "description": "Target project folder.",
+        "type": "uuid",
+        "target": "project",
         "onDelete": "restrict",
         "required": true
       }

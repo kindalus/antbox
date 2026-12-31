@@ -621,8 +621,9 @@ const ASPECT_JSON_SCHEMA_DEFS = {
 			locations: {
 				type: "array",
 				minItems: 1,
-				items: { type: "string", pattern: "^/" },
-				description: "Auto-filing path templates, most specific first.",
+				items: { type: "string", pattern: "^(/|\\$uuid=)" },
+				description:
+					"Auto-filing path templates (absolute '/' or folder-anchored '$uuid='), most specific first.",
 			},
 			locationPolicy: { enum: ["existing", "create-if-missing"] },
 			filters: { type: "array", description: "Filter array a node must satisfy. No fulltext." },

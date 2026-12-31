@@ -17,7 +17,12 @@ import type { NodeRepository } from "domain/nodes/node_repository.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { type NodeUpdateChanges, NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
 import { Users } from "domain/users_groups/users.ts";
-import { type AntboxError, BadRequestError, NotFoundError } from "shared/antbox_error.ts";
+import {
+	type AntboxError,
+	BadRequestError,
+	ForbiddenError,
+	NotFoundError,
+} from "shared/antbox_error.ts";
 import { type Either, left, right } from "shared/either.ts";
 import type { EventBus } from "shared/event_bus.ts";
 import { FidGenerator } from "shared/fid_generator.ts";
@@ -40,6 +45,17 @@ export interface FilingDependencies {
 	 * enforces Read permission for the caller; in admin refile it reads as system.
 	 */
 	readonly getReferencedNode?: (uuid: string) => Promise<Either<AntboxError, NodeLike>>;
+	/**
+	 * Snapshot of the node's metadata before an update. When present, dynamic `$uuid={aspect:prop}`
+	 * anchors whose value did not change and whose current parent is already inside that anchor
+	 * folder are treated as already authorized (read as system, no Write check on the anchor).
+	 */
+	readonly previousNodeMetadata?: NodeMetadata;
+	/**
+	 * Optional Write check on dynamic anchor folders (`$uuid={aspect:prop}`). Set in user-initiated
+	 * create/update so users cannot file into folders they cannot write to; omitted in admin refile.
+	 */
+	readonly canWriteAnchor?: (folder: FolderNode) => boolean;
 	/**
 	 * Optional Write check on destination folders. Set for anonymous principals so a location only
 	 * applies when anonymous has Write on the destination folder.
@@ -87,6 +103,7 @@ export interface RefileResult {
 const FOLDER_PAGE_SIZE = 200;
 const TITLE_PROBE_BATCH_SIZE = 20;
 const MIN_NODE_TITLE_LENGTH = 3;
+const SYSTEM_UUID_PATTERN = /^--[a-z0-9-]+--$/i;
 const VALID_EXTENSION_REGEX = /^\.[A-Za-z0-9]{1,8}$/;
 
 const MIMETYPE_TO_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
@@ -190,6 +207,58 @@ export async function wouldCreateFolderCycle(
 }
 
 /**
+ * Pre-checks caller Read access on dynamic `$uuid={aspect:prop}` anchors undergoing a real change
+ * before `NodeAspectRules` runs system-level UUID existence/target checks, so nonexistent and
+ * unreadable anchor UUIDs always produce the exact same error (`anchor '<uuid>' not found`).
+ */
+export async function precheckDynamicAnchorReadability(
+	node: NodeLike,
+	locations: EffectiveAspectLocations,
+	hierarchy: AspectHierarchySnapshot,
+	deps: Pick<
+		FilingDependencies,
+		"getNode" | "getReferencedNode" | "canWriteAnchor" | "previousNodeMetadata"
+	>,
+): Promise<Either<AntboxError, void>> {
+	if (!deps.canWriteAnchor) {
+		return right(undefined);
+	}
+	const readRefNode = deps.getReferencedNode ?? deps.getNode;
+
+	for (const rawTemplate of locations.locations) {
+		const parsed = parseLocationTemplate(rawTemplate);
+		if (parsed.isLeft() || parsed.value.anchor?.kind !== "property") continue;
+		const { aspectUuid, propName } = parsed.value.anchor;
+		const rawVal = readAspectPropertyValue(node, aspectUuid, propName, hierarchy);
+		if (typeof rawVal !== "string" || rawVal.trim().length === 0) continue;
+
+		const anchorUuid = rawVal.trim();
+		if (SYSTEM_UUID_PATTERN.test(anchorUuid)) continue;
+
+		const prevVal = deps.previousNodeMetadata
+			? readAspectPropertyFromMetadata(
+				deps.previousNodeMetadata,
+				aspectUuid,
+				propName,
+				hierarchy,
+			)
+			: undefined;
+		const sameAnchorValue = typeof prevVal === "string" && prevVal.trim() === anchorUuid;
+		const alreadyInside = sameAnchorValue &&
+			deps.previousNodeMetadata !== undefined &&
+			(await isInsideFolder(deps.previousNodeMetadata.parent, anchorUuid, deps.getNode));
+		if (alreadyInside) continue;
+
+		const readableOrErr = await readRefNode(anchorUuid);
+		if (readableOrErr.isLeft()) {
+			return left(new BadRequestError(`anchor '${anchorUuid}' not found`));
+		}
+	}
+
+	return right(undefined);
+}
+
+/**
  * Evaluates an aspect's `locations` list in strict order and returns the first destination that
  * applies. In `dryRun: false` with `create-if-missing`, creates missing intermediate folders as
  * system under `deps.mutex`. Never mutates `node`.
@@ -212,6 +281,109 @@ export async function resolveFilingTarget(
 			continue;
 		}
 		const template = parsedOrErr.value;
+
+		// 0. Resolve optional `$uuid=` anchor before evaluating relative segments (never created)
+		let startFolder: FolderNode = createRootFolder();
+		let anchorPath = "/";
+
+		if (template.anchor) {
+			let anchorUuid: string;
+			let isDynamicRealChange = false;
+
+			if (template.anchor.kind === "literal") {
+				anchorUuid = template.anchor.uuid;
+			} else {
+				const rawAnchorVal = readAspectPropertyValue(
+					node,
+					template.anchor.aspectUuid,
+					template.anchor.propName,
+					hierarchy,
+				);
+				if (typeof rawAnchorVal !== "string" || rawAnchorVal.trim().length === 0) {
+					reasons.push(
+						`${rawTemplate}: anchor property '${template.anchor.rawRef}' is empty`,
+					);
+					continue;
+				}
+				anchorUuid = rawAnchorVal.trim();
+
+				if (deps.canWriteAnchor) {
+					const prevVal = deps.previousNodeMetadata
+						? readAspectPropertyFromMetadata(
+							deps.previousNodeMetadata,
+							template.anchor.aspectUuid,
+							template.anchor.propName,
+							hierarchy,
+						)
+						: undefined;
+					const sameAnchorValue = typeof prevVal === "string" &&
+						prevVal.trim() === anchorUuid;
+					const alreadyInsideAnchor = sameAnchorValue &&
+						deps.previousNodeMetadata !== undefined &&
+						(await isInsideFolder(
+							deps.previousNodeMetadata.parent,
+							anchorUuid,
+							deps.getNode,
+						));
+					isDynamicRealChange = !alreadyInsideAnchor;
+				}
+			}
+
+			if (SYSTEM_UUID_PATTERN.test(anchorUuid)) {
+				if (isDynamicRealChange) {
+					return left(new BadRequestError(`anchor '${anchorUuid}' is not a folder`));
+				}
+				reasons.push(`${rawTemplate}: anchor '${anchorUuid}' is not a folder`);
+				continue;
+			}
+
+			// Literal anchors, admin refile, and already-authorized dynamic anchors read as system.
+			// Dynamic real changes check caller Read and Write and fail immediately without fallback.
+			const anchorNodeOrErr = isDynamicRealChange
+				? await readRefNode(anchorUuid)
+				: await deps.getNode(anchorUuid);
+			if (anchorNodeOrErr.isLeft()) {
+				// Same message for nonexistent and unreadable anchors so existence is not leaked
+				if (isDynamicRealChange) {
+					return left(new BadRequestError(`anchor '${anchorUuid}' not found`));
+				}
+				reasons.push(`${rawTemplate}: anchor '${anchorUuid}' not found`);
+				continue;
+			}
+
+			const anchorNode = anchorNodeOrErr.value;
+			if (!Nodes.isFolder(anchorNode)) {
+				if (isDynamicRealChange) {
+					return left(new BadRequestError(`anchor '${anchorUuid}' is not a folder`));
+				}
+				reasons.push(`${rawTemplate}: anchor '${anchorUuid}' is not a folder`);
+				continue;
+			}
+
+			if (isDynamicRealChange && deps.canWriteAnchor && !deps.canWriteAnchor(anchorNode)) {
+				return left(new ForbiddenError("anchor folder is not writable"));
+			}
+
+			// Prevent moving a folder into itself or one of its descendants before creating any subfolders
+			if (Nodes.isFolder(node)) {
+				const cycleOrErr = await wouldCreateFolderCycle(
+					node.uuid,
+					anchorNode.uuid,
+					deps.getNode,
+				);
+				if (cycleOrErr.isLeft()) {
+					return left(cycleOrErr.value);
+				}
+				if (cycleOrErr.value) {
+					return left(
+						new BadRequestError("Cannot move a folder into itself or its descendants"),
+					);
+				}
+			}
+
+			startFolder = anchorNode;
+			anchorPath = await buildFolderPath(anchorNode.uuid, deps.getNode);
+		}
 
 		// 1. Evaluate all folder segments
 		const folderTitles: string[] = [];
@@ -280,8 +452,8 @@ export async function resolveFilingTarget(
 			}
 		}
 
-		// 2. Resolve (or create, when create-if-missing and !dryRun) the folder chain from root
-		let currentFolder: FolderNode = createRootFolder();
+		// 2. Resolve (or create, when create-if-missing and !dryRun) the folder chain from startFolder
+		let currentFolder: FolderNode = startFolder;
 		const resolvedTitles: string[] = [];
 		let simulatedMissing = false;
 		let pathError: string | undefined;
@@ -402,7 +574,13 @@ export async function resolveFilingTarget(
 			}
 		}
 
-		const folderPath = resolvedTitles.length > 0 ? `/${resolvedTitles.join("/")}` : "/";
+		const folderPath = template.anchor
+			? (resolvedTitles.length > 0
+				? (anchorPath === "/"
+					? `/${resolvedTitles.join("/")}`
+					: `${anchorPath}/${resolvedTitles.join("/")}`)
+				: anchorPath)
+			: (resolvedTitles.length > 0 ? `/${resolvedTitles.join("/")}` : "/");
 		return right({
 			folder: simulatedMissing ? undefined : currentFolder,
 			lastExistingFolder: currentFolder,
@@ -918,6 +1096,43 @@ function readAspectPropertyValue(
 	if (resolution.status === "ambiguous") return undefined;
 	const key = resolution.status === "inherited" ? resolution.key : `${aspectUuid}:${propName}`;
 	return node.properties[key];
+}
+
+function readAspectPropertyFromMetadata(
+	metadata: NodeMetadata,
+	aspectUuid: string,
+	propName: string,
+	hierarchy: AspectHierarchySnapshot,
+): unknown {
+	const props = metadata.properties;
+	if (!props) return undefined;
+	const resolution = hierarchy.resolvePropertyKey(aspectUuid, propName);
+	if (resolution.status === "ambiguous") return undefined;
+	const key = resolution.status === "inherited" ? resolution.key : `${aspectUuid}:${propName}`;
+	return props[key];
+}
+
+async function isInsideFolder(
+	parentUuid: string,
+	ancestorUuid: string,
+	getNode: (uuid: string) => Promise<Either<AntboxError, NodeLike>>,
+): Promise<boolean> {
+	let current = parentUuid;
+	const visited = new Set<string>();
+
+	while (current && current !== Nodes.ROOT_FOLDER_UUID && !visited.has(current)) {
+		if (current === ancestorUuid) {
+			return true;
+		}
+		visited.add(current);
+		const nodeOrErr = await getNode(current);
+		if (nodeOrErr.isLeft()) {
+			return false;
+		}
+		current = nodeOrErr.value.parent;
+	}
+
+	return current === ancestorUuid;
 }
 
 function folderCacheKey(parentUuid: string, titleNfc: string): string {

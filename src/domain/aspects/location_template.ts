@@ -1,4 +1,5 @@
 import type { AspectProperty } from "domain/configuration/aspect_data.ts";
+import { uuid as nodeUuidSchema } from "domain/validation_schemas.ts";
 import { type Either, left, right } from "shared/either.ts";
 import type { AspectHierarchySnapshot } from "./aspect_hierarchy.ts";
 
@@ -70,8 +71,18 @@ export type LocationPart =
 		readonly format?: LocationFormat;
 	};
 
+export type LocationAnchor =
+	| { readonly kind: "literal"; readonly uuid: string }
+	| {
+		readonly kind: "property";
+		readonly aspectUuid: string;
+		readonly propName: string;
+		readonly rawRef: string;
+	};
+
 export interface ParsedLocationTemplate {
 	readonly raw: string;
+	readonly anchor?: LocationAnchor;
 	readonly folderOnly: boolean;
 	readonly folderSegments: LocationPart[][];
 	readonly titleSegment?: LocationPart[];
@@ -79,6 +90,8 @@ export interface ParsedLocationTemplate {
 
 export type ScalarFieldType = "string" | "number" | "boolean" | "date" | "uuid";
 
+const ANCHOR_PREFIX = "$uuid=";
+const LITERAL_ANCHOR_UUID_SCHEMA = nodeUuidSchema();
 const FORBIDDEN_LITERAL_CHARS = /[\\:*?"<>|\x00-\x1f\x7f]/;
 const SANITIZE_VALUE_CHARS = /[/\\:*?"<>|\x00-\x1f\x7f]/g;
 const SYSTEM_SEGMENT_PATTERN = /^--[a-z0-9-]+--$/i;
@@ -151,21 +164,54 @@ const LDML_TOKENS = [
 ] as const;
 
 /**
- * Parses a location template string into validated folder segments and an optional title segment.
+ * Parses a location template string into an optional `$uuid=` anchor, validated folder segments,
+ * and an optional title segment.
  */
 export function parseLocationTemplate(raw: string): Either<string, ParsedLocationTemplate> {
 	if (typeof raw !== "string" || raw.length === 0) {
 		return left("Location template cannot be empty");
 	}
 
-	if (!raw.startsWith("/")) {
-		return left(`Location '${raw}' must start with '/'`);
+	let anchor: LocationAnchor | undefined;
+	let relativeRaw: string;
+
+	if (raw.startsWith(ANCHOR_PREFIX)) {
+		const slashIdx = raw.indexOf("/");
+		if (slashIdx < 0) {
+			return left(`Location '${raw}': '$uuid=' anchor must be followed by '/'`);
+		}
+		const anchorBody = raw.slice(ANCHOR_PREFIX.length, slashIdx);
+		const anchorOrErr = parseLocationAnchor(anchorBody);
+		if (anchorOrErr.isLeft()) {
+			return left(`Location '${raw}': ${anchorOrErr.value}`);
+		}
+		anchor = anchorOrErr.value;
+		relativeRaw = raw.slice(slashIdx + 1);
+	} else if (raw.startsWith("/")) {
+		relativeRaw = raw.slice(1);
+	} else {
+		return left(`Location '${raw}' must start with '/' or '$uuid='`);
 	}
 
-	const folderOnly = raw.endsWith("/");
-	const inner = folderOnly ? raw.slice(1, -1) : raw.slice(1);
-	if (inner.length === 0) {
+	const folderOnly = relativeRaw.length === 0 || relativeRaw.endsWith("/");
+	const inner = relativeRaw.endsWith("/") ? relativeRaw.slice(0, -1) : relativeRaw;
+
+	if (!anchor && inner.length === 0) {
 		return left(`Location '${raw}' must contain at least one path segment`);
+	}
+
+	if (anchor && relativeRaw.length === 0) {
+		return right({
+			raw,
+			anchor,
+			folderOnly: true,
+			folderSegments: [],
+			titleSegment: undefined,
+		});
+	}
+
+	if (inner.length === 0) {
+		return left(`Location '${raw}' contains an empty path segment`);
 	}
 
 	const rawSegments = splitTemplateSegments(inner);
@@ -178,6 +224,9 @@ export function parseLocationTemplate(raw: string): Either<string, ParsedLocatio
 		if (rawSeg.length === 0) {
 			return left(`Location '${raw}' contains an empty path segment`);
 		}
+		if (rawSeg.startsWith(ANCHOR_PREFIX)) {
+			return left(`Location '${raw}': '$uuid=' anchor is only allowed as the first segment`);
+		}
 		const isTitleSegment = !folderOnly && index === rawSegments.value.length - 1;
 		const segOrErr = parseSegment(rawSeg, isTitleSegment);
 		if (segOrErr.isLeft()) {
@@ -189,7 +238,7 @@ export function parseLocationTemplate(raw: string): Either<string, ParsedLocatio
 	const folderSegments = folderOnly ? parsedSegments : parsedSegments.slice(0, -1);
 	const titleSegment = folderOnly ? undefined : parsedSegments[parsedSegments.length - 1];
 
-	// Reject paths inside system folders such as /--root--/...
+	// Reject paths targeting system folders such as /--root--/...
 	if (
 		folderSegments.length > 0 && folderSegments[0].length === 1 &&
 		folderSegments[0][0].kind === "literal"
@@ -202,9 +251,74 @@ export function parseLocationTemplate(raw: string): Either<string, ParsedLocatio
 
 	return right({
 		raw,
+		...(anchor ? { anchor } : {}),
 		folderOnly,
 		folderSegments,
 		titleSegment,
+	});
+}
+
+function parseLocationAnchor(anchorBody: string): Either<string, LocationAnchor> {
+	if (anchorBody.length === 0) {
+		return left("empty '$uuid=' anchor");
+	}
+
+	if (anchorBody.includes("{") || anchorBody.includes("}")) {
+		if (!anchorBody.startsWith("{") || !anchorBody.endsWith("}")) {
+			return left(
+				"'$uuid=' anchor placeholder cannot have surrounding text (use '$uuid={aspect:prop}/')",
+			);
+		}
+		const inner = anchorBody.slice(1, -1);
+		if (inner.length === 0) {
+			return left("empty field reference in '$uuid={}'");
+		}
+		if (inner.includes("{") || inner.includes("}")) {
+			return left("'$uuid=' anchor must contain a single '{aspect:prop}' placeholder");
+		}
+		if (inner.includes(",")) {
+			return left("'$uuid=' anchor placeholder cannot specify a format");
+		}
+		if (/\s/.test(inner)) {
+			return left(`invalid '$uuid=' anchor field '${inner}'`);
+		}
+		if (inner.startsWith("@")) {
+			return left("'$uuid=' anchor placeholder cannot use '@'");
+		}
+		if (inner.includes(".")) {
+			return left("'$uuid=' anchor placeholder cannot use dot-navigation");
+		}
+		const colonIdx = inner.indexOf(":");
+		if (colonIdx < 0) {
+			return left(
+				`'$uuid=' anchor placeholder '${inner}' must reference an aspect property ('aspect:prop')`,
+			);
+		}
+		const aspectUuid = inner.slice(0, colonIdx);
+		const propName = inner.slice(colonIdx + 1);
+		if (!aspectUuid || !propName || propName.includes(":")) {
+			return left(`invalid '$uuid=' anchor property '${inner}'`);
+		}
+		return right({
+			kind: "property",
+			aspectUuid,
+			propName,
+			rawRef: inner,
+		});
+	}
+
+	if (SYSTEM_SEGMENT_PATTERN.test(anchorBody)) {
+		return left(`anchor cannot target system folder '${anchorBody}'`);
+	}
+	if (!LITERAL_ANCHOR_UUID_SCHEMA.safeParse(anchorBody).success) {
+		return left(
+			`invalid literal anchor uuid '${anchorBody}' (must match node UUID format: at least 4 characters of letters, digits, '-' or '_')`,
+		);
+	}
+
+	return right({
+		kind: "literal",
+		uuid: anchorBody,
 	});
 }
 
@@ -799,21 +913,60 @@ function padNumber(
 }
 
 /**
- * Validates all field references and format compatibility of a parsed location template against
- * `hierarchy`. Returns blocking upload `errors` and non-blocking `warnings`.
+ * Validates all field references, optional `$uuid=` anchor property, and format compatibility of a
+ * parsed location template against `hierarchy`. When `ownerAspectUuid` is provided, dynamic anchor
+ * properties are verified against that aspect's effective properties (including inherited ones and
+ * refinements). Returns blocking upload `errors` and non-blocking `warnings`.
  */
 export function validateLocationTemplateAgainstHierarchy(
 	template: ParsedLocationTemplate,
 	hierarchy: AspectHierarchySnapshot,
+	ownerAspectUuid?: string,
 ): { errors: string[]; warnings: string[] } {
 	const errors: string[] = [];
 	const warnings: string[] = [];
 
-	const firstSegment = template.folderSegments[0] ?? template.titleSegment;
-	if (firstSegment && !firstSegment.every((p) => p.kind === "literal")) {
-		warnings.push(
-			`Location '${template.raw}': first path segment is not a literal folder name; consider prefixing with a fixed top-level folder`,
-		);
+	if (template.anchor?.kind === "property") {
+		const { aspectUuid, propName, rawRef } = template.anchor;
+		const resolved = resolveAspectProperty(aspectUuid, propName, hierarchy);
+		if (resolved.kind === "ambiguous") {
+			errors.push(
+				`Ambiguous location anchor '${rawRef}': use ${resolved.candidates.join(" or ")}`,
+			);
+		} else if (resolved.kind === "unknown") {
+			errors.push(
+				`Location '${template.raw}': anchor property '${rawRef}' does not exist`,
+			);
+		} else {
+			const effectiveEntry = ownerAspectUuid
+				? hierarchy.effectivePropertyOf(ownerAspectUuid, resolved.key)
+				: undefined;
+			if (ownerAspectUuid && !effectiveEntry) {
+				errors.push(
+					`Location '${template.raw}': anchor property '${rawRef}' is not in the effective properties of aspect '${ownerAspectUuid}'`,
+				);
+			} else {
+				const prop = effectiveEntry?.property ?? resolved.property;
+				if (prop.type !== "uuid") {
+					errors.push(
+						`Location '${template.raw}': anchor property '${rawRef}' must be a single 'uuid' property (got '${prop.type}')`,
+					);
+				} else if (!prop.required) {
+					warnings.push(
+						`Location '${template.raw}': anchor property '${rawRef}' is not required; nodes without a value will skip this location`,
+					);
+				}
+			}
+		}
+	}
+
+	if (!template.anchor) {
+		const firstSegment = template.folderSegments[0] ?? template.titleSegment;
+		if (firstSegment && !firstSegment.every((p) => p.kind === "literal")) {
+			warnings.push(
+				`Location '${template.raw}': first path segment is not a literal folder name; consider prefixing with a fixed top-level folder`,
+			);
+		}
 	}
 
 	const allSegments = [

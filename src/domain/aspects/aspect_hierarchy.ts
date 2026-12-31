@@ -818,7 +818,11 @@ export function validateAspectInHierarchy(
 					errors.push(parsed.value);
 					continue;
 				}
-				const checked = validateLocationTemplateAgainstHierarchy(parsed.value, snapshot);
+				const checked = validateLocationTemplateAgainstHierarchy(
+					parsed.value,
+					snapshot,
+					affectedUuid,
+				);
 				errors.push(...checked.errors);
 			}
 		}

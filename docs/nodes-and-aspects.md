@@ -435,6 +435,54 @@ optional `locationPolicy` (`"existing"`, default, or `"create-if-missing"`):
   `dd`, `d`, `HH`, `H`, `mm`, `ss`, `'literal'`) for date fields only; printf subset (`%s`, `%Ns`,
   `%-Ns`, `%.Ns`, `%d`, `%0Nd`, `%.Nf`, `%%`) with `%d`/`%f` for number fields only. Values have
   `/ \ : * ? " < > |` and control characters replaced by `-`, are trimmed, and NFC-normalized.
+- **Folder UUID anchors (`$uuid=`):** instead of starting at `/` (root), a template can start with
+  `$uuid=<folderUuid>/...` (literal folder UUID matching the node UUID format `/^[\w-]{4,}$/`,
+  excluding system `--...--` UUIDs) or `$uuid={aspect:prop}/...` (single `uuid` property of the
+  aspect, including inherited ones — arrays are rejected). `$uuid=` is allowed only as the first
+  segment and must be followed by `/` (never used as a title segment or with formats, `.field`,
+  `@`, or system UUIDs such as `--root--`). Examples:
+
+  ```json
+  { "uuid": "import-document", "locations": ["$uuid={import-document:process}/", "/Importações/Por classificar/"], "locationPolicy": "existing" }
+  { "uuid": "import-batch", "locations": ["$uuid={import-batch:process}/Lotes/", "/Importações/Por classificar/"], "locationPolicy": "create-if-missing" }
+  ```
+
+  - **Anchor is never created:** even under `create-if-missing`, only relative subfolders after the
+    anchor are created.
+  - **Literal anchors (`$uuid=<uuid>/`):** defined by an admin on the aspect and read as system
+    (like absolute `/` paths; only anonymous callers require `Write` on the destination). If the
+    literal anchor does not exist or is not a normal `FolderNode`, the template is skipped and
+    evaluation continues to the next location.
+  - **Dynamic anchors (`$uuid={aspect:prop}/`):**
+    - When the anchor property is empty, the template is skipped and evaluation continues to the
+      next location (always add a literal fallback at the end of `locations`).
+    - **Already-authorized update:** on an update where the anchor property value did not change
+      **and** the node's current `parent` is already the anchor folder or a descendant of it, the
+      anchor is read as system and `Write` on the anchor is not required (so editing descriptions
+      or changing relative segments/titles inside the same anchor continues to work).
+    - **Real anchor change:** on create, copy/duplicate, when the anchor property value changes, or
+      when the node is not yet inside the anchor (such as adding the aspect to an existing node or
+      editing an existing node before a refile), the caller must have both `Read` and `Write` on
+      the anchor folder. If the anchor is missing or unreadable (identical `anchor '<uuid>' not
+      found` error), not a normal `FolderNode`, or not writable (`403 Forbidden`), the request
+      fails immediately without falling through to later locations.
+    - Admin `refile` always reads as system without checking `Write`.
+  - **Re-filing existing nodes after publishing an anchored location:** existing nodes that live
+    outside the anchor count as a real anchor change until moved, so users without `Write` on the
+    anchor receive `403` when editing them. Always run `POST /v2/aspects/{uuid}/-/refile` (first
+    with `{ "dryRun": true }`, then `{ "dryRun": false }`) immediately after adding or changing an
+    anchored location on an aspect that already has nodes.
+  - **Moving, renaming, and deleting the anchor:** moving or renaming the anchor folder does not
+    invalidate anchored templates or require a refile — nodes already live inside that folder and
+    later updates keep them there. Updating the anchor property on a node moves it to the new
+    folder. With `onDelete: "restrict"` (default), deleting the anchor folder is blocked while
+    referenced; with `onDelete: "unset"`, clearing the property causes the anchored template to
+    stop matching on later updates so the fallback location applies.
+  - **Upload and draft warnings:** upload and `validateDraft` warn when a dynamic anchor property
+    is optional (`required` not set), when a literal anchor UUID does not exist or is not a folder
+    at upload time, or when adding/changing an anchored location affects existing nodes (reporting
+    the readable node count and advising to run `POST /v2/aspects/{uuid}/-/refile`). The "first
+    path segment is not a literal folder name" warning does not apply to anchored templates.
 - **Inheritance & conflicts:** a child without own `locations` inherits from its nearest ancestor
   (conflicting locations from two parents fail upload). A node carrying two declared aspects that
   both have effective locations fails validation; adding `locations` to an existing aspect checks

@@ -269,4 +269,35 @@ describe("aspect_export", () => {
 		expect(owl).toContain('rdfs:comment "Line 1\\nLine 2\\tTabbed" .');
 		expect(shacl).toContain('sh:pattern "^\\\\d+\\\\s+\\"ok\\"$"');
 	});
+
+	it("exports aspects with $uuid= anchored locations cleanly as OWL and SHACL", () => {
+		const anchored: AspectData = {
+			uuid: "import-doc",
+			title: "Import Document",
+			description: "Document filed inside its process folder.",
+			locations: ["$uuid={import-doc:process}/Lotes/", "/Importações/Por classificar/"],
+			locationPolicy: "create-if-missing",
+			filters: [],
+			properties: [
+				{
+					name: "process",
+					title: "Process",
+					type: "uuid",
+					target: "import-process",
+					required: true,
+				},
+			],
+			createdTime: NOW,
+			modifiedTime: NOW,
+		};
+		const snapshot = new AspectHierarchySnapshot([anchored]);
+		const owl = exportAspectsAsOwl(snapshot);
+		const shacl = exportAspectsAsShacl(snapshot);
+
+		expect(owl).toContain("<urn:antbox:aspect:import-doc> a owl:Class ;");
+		expect(shacl).toContain("a sh:NodeShape ;");
+		expect(shacl).toContain("sh:targetClass <urn:antbox:aspect:import-doc> ;");
+		expect(owl).not.toContain("$uuid=");
+		expect(shacl).not.toContain("$uuid=");
+	});
 });

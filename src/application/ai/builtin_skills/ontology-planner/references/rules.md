@@ -56,6 +56,27 @@ feature or external validation.
 
 - **Applicable node types:** `locations` apply to **all node types** — files, folders
   (`FolderNode`), and metanodes. When moving folders, Antbox automatically blocks cycles.
+- **Folder UUID anchors (`$uuid=`):** a template may start with `/` (absolute from root) or with
+  `$uuid=<folderUuid>/...` (literal folder UUID matching `/^[\w-]{4,}$/`) or
+  `$uuid={aspect:prop}/...` (single `uuid` property on the aspect or an ancestor; arrays are
+  rejected). Use `$uuid=` only as the first segment followed by `/` (no formats, `.field`, `@`, or
+  system `--name--` UUIDs).
+  - Antbox never creates the anchor folder, even under `"create-if-missing"`. Relative subfolders
+    after the anchor follow `locationPolicy`.
+  - Literal anchors read as system and fall through to the next location when missing.
+  - On create, copy, anchor property change, or when the node is not yet inside the anchor, a
+    dynamic anchor requires caller `Read` and `Write` and fails immediately (400/403) without
+    falling through. When the anchor property is empty, evaluation falls through. When an update
+    keeps the same anchor value and the node is already inside the anchor, Antbox reads the anchor
+    as system and does not require `Write` on it. Admin `refile` runs as system.
+  - After adding or changing an anchored location on an aspect that already has nodes, run
+    `POST /v2/aspects/{uuid}/-/refile` (first with `dryRun: true`) so existing nodes move inside
+    their anchors.
+  - Prefer `$uuid={aspect:prop}/` when an aspect/class has a required `uuid` relation to a
+    container folder (such as a process, project, or client folder), and end with a literal
+    fallback (for example, `["$uuid={import-document:process}/", "/Importações/Por classificar/"]`).
+  - Moving or renaming the anchor folder does not require a refile. Updating the anchor property
+    moves the node to the new folder.
 - **Evaluation order:** Antbox tries templates in order. The first template whose referenced fields
   are non-empty and whose destination folder exists (or can be created under `"create-if-missing"`)
   and accepts the node wins.

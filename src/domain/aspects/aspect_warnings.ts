@@ -108,7 +108,11 @@ export function aspectWarnings(aspect: AspectData, all: readonly AspectData[]): 
 		for (const rawTemplate of aspect.locations) {
 			const parsed = parseLocationTemplate(rawTemplate);
 			if (parsed.isLeft()) continue;
-			const checked = validateLocationTemplateAgainstHierarchy(parsed.value, hierarchy);
+			const checked = validateLocationTemplateAgainstHierarchy(
+				parsed.value,
+				hierarchy,
+				aspect.uuid,
+			);
 			warnings.push(...checked.warnings);
 		}
 	}

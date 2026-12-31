@@ -190,4 +190,141 @@ describe("validateLocationTemplateAgainstHierarchy", () => {
 			true,
 		);
 	});
+
+	it("parses valid $uuid= anchored templates and rejects every invalid form", () => {
+		const litOnly = parseLocationTemplate("$uuid=abc12345/");
+		expect(litOnly.isRight()).toBe(true);
+		expect(litOnly.right.anchor).toEqual({ kind: "literal", uuid: "abc12345" });
+		expect(litOnly.right.folderOnly).toBe(true);
+		expect(litOnly.right.folderSegments).toEqual([]);
+		expect(litOnly.right.titleSegment).toBeUndefined();
+
+		const litSub = parseLocationTemplate("$uuid=abc_123-45/Documentos/{{Lit}}/");
+		expect(litSub.isRight()).toBe(true);
+		expect(litSub.right.anchor).toEqual({ kind: "literal", uuid: "abc_123-45" });
+		expect(litSub.right.folderOnly).toBe(true);
+		expect(litSub.right.folderSegments).toHaveLength(2);
+		expect(litSub.right.folderSegments[1]).toEqual([{ kind: "literal", text: "{Lit}" }]);
+
+		const propOnly = parseLocationTemplate("$uuid={import-document:process}/");
+		expect(propOnly.isRight()).toBe(true);
+		expect(propOnly.right.anchor).toEqual({
+			kind: "property",
+			aspectUuid: "import-document",
+			propName: "process",
+			rawRef: "import-document:process",
+		});
+		expect(propOnly.right.folderOnly).toBe(true);
+		expect(propOnly.right.folderSegments).toEqual([]);
+
+		const propSubTitle = parseLocationTemplate(
+			"$uuid={import-document:process}/Facturas/{import-document:document-number}",
+		);
+		expect(propSubTitle.isRight()).toBe(true);
+		expect(propSubTitle.right.folderOnly).toBe(false);
+		expect(propSubTitle.right.folderSegments).toHaveLength(1);
+		expect(propSubTitle.right.titleSegment).toBeDefined();
+
+		const longUuid = "a".repeat(80);
+		const longLit = parseLocationTemplate(`$uuid=${longUuid}/`);
+		expect(longLit.isRight()).toBe(true);
+		expect(longLit.right.anchor).toEqual({ kind: "literal", uuid: longUuid });
+
+		for (
+			const bad of [
+				"/Importações/$uuid=abc12345/",
+				"$uuid=abc12345/$uuid=xyz78901/",
+				"$uuid={import-document:process}/$uuid=abc12345/",
+				"$uuid=",
+				"$uuid=/",
+				"$uuid=abc/",
+				"$uuid=abc12345",
+				"$uuid=--root--/",
+				"$uuid=--system--/Docs/",
+				"$uuid={import-document:process}",
+				"$uuid={import-document:process, %s}/",
+				"$uuid={import-document:process.title}/",
+				"$uuid=pre-{import-document:process}/",
+				"$uuid={import-document:process}-suf/",
+				"$uuid={@parent}/",
+				"$uuid={parent}/",
+				"$uuid=abc12345//",
+				"$uuid=bad space/",
+			]
+		) {
+			const res = parseLocationTemplate(bad);
+			expect(res.isLeft(), bad).toBe(true);
+		}
+	});
+
+	it("validates anchored properties against aspect hierarchy (errors vs warnings)", () => {
+		const baseProcessDoc = makeAspect({
+			uuid: "base-proc-doc",
+			properties: [
+				{ name: "process", title: "Process", type: "uuid", required: false },
+				{ name: "processes", title: "Processes", type: "array", arrayType: "uuid" },
+				{ name: "code", title: "Code", type: "string", required: true },
+			],
+		});
+		const childDoc = makeAspect({
+			uuid: "child-proc-doc",
+			extends: ["base-proc-doc"],
+			refinements: {
+				"base-proc-doc:process": { required: true },
+			},
+			properties: [],
+		});
+		const otherAspect = makeAspect({
+			uuid: "unrelated-aspect",
+			properties: [{ name: "folder", title: "Folder", type: "uuid", required: true }],
+		});
+		const h = new AspectHierarchySnapshot([baseProcessDoc, childDoc, otherAspect]);
+
+		// Missing property -> error
+		const missing = parseLocationTemplate("$uuid={base-proc-doc:missing}/").right;
+		expect(
+			validateLocationTemplateAgainstHierarchy(missing, h, "base-proc-doc").errors.length,
+		).toBeGreaterThan(0);
+
+		// Non-uuid scalar property -> error
+		const wrongType = parseLocationTemplate("$uuid={base-proc-doc:code}/").right;
+		expect(
+			validateLocationTemplateAgainstHierarchy(wrongType, h, "base-proc-doc").errors.length,
+		).toBeGreaterThan(0);
+
+		// Array of uuid -> error
+		const arrayUuid = parseLocationTemplate("$uuid={base-proc-doc:processes}/").right;
+		expect(
+			validateLocationTemplateAgainstHierarchy(arrayUuid, h, "base-proc-doc").errors.length,
+		).toBeGreaterThan(0);
+
+		// Property from unrelated aspect -> error
+		const unrelated = parseLocationTemplate("$uuid={unrelated-aspect:folder}/").right;
+		expect(
+			validateLocationTemplateAgainstHierarchy(unrelated, h, "base-proc-doc").errors.length,
+		).toBeGreaterThan(0);
+
+		// Optional uuid property -> valid, with optional warning (and NO "first path segment" warning)
+		const optionalAnchor =
+			parseLocationTemplate("$uuid={base-proc-doc:process}/{base-proc-doc:code}/")
+				.right;
+		const optRes = validateLocationTemplateAgainstHierarchy(
+			optionalAnchor,
+			h,
+			"base-proc-doc",
+		);
+		expect(optRes.errors).toEqual([]);
+		expect(optRes.warnings.some((w) => w.includes("not required"))).toBe(true);
+		expect(optRes.warnings.some((w) => w.includes("first path segment"))).toBe(false);
+
+		// Inherited uuid property refined to required: true -> valid, zero warnings
+		const inheritedAnchor = parseLocationTemplate("$uuid={base-proc-doc:process}/Lotes/").right;
+		const inhRes = validateLocationTemplateAgainstHierarchy(
+			inheritedAnchor,
+			h,
+			"child-proc-doc",
+		);
+		expect(inhRes.errors).toEqual([]);
+		expect(inhRes.warnings).toEqual([]);
+	});
 });

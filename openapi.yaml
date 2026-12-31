@@ -4134,7 +4134,7 @@ components:
             locations:
                type: array
                minItems: 1
-               description: 'Optional ordered filing location templates (e.g. `"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}"`, `"/Invalidos/"`). Trailing `/` sets folder only; otherwise the final segment sets the node title.'
+               description: 'Optional ordered filing location templates starting with `/` (from root) or `$uuid=<folderUuid>/` / `$uuid={aspect:prop}/` (anchored on a folder UUID, never auto-created; e.g. `"/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.10s}"`, `"$uuid={import-document:process}/"`, `"/Invalidos/"`). Trailing `/` sets folder only; otherwise the final segment sets the node title.'
                items:
                   type: string
             locationPolicy:

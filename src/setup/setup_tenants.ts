@@ -340,6 +340,7 @@ async function setupTenant(
 			const page = await nodeRepository.filter(filters, pageSize, pageToken);
 			return right(page.nodes as NodeLike[]);
 		},
+		countNodes: (ctx, filters, hierarchy) => nodeService.count(ctx, filters, hierarchy),
 		getNode: (uuid: string) =>
 			uuid === Nodes.ROOT_FOLDER_UUID
 				? Promise.resolve(right(createRootFolder()))

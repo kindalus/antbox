@@ -310,7 +310,8 @@ interface AspectData {
 			maxItems?: number;
 		}
 	>;
-	// Ordered auto-filing path templates (trailing "/" sets folder only; otherwise last segment sets title)
+	// Ordered auto-filing path templates starting with "/" or "$uuid=<folderUuid>/" / "$uuid={aspect:prop}/"
+	// (trailing "/" sets folder only; otherwise last segment sets title; anchor is never created)
 	locations?: string[];
 	// Policy when intermediate folders do not exist (defaults to "existing"; requires locations)
 	locationPolicy?: "existing" | "create-if-missing";

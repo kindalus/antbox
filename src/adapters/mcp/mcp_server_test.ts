@@ -66,13 +66,16 @@ async function createFixture() {
 	const configRepo = new InMemoryConfigurationRepository();
 	const repository = new InMemoryNodeRepository();
 	const aspectHierarchy = new AspectHierarchy(configRepo);
-	const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
 	const nodeService = new NodeService({
 		repository,
 		storage: new InMemoryStorageProvider(),
 		bus: new InMemoryEventBus(),
 		configRepo,
 		aspectHierarchy,
+	});
+	const aspectsService = new AspectsService(configRepo, {
+		hierarchy: aspectHierarchy,
+		countNodes: (ctx, filters, hierarchy) => nodeService.count(ctx, filters, hierarchy),
 	});
 
 	const adminAuthContext: AuthenticationContext = {
@@ -2042,6 +2045,156 @@ describe("mcp_server", () => {
 			const containsNodes = toolResultOf<{ nodes: Array<{ title: string }> }>(containsRes)
 				.structuredContent?.nodes ?? [];
 			expect(containsNodes).toEqual([]);
+		});
+
+		it("validates and uploads drafts with valid and invalid $uuid= anchored locations via MCP", async () => {
+			const fixture = await createFixture();
+
+			// Valid anchored draft passes validation and uploads cleanly
+			const validDraft = [
+				{
+					uuid: "import-proc",
+					title: "Import Process",
+					description: "Process container folder.",
+					filters: [["mimetype", "==", Nodes.FOLDER_MIMETYPE]],
+					properties: [],
+				},
+				{
+					uuid: "import-doc",
+					title: "Import Document",
+					description: "Document anchored on process.",
+					locations: ["$uuid={import-doc:process}/Lotes/", "/Importações/Por classificar/"],
+					locationPolicy: "create-if-missing",
+					filters: [],
+					properties: [
+						{
+							name: "process",
+							title: "Process",
+							type: "uuid",
+							target: "import-proc",
+							required: true,
+						},
+					],
+				},
+			];
+
+			const validateOk = await processMcpRequest(
+				modernRequest(430, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: validDraft },
+				}),
+				fixture.adminContext,
+			);
+			const validBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[]; warnings: string[] }>;
+			}>(validateOk);
+			expect(validBody.isError).toBeUndefined();
+			expect(validBody.structuredContent?.valid).toBe(true);
+			expect(validBody.structuredContent?.results.every((r) => r.errors.length === 0)).toBe(
+				true,
+			);
+
+			const uploadOk = await processMcpRequest(
+				modernRequest(431, "tools/call", {
+					name: "aspects.upload",
+					arguments: { aspects: validDraft },
+				}),
+				fixture.adminContext,
+			);
+			const uploadBody = toolResultOf<{ saved: string[] }>(uploadOk);
+			expect(uploadBody.isError).toBeUndefined();
+			expect(uploadBody.structuredContent?.saved).toEqual(["import-proc", "import-doc"]);
+
+			// Invalid anchored drafts (array<uuid> anchor and non-first $uuid=) fail validation
+			const invalidDraft = [
+				{
+					uuid: "bad-array-anchor",
+					title: "Bad Array Anchor",
+					description: "Array anchor rejected by hierarchy validation.",
+					locations: ["$uuid={bad-array-anchor:procs}/"],
+					filters: [],
+					properties: [
+						{ name: "procs", title: "Procs", type: "array", arrayType: "uuid" },
+					],
+				},
+				{
+					uuid: "bad-pos-anchor",
+					title: "Bad Position Anchor",
+					description: "Non-first $uuid= rejected by parser.",
+					locations: ["/Importações/$uuid=abc12345/"],
+					filters: [],
+					properties: [],
+				},
+			];
+			const validateBad = await processMcpRequest(
+				modernRequest(432, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: invalidDraft },
+				}),
+				fixture.adminContext,
+			);
+			const badBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[] }>;
+			}>(validateBad);
+			expect(badBody.structuredContent?.valid).toBe(false);
+			expect(badBody.structuredContent?.results[0].errors.length).toBeGreaterThan(0);
+			expect(badBody.structuredContent?.results[1].errors.length).toBeGreaterThan(0);
+
+			// A4: aspects.validate warns with readable node count when adding an anchored location to an aspect with existing nodes
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "existing-anchored",
+				title: "Existing Anchored",
+				description: "Aspect with existing nodes",
+				filters: [],
+				properties: [{ name: "folder", title: "Folder", type: "uuid", required: true }],
+			});
+			await fixture.nodeService.create(fixture.adminAuthContext, {
+				uuid: "existing-anchored-node",
+				title: "Existing Node",
+				parent: "public-folder",
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				aspects: ["existing-anchored"],
+				properties: { "existing-anchored:folder": "public-folder" },
+			});
+
+			const validateA4 = await processMcpRequest(
+				modernRequest(433, "tools/call", {
+					name: "aspects.validate",
+					arguments: {
+						aspects: [
+							{
+								uuid: "existing-anchored",
+								title: "Existing Anchored",
+								description: "Aspect with existing nodes",
+								locations: ["$uuid={existing-anchored:folder}/"],
+								locationPolicy: "existing",
+								filters: [],
+								properties: [
+									{
+										name: "folder",
+										title: "Folder",
+										type: "uuid",
+										required: true,
+									},
+								],
+							},
+						],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const a4Body = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; warnings: string[] }>;
+			}>(validateA4);
+			expect(a4Body.structuredContent?.valid).toBe(true);
+			expect(
+				a4Body.structuredContent?.results[0].warnings.some(
+					(w) => w.includes("1 existing node(s)") && w.includes("/-/refile"),
+				),
+			).toBe(true);
 		});
 	});
 });

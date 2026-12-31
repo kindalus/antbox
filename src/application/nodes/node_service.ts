@@ -63,6 +63,7 @@ import {
 } from "./node_references.ts";
 import {
 	type FilingDependencies,
+	precheckDynamicAnchorReadability,
 	refileNodesForAspect,
 	type RefileResult,
 	resolveFilingTarget,
@@ -351,6 +352,12 @@ export class NodeService {
 			getReferencedNode: systemRead
 				? (uuid) => this.nodeLookup.get(uuid)
 				: (uuid) => this.#getReadableNode(ctx, uuid),
+			...(!systemRead
+				? {
+					canWriteAnchor: (folder: FolderNode) =>
+						this.authorizationService.isPrincipalAllowedTo(ctx, folder, "Write").isRight(),
+				}
+				: {}),
 			...(!systemRead && isAnonymous
 				? {
 					canWriteDestination: (folder: FolderNode) =>
@@ -520,6 +527,18 @@ export class NodeService {
 
 		if (Nodes.isFolder(nodeOrErr.value) && !metadata.permissions) {
 			nodeOrErr.value.update({ permissions: parentFolder.permissions });
+		}
+
+		if (effectiveLocations) {
+			const precheckOrErr = await precheckDynamicAnchorReadability(
+				nodeOrErr.value,
+				effectiveLocations,
+				hierarchy,
+				this.#filingDeps(ctx, false),
+			);
+			if (precheckOrErr.isLeft()) {
+				return left(precheckOrErr.value);
+			}
 		}
 
 		const aspectValidation = await this.nodeAspectRules.validateAndUpdate(nodeOrErr.value);
@@ -1459,16 +1478,34 @@ export class NodeService {
 			return left(voidOrErr.value);
 		}
 
-		const aspectValidation = await this.nodeAspectRules.validateAndUpdate(nodeOrErr.value);
-		if (aspectValidation.isLeft()) {
-			return left(aspectValidation.value);
-		}
-
 		const hierarchyOrErr = await this.aspectHierarchy.get();
 		if (hierarchyOrErr.isLeft()) {
 			return left(hierarchyOrErr.value);
 		}
 		const hierarchy = hierarchyOrErr.value;
+
+		const nextAspectsPre = Nodes.hasAspects(nodeOrErr.value)
+			? (nodeOrErr.value.aspects ?? [])
+			: [];
+		const preLocationsOrErr = nextAspectsPre.length > 0
+			? hierarchy.effectiveLocationsForAspects(nextAspectsPre)
+			: right(undefined);
+		if (preLocationsOrErr.isRight() && preLocationsOrErr.value) {
+			const precheckOrErr = await precheckDynamicAnchorReadability(
+				nodeOrErr.value,
+				preLocationsOrErr.value,
+				hierarchy,
+				{ ...this.#filingDeps(ctx, false), previousNodeMetadata: currentMetadata },
+			);
+			if (precheckOrErr.isLeft()) {
+				return left(precheckOrErr.value);
+			}
+		}
+
+		const aspectValidation = await this.nodeAspectRules.validateAndUpdate(nodeOrErr.value);
+		if (aspectValidation.isLeft()) {
+			return left(aspectValidation.value);
+		}
 
 		if (
 			Nodes.isFolder(nodeOrErr.value) &&
@@ -1527,7 +1564,7 @@ export class NodeService {
 				effectiveLocations,
 				hierarchy,
 				false,
-				this.#filingDeps(ctx, false),
+				{ ...this.#filingDeps(ctx, false), previousNodeMetadata: currentMetadata },
 			);
 			if (resolvedOrErr.isLeft()) {
 				return left(resolvedOrErr.value);
@@ -1535,6 +1572,21 @@ export class NodeService {
 
 			filedByAspect = true;
 			filedDestFolder = resolvedOrErr.value.folder!;
+			if (Nodes.isFolder(nodeOrErr.value)) {
+				const cycleOrErr = await wouldCreateFolderCycle(
+					nodeOrErr.value.uuid,
+					filedDestFolder.uuid,
+					(id) => this.nodeLookup.get(id),
+				);
+				if (cycleOrErr.isLeft()) {
+					return left(cycleOrErr.value);
+				}
+				if (cycleOrErr.value) {
+					return left(
+						new BadRequestError("Cannot move a folder into itself or its descendants"),
+					);
+				}
+			}
 			if (resolvedOrErr.value.hasComputedTitle) {
 				filedDesiredTitle = resolvedOrErr.value.desiredTitle!;
 				filedTitleExtension = resolvedOrErr.value.titleExtension;

@@ -10,6 +10,7 @@ import {
 	validateAspectInHierarchy,
 } from "domain/aspects/aspect_hierarchy.ts";
 import { aspectWarnings } from "domain/aspects/aspect_warnings.ts";
+import { parseLocationTemplate } from "domain/aspects/location_template.ts";
 import type { AspectData } from "domain/configuration/aspect_data.ts";
 import { AspectDataSchema } from "domain/configuration/aspect_schema.ts";
 import { BUILTIN_ASPECTS } from "domain/configuration/builtin_aspects.ts";
@@ -102,6 +103,11 @@ export interface AspectsServiceOptions {
 		pageSize: number,
 		pageToken: number,
 	) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly countNodes?: (
+		ctx: AuthenticationContext,
+		filters: NodeFilters,
+		hierarchy?: AspectHierarchySnapshot,
+	) => Promise<Either<AntboxError, number>>;
 	readonly getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
 }
 
@@ -126,6 +132,11 @@ export class AspectsService {
 		pageSize: number,
 		pageToken: number,
 	) => Promise<Either<AntboxError, NodeLike[]>>;
+	readonly #countNodes?: (
+		ctx: AuthenticationContext,
+		filters: NodeFilters,
+		hierarchy?: AspectHierarchySnapshot,
+	) => Promise<Either<AntboxError, number>>;
 	readonly #getNode?: (uuid: string) => Promise<Either<NodeNotFoundError, NodeLike>>;
 
 	constructor(
@@ -134,6 +145,7 @@ export class AspectsService {
 	) {
 		this.#hierarchy = options.hierarchy ?? new AspectHierarchy(configRepo, { cache: false });
 		this.#findNodesPage = options.findNodesPage;
+		this.#countNodes = options.countNodes;
 		this.#getNode = options.getNode;
 	}
 
@@ -155,7 +167,7 @@ export class AspectsService {
 			modifiedTime: now,
 		};
 
-		return this.#validateAndSave(aspectData);
+		return this.#validateAndSave(ctx, aspectData);
 	}
 
 	async getAspect(
@@ -446,6 +458,18 @@ export class AspectsService {
 			}
 
 			entry.warnings.push(...aspectWarnings(candidate, overlayAspects));
+			if (this.#isAdmin(ctx)) {
+				entry.warnings.push(...(await this.#literalAnchorWarnings(candidate)));
+			}
+			const refileWarning = await this.#anchoredRefileWarning(
+				ctx,
+				candidate.uuid,
+				currentHierarchy,
+				overlayHierarchy,
+			);
+			if (refileWarning) {
+				entry.warnings.push(refileWarning);
+			}
 		}
 
 		const results: AspectDraftValidationItem[] = entries.map((e) => ({
@@ -548,11 +572,14 @@ export class AspectsService {
 			modifiedTime: new Date().toISOString(),
 		};
 
-		return this.#validateAndSave(updatedData);
+		return this.#validateAndSave(ctx, updatedData);
 	}
 
 	/** Saves the schema-parsed aspect, so keys the schema does not declare are never stored. */
-	async #validateAndSave(data: AspectData): Promise<Either<AntboxError, AspectUploadResult>> {
+	async #validateAndSave(
+		ctx: AuthenticationContext,
+		data: AspectData,
+	): Promise<Either<AntboxError, AspectUploadResult>> {
 		if (isReservedNonBuiltinAspectUuid(data.uuid)) {
 			return left(
 				new BadRequestError(
@@ -639,7 +666,17 @@ export class AspectsService {
 			savedOrErr.value,
 		];
 
-		const warnings = aspectWarnings(savedOrErr.value, allAspects);
+		const refileWarning = await this.#anchoredRefileWarning(
+			ctx,
+			savedOrErr.value.uuid,
+			currentHierarchy,
+			candidateHierarchy,
+		);
+		const warnings = [
+			...aspectWarnings(savedOrErr.value, allAspects),
+			...(await this.#literalAnchorWarnings(savedOrErr.value)),
+			...(refileWarning ? [refileWarning] : []),
+		];
 		for (const warning of warnings) {
 			Logger.warn(warning);
 		}
@@ -649,6 +686,69 @@ export class AspectsService {
 		}
 
 		return right(savedOrErr.value);
+	}
+
+	async #literalAnchorWarnings(aspect: AspectData): Promise<string[]> {
+		if (!this.#getNode || !aspect.locations?.length) {
+			return [];
+		}
+
+		const warnings: string[] = [];
+		for (const rawTemplate of aspect.locations) {
+			const parsed = parseLocationTemplate(rawTemplate);
+			if (parsed.isLeft() || parsed.value.anchor?.kind !== "literal") continue;
+			const anchorUuid = parsed.value.anchor.uuid;
+			const nodeOrErr = await this.#getNode(anchorUuid);
+			if (nodeOrErr.isLeft()) {
+				warnings.push(
+					`Location '${rawTemplate}': literal anchor folder '${anchorUuid}' does not exist`,
+				);
+			} else if (!Nodes.isFolder(nodeOrErr.value)) {
+				warnings.push(
+					`Location '${rawTemplate}': literal anchor '${anchorUuid}' is not a folder`,
+				);
+			}
+		}
+		return warnings;
+	}
+
+	async #anchoredRefileWarning(
+		ctx: AuthenticationContext,
+		aspectUuid: string,
+		currentHierarchy: AspectHierarchySnapshot,
+		candidateHierarchy: AspectHierarchySnapshot,
+	): Promise<string | undefined> {
+		if (!this.#countNodes) {
+			return undefined;
+		}
+
+		const nextLoc = candidateHierarchy.effectiveLocationsOf(aspectUuid);
+		if (!nextLoc || !hasAnchoredLocation(nextLoc.locations)) {
+			return undefined;
+		}
+
+		const prevLoc = currentHierarchy.has(aspectUuid)
+			? currentHierarchy.effectiveLocationsOf(aspectUuid)
+			: undefined;
+		const unchanged = prevLoc !== undefined &&
+			prevLoc.locationPolicy === nextLoc.locationPolicy &&
+			prevLoc.locations.length === nextLoc.locations.length &&
+			prevLoc.locations.every((loc, i) => loc === nextLoc.locations[i]);
+		if (unchanged) {
+			return undefined;
+		}
+
+		const affectedAspects = candidateHierarchy.selfAndDescendantsOf(aspectUuid);
+		const countOrErr = await this.#countNodes(
+			ctx,
+			[["aspects", "contains-any", affectedAspects]],
+			candidateHierarchy,
+		);
+		if (countOrErr.isLeft() || countOrErr.value === 0) {
+			return undefined;
+		}
+
+		return `Aspect '${aspectUuid}' has ${countOrErr.value} existing node(s) that may need re-filing after adding or changing an anchored location; run POST /v2/aspects/${aspectUuid}/-/refile (first with dryRun: true)`;
 	}
 
 	async #validateExistingNodesForHierarchyChange(
@@ -857,6 +957,16 @@ export class AspectsService {
 		return ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
 			ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID);
 	}
+}
+
+function hasAnchoredLocation(locations: readonly string[]): boolean {
+	for (const rawTemplate of locations) {
+		const parsed = parseLocationTemplate(rawTemplate);
+		if (parsed.isRight() && parsed.value.anchor !== undefined) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function topologicalSortAspects(aspects: readonly AspectData[]): AspectData[] {

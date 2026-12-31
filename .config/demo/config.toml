@@ -4,6 +4,9 @@ rootPasswd = "demo"
 key = "../antbox.key"
 jwks = "../antbox.jwks"
 
+# Optional origins allowed to receive credentialed CORS responses (empty by default):
+# corsAllowedOrigins = ["https://portal.example.com"]
+
 # Optional validation of external JWT claims (overridable per tenant under [tenants.externalTokens]):
 # [externalTokens]
 # issuers = ["lightray"]

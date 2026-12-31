@@ -3,6 +3,7 @@ import {
 	DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
 	McpHttpConfigurationSchema,
 	ServerConfiguration,
+	ServerCorsConfigurationSchema,
 	ServerExternalTokensConfigurationSchema,
 } from "api/http_server_configuration.ts";
 import { fileExistsSync } from "shared/os_helpers.ts";
@@ -62,6 +63,7 @@ logLevel = "info"
 rootPasswd = "${crypto.randomUUID()}"
 key = "antbox.key"
 jwks = "antbox.jwks"
+corsAllowedOrigins = []
 mcpAllowedOrigins = []
 mcpMaxRequestBodyBytes = ${DEFAULT_MCP_MAX_REQUEST_BODY_BYTES}
 
@@ -123,11 +125,23 @@ tokens = 0
 		throw error;
 	}
 
+	const corsValidation = ServerCorsConfigurationSchema.safeParse(state.rawConfig);
+	if (!corsValidation.success) {
+		const details = corsValidation.error.issues.map((issue) => {
+			const field = issue.path.length ? `${issue.path.join(".")}: ` : "";
+			return `${field}${issue.message}`;
+		}).join("; ");
+		const error = new Error(`Invalid configuration at ${state.configPath}: ${details}`);
+		Logger.error(error.message);
+		throw error;
+	}
+
 	const config = {
 		...state.rawConfig,
 		...(externalTokensValidation.data.externalTokens !== undefined
 			? { externalTokens: externalTokensValidation.data.externalTokens }
 			: {}),
+		corsAllowedOrigins: corsValidation.data.corsAllowedOrigins ?? [],
 		mcpAllowedOrigins: mcpValidation.data.mcpAllowedOrigins ?? [],
 		mcpMaxRequestBodyBytes: mcpValidation.data.mcpMaxRequestBodyBytes ??
 			DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,

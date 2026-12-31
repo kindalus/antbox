@@ -5,6 +5,7 @@ import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
 import type { AntboxTenant } from "api/antbox_tenant.ts";
 import { resolveTenantByName } from "api/get_tenant.ts";
 import {
+	CorsAllowedOriginsSchema,
 	type ExternalTokensConfiguration,
 	type ModuleConfiguration,
 	RootPasswordSchema,
@@ -116,6 +117,17 @@ export async function setupTenants(
 		);
 	}
 
+	const corsAllowedOriginsValidation = CorsAllowedOriginsSchema.safeParse(
+		cfg.corsAllowedOrigins ?? [],
+	);
+	if (!corsAllowedOriginsValidation.success) {
+		const details = corsAllowedOriginsValidation.error.issues
+			.map((issue) => issue.message)
+			.join("; ");
+		throw new Error(`Invalid corsAllowedOrigins configuration: ${details}`);
+	}
+	const corsAllowedOrigins = corsAllowedOriginsValidation.data;
+
 	const tenants: AntboxTenant[] = [];
 	const providers = new Set<unknown>();
 	const loadProvider = async <T>(configuration?: ModuleConfiguration): Promise<T | undefined> => {
@@ -132,6 +144,7 @@ export async function setupTenants(
 					adminTenantName,
 					resolveTenantName,
 					mcpResourceAudiences,
+					corsAllowedOrigins,
 					loadProvider,
 				),
 			);
@@ -171,6 +184,7 @@ async function setupTenant(
 	adminTenantName: string | null | undefined,
 	resolveTenantName: (claim: string) => string | undefined,
 	mcpResourceAudiences: readonly string[],
+	corsAllowedOrigins: readonly string[],
 	loadProvider: typeof providerFrom,
 ): Promise<AntboxTenant> {
 	validateTenantLimits(cfg);
@@ -433,6 +447,7 @@ async function setupTenant(
 		rootPasswd: passwd,
 		symmetricKey,
 		limits: cfg.limits,
+		corsAllowedOrigins,
 
 		// Configuration Repository
 		configurationRepository: configRepo,

@@ -47,30 +47,15 @@ function getDestinationPath(req: Request, tenant: AntboxTenant): Either<BadReque
 }
 
 export function optionsHandler(tenants: AntboxTenant[]): HttpHandler {
-	return webdavMiddlewareChain(tenants, (req: Request) => {
-		const origin = req.headers.get("origin");
-
+	return webdavMiddlewareChain(tenants, (_req: Request) => {
 		const headers: Record<string, string> = {
 			// WebDAV Headers
 			"MS-Author-Via": "DAV",
 			Allow: "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE, LOCK, UNLOCK",
 			DAV: "1, 2",
-
-			// CORS Headers
-			"Access-Control-Allow-Methods":
-				"OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE, LOCK, UNLOCK",
-			"Access-Control-Allow-Headers":
-				"Authorization, Content-Type, Depth, Destination, If, If-Modified-Since, If-None-Match, If-Match, Lock-Token, Overwrite, Timeout, User-Agent, X-File-Name, X-Requested-With",
-			"Access-Control-Max-Age": "86400",
-			"Access-Control-Allow-Credentials": "true",
 		};
 
-		if (origin) {
-			// Cross-origin request - use specific origin and allow credentials
-			headers["Access-Control-Allow-Origin"] = origin;
-		}
-
-		Logger.info(headers);
+		Logger.debug(headers);
 
 		return Promise.resolve(
 			new Response(null, {

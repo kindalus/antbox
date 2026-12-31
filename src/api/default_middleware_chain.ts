@@ -1,7 +1,7 @@
 import { type AntboxTenant } from "./antbox_tenant.ts";
 import { authenticationMiddleware } from "./authentication_middleware.ts";
 import { type HttpHandler } from "./handler.ts";
-import { chain, corsMiddleware, logMiddleware } from "./middleware.ts";
+import { chain, createCorsMiddleware, logMiddleware } from "./middleware.ts";
 
 /**
  * Builds the default middleware chain for HTTP API handlers.
@@ -19,8 +19,10 @@ export function defaultMiddlewareChain(
 ): HttpHandler {
 	return chain(
 		h,
+		createCorsMiddleware(() =>
+			tenants.find((tenant) => tenant.corsAllowedOrigins !== undefined)?.corsAllowedOrigins
+		),
 		authenticationMiddleware(tenants),
-		corsMiddleware,
 		logMiddleware,
 	);
 }

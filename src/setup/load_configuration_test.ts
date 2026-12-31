@@ -214,10 +214,50 @@ describe("loadConfiguration", () => {
 	it("defaults the MCP HTTP security settings", async () => {
 		await withConfigDir({ tenants: [tenant("default")] }, async (dir) => {
 			const config = await loadConfiguration(dir);
+			expect(config.corsAllowedOrigins).toEqual([]);
 			expect(config.mcpAllowedOrigins).toEqual([]);
 			expect(config.mcpMaxRequestBodyBytes).toBe(DEFAULT_MCP_MAX_REQUEST_BODY_BYTES);
 			expect(DEFAULT_MCP_MAX_REQUEST_BODY_BYTES).toBe(1048576);
 		});
+	});
+
+	it("canonicalizes valid corsAllowedOrigins and rejects invalid origins", async () => {
+		await withConfigDir({
+			corsAllowedOrigins: [
+				"HTTPS://Portal.Example.COM:443",
+				"http://LOCALHOST:80",
+				"https://app.example.com:8443",
+			],
+			tenants: [tenant("default")],
+		}, async (dir) => {
+			const config = await loadConfiguration(dir);
+			expect(config.corsAllowedOrigins).toEqual([
+				"https://portal.example.com",
+				"http://localhost",
+				"https://app.example.com:8443",
+			]);
+		});
+
+		for (
+			const badOrigin of [
+				"",
+				"null",
+				"*",
+				"https://portal.example.com/",
+				"https://portal.example.com/path",
+				"https://portal.example.com?a=1",
+				"https://portal.example.com#frag",
+				"https://user@portal.example.com",
+				"ftp://portal.example.com",
+			]
+		) {
+			await withConfigDir(
+				{ corsAllowedOrigins: [badOrigin], tenants: [tenant("default")] },
+				async (dir) => {
+					await expect(loadConfiguration(dir)).rejects.toThrow("corsAllowedOrigins");
+				},
+			);
+		}
 	});
 
 	it("honors explicit MCP HTTP security settings", async () => {

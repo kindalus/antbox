@@ -20,6 +20,7 @@ import {
 	lockHandler,
 	mkcolHandler,
 	moveHandler,
+	optionsHandler,
 	putHandler,
 } from "./webdav_handlers.ts";
 import { webdavPathCache } from "./webdav_path_cache.ts";
@@ -262,5 +263,130 @@ describe("WebDAV handlers", () => {
 		const result = await mkcolHandler([tenant])(request("MKCOL", "/Folder/%invalid"));
 		expect(result.status).toBe(400);
 		expect(repository.count).toBe(count);
+	});
+
+	it("enforces corsAllowedOrigins on WebDAV preflight and real requests in 200 and 401", async () => {
+		const varyTokens = (res: Response) =>
+			(res.headers.get("Vary") ?? "")
+				.split(",")
+				.map((part) => part.trim().toLowerCase())
+				.filter(Boolean);
+
+		// Default (empty corsAllowedOrigins): never reflects Origin or Allow-Credentials
+		const { tenant: defaultTenant, request: defaultAuthReq } = await setup();
+		for (
+			const [handler, req, expectedStatus] of [
+				[
+					optionsHandler([defaultTenant]),
+					defaultAuthReq("OPTIONS", "/", { Origin: "https://vsco.lightray.cloud" }),
+					200,
+				],
+				[
+					optionsHandler([defaultTenant]),
+					new Request("http://localhost/webdav/first/", {
+						method: "OPTIONS",
+						headers: { Origin: "https://vsco.lightray.cloud" },
+					}),
+					401,
+				],
+				[
+					getHandler([defaultTenant]),
+					defaultAuthReq("GET", "/Folder/original.txt", {
+						Origin: "https://vsco.lightray.cloud",
+					}),
+					200,
+				],
+				[
+					getHandler([defaultTenant]),
+					new Request("http://localhost/webdav/first/Folder/original.txt", {
+						method: "GET",
+						headers: { Origin: "https://vsco.lightray.cloud" },
+					}),
+					401,
+				],
+			] as const
+		) {
+			const res = await handler(req);
+			expect(res.status).toBe(expectedStatus);
+			expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+			expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+		}
+
+		// Configured allowlist
+		const { tenant, request: authReq } = await setup();
+		tenant.corsAllowedOrigins = ["https://vsco.lightray.cloud"];
+
+		const makeCases = (originHeader?: string) => {
+			const originHeaders: Record<string, string> = originHeader ? { Origin: originHeader } : {};
+			return [
+				[
+					optionsHandler([tenant]),
+					authReq("OPTIONS", "/", originHeaders),
+					200,
+				],
+				[
+					optionsHandler([tenant]),
+					new Request("http://localhost/webdav/first/", {
+						method: "OPTIONS",
+						headers: originHeaders,
+					}),
+					401,
+				],
+				[
+					getHandler([tenant]),
+					authReq("GET", "/Folder/original.txt", originHeaders),
+					200,
+				],
+				[
+					getHandler([tenant]),
+					new Request("http://localhost/webdav/first/Folder/original.txt", {
+						method: "GET",
+						headers: originHeaders,
+					}),
+					401,
+				],
+			] as const;
+		};
+
+		for (
+			const allowedOrigin of [
+				"https://vsco.lightray.cloud",
+				"HTTPS://VSCO.LIGHTRAY.CLOUD:443",
+			]
+		) {
+			for (const [handler, req, expectedStatus] of makeCases(allowedOrigin)) {
+				const res = await handler(req);
+				expect(res.status).toBe(expectedStatus);
+				expect(res.headers.get("Access-Control-Allow-Origin")).toBe(allowedOrigin);
+				expect(res.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+				expect(varyTokens(res)).toContain("origin");
+			}
+		}
+
+		for (
+			const rejectedOrigin of [
+				"null",
+				"https://vsco.lightray.cloud.evil.com",
+				"https://evil-vsco.lightray.cloud",
+				"https://other.example",
+			]
+		) {
+			for (const [handler, req, expectedStatus] of makeCases(rejectedOrigin)) {
+				const res = await handler(req);
+				expect(res.status).toBe(expectedStatus);
+				expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+				expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+				expect(varyTokens(res)).toContain("origin");
+			}
+		}
+
+		// Absent Origin -> wildcard without credentials, still Vary: Origin when allowlist is set
+		for (const [handler, req, expectedStatus] of makeCases(undefined)) {
+			const res = await handler(req);
+			expect(res.status).toBe(expectedStatus);
+			expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+			expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+			expect(varyTokens(res)).toContain("origin");
+		}
 	});
 });

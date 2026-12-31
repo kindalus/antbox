@@ -1,4 +1,5 @@
 import { Logger } from "shared/logger.ts";
+import { applyRestCorsHeaders, buildAllowedOriginSet } from "./cors.ts";
 import { type HttpHandler } from "./handler.ts";
 
 export type HttpMiddleware = (next: HttpHandler) => HttpHandler;
@@ -13,57 +14,44 @@ export function chain(
 	);
 }
 
-export const corsMiddleware: HttpMiddleware = (next: HttpHandler) => async (req: Request) => {
-	const origin = req.headers.get("origin");
+export type CorsAllowedOriginsSource =
+	| readonly string[]
+	| (() => readonly string[] | undefined);
 
-	// Handle preflight requests
-	if (req.method === "OPTIONS") {
-		const response = new Response(null, { status: 204 });
+export function createCorsMiddleware(
+	allowedOrigins?: CorsAllowedOriginsSource,
+): HttpMiddleware {
+	const staticAllowed = Array.isArray(allowedOrigins)
+		? buildAllowedOriginSet(allowedOrigins)
+		: undefined;
 
-		if (origin) {
-			response.headers.set("Access-Control-Allow-Origin", origin);
-			response.headers.set("Access-Control-Allow-Credentials", "true");
-		} else {
-			response.headers.set("Access-Control-Allow-Origin", "*");
+	const resolveAllowed = (): ReadonlySet<string> => {
+		if (staticAllowed) return staticAllowed;
+		if (typeof allowedOrigins === "function") {
+			return buildAllowedOriginSet(allowedOrigins());
+		}
+		return buildAllowedOriginSet();
+	};
+
+	return (next: HttpHandler) => async (req: Request) => {
+		const origin = req.headers.get("origin");
+		const allowed = resolveAllowed();
+
+		// Handle preflight requests
+		if (req.method === "OPTIONS") {
+			const response = new Response(null, { status: 204 });
+			applyRestCorsHeaders(response.headers, origin, allowed, true);
+			return response;
 		}
 
-		response.headers.set(
-			"Access-Control-Allow-Methods",
-			"GET, POST, PUT, PATCH, DELETE, OPTIONS",
-		);
-		response.headers.set(
-			"Access-Control-Allow-Headers",
-			"Content-Type, Authorization, X-Tenant",
-		);
-		response.headers.set("Access-Control-Max-Age", "86400");
-
+		// Process actual request
+		const response = await next(req);
+		applyRestCorsHeaders(response.headers, origin, allowed, false);
 		return response;
-	}
+	};
+}
 
-	// Process actual request
-	const response = await next(req);
-
-	// Set CORS headers based on whether origin is present
-	if (origin) {
-		// Cross-origin request - use specific origin and allow credentials
-		response.headers.set("Access-Control-Allow-Origin", origin);
-		response.headers.set("Access-Control-Allow-Credentials", "true");
-	} else {
-		// Same-origin or no origin - use wildcard (no credentials)
-		response.headers.set("Access-Control-Allow-Origin", "*");
-	}
-
-	response.headers.set(
-		"Access-Control-Allow-Methods",
-		"GET, POST, PUT, PATCH, DELETE, OPTIONS",
-	);
-	response.headers.set(
-		"Access-Control-Allow-Headers",
-		"Content-Type, Authorization, X-Tenant",
-	);
-
-	return response;
-};
+export const corsMiddleware: HttpMiddleware = createCorsMiddleware();
 
 export const logMiddleware: HttpMiddleware = (next: HttpHandler) => async (req: Request) => {
 	try {

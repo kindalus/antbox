@@ -2,6 +2,7 @@ import { z } from "zod";
 import { type ModelSelection, ModelSelectionSchema } from "domain/ai/model_selection.ts";
 import type { TenantLimits } from "domain/metrics/tenant_limits.ts";
 import { canonicalizeResourceUrl, tryCanonicalizeResourceUrl } from "shared/resource_url.ts";
+import { tryCanonicalizeOrigin } from "./cors.ts";
 
 export { canonicalizeResourceUrl, tryCanonicalizeResourceUrl };
 
@@ -52,6 +53,17 @@ export const McpMaxRequestBodyBytesSchema = z.number().int().positive();
 export const McpHttpConfigurationSchema = z.object({
 	mcpAllowedOrigins: McpAllowedOriginsSchema.optional(),
 	mcpMaxRequestBodyBytes: McpMaxRequestBodyBytesSchema.optional(),
+});
+
+const CorsOriginSchema = z.string().trim().min(1).refine(
+	(raw) => tryCanonicalizeOrigin(raw) !== undefined,
+	"must be a valid http(s) origin (scheme://host[:port]) without path, query, fragment, or userinfo",
+).transform((raw) => tryCanonicalizeOrigin(raw)!);
+
+export const CorsAllowedOriginsSchema = z.array(CorsOriginSchema);
+
+export const ServerCorsConfigurationSchema = z.object({
+	corsAllowedOrigins: CorsAllowedOriginsSchema.optional(),
 });
 
 export const ExternalTokensConfigurationSchema = z.object({
@@ -261,6 +273,8 @@ export interface ServerConfiguration {
 	mcpAllowedOrigins?: string[];
 	/** Maximum accepted MCP request body size in bytes. Defaults to 1048576. */
 	mcpMaxRequestBodyBytes?: number;
+	/** Canonical http(s) origins allowed to receive credentialed CORS responses. Defaults to empty. */
+	corsAllowedOrigins?: string[];
 	/** Derived at load time; not read from config.toml. Null means no administrative tenant. */
 	adminTenantName?: string | null;
 }

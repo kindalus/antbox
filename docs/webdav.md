@@ -129,3 +129,6 @@ API key mode (`key`) is usually better for persistent desktop mounts.
 - Lock timeouts and conditional `If` headers are not fully implemented. Locks follow Antbox's
   owner/group authorization model, and an advertised timeout does not expire a lock automatically.
 - `OPTIONS /webdav/*` is explicitly supported for capability negotiation.
+- Cross-origin responses share the server's `corsAllowedOrigins` allowlist: only configured origins
+  receive `Access-Control-Allow-Credentials: true`; other origins receive
+  `Access-Control-Allow-Origin: *` without credentials.

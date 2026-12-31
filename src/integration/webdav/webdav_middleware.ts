@@ -1,5 +1,6 @@
 import { type AntboxTenant } from "api/antbox_tenant.ts";
 import { authenticationMiddleware } from "api/authentication_middleware.ts";
+import { applyWebdavCorsHeaders, buildAllowedOriginSet } from "api/cors.ts";
 import { getAuthenticationContext } from "api/get_authentication_context.ts";
 import { type HttpHandler, sendBadRequest } from "api/handler.ts";
 import { chain, HttpMiddleware, logMiddleware } from "api/middleware.ts";
@@ -20,6 +21,7 @@ export function webdavMiddlewareChain(tenants: AntboxTenant[], h: HttpHandler): 
 	return chain(
 		h,
 		logMiddleware,
+		webdavCorsMiddleware(tenants),
 		selectTenantMiddleware(tenants),
 		authCheckMiddleware,
 		authenticationMiddleware(tenants),
@@ -28,6 +30,21 @@ export function webdavMiddlewareChain(tenants: AntboxTenant[], h: HttpHandler): 
 				? Promise.resolve(unauthorized())
 				: next(req),
 	);
+}
+
+function webdavCorsMiddleware(tenants: AntboxTenant[]): HttpMiddleware {
+	return (next: HttpHandler) => async (req: Request) => {
+		const response = await next(req);
+		const configuredOrigins = tenants.find((tenant) => tenant.corsAllowedOrigins !== undefined)
+			?.corsAllowedOrigins;
+		applyWebdavCorsHeaders(
+			response.headers,
+			req.headers.get("origin"),
+			buildAllowedOriginSet(configuredOrigins),
+			req.method === "OPTIONS",
+		);
+		return response;
+	};
 }
 
 function selectTenantMiddleware(tenants: AntboxTenant[]): HttpMiddleware {

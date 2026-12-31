@@ -26,6 +26,7 @@ export interface AntboxTenant {
 	rootPasswd: string;
 	symmetricKey: string;
 	limits: TenantLimits;
+	corsAllowedOrigins?: readonly string[];
 
 	// Configuration Repository
 	configurationRepository: ConfigurationRepository;

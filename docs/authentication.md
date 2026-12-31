@@ -184,6 +184,29 @@ requireTenantClaim = false
 
 ## CORS and Credentials
 
+Credentialed cross-origin responses (`Access-Control-Allow-Origin: <origin>` with
+`Access-Control-Allow-Credentials: true`) are disabled by default and granted only to origins
+explicitly listed in `corsAllowedOrigins` in `config.toml`:
+
+```toml
+corsAllowedOrigins = ["https://portal.example.com"]
+```
+
+- Each entry must be an `http(s)` origin (`scheme://host[:port]`) with no path, query, fragment, or
+  userinfo. Origins are compared in canonical form (lowercase scheme/host, default ports `:80` and
+  `:443` stripped).
+- **Origin in `corsAllowedOrigins`**: responds with `Access-Control-Allow-Origin: <origin>`,
+  `Access-Control-Allow-Credentials: true`, and `Vary: Origin`.
+- **Origin outside `corsAllowedOrigins` (including `null` or lookalike subdomains), or no `Origin`
+  header**: responds with `Access-Control-Allow-Origin: *` and **without**
+  `Access-Control-Allow-Credentials` (browser clients authenticating via `Authorization` headers
+  continue to work; cookies are not accepted). Whenever `corsAllowedOrigins` is non-empty,
+  `Vary: Origin` is included so caches do not mix origin-dependent responses.
+- Both the REST API (`/v2/*`) and WebDAV (`/webdav/*`) share this `corsAllowedOrigins` policy across
+  preflight and actual responses (including `401` responses).
+- `/mcp` uses its own `mcpAllowedOrigins` check and does not use `corsAllowedOrigins`;
+  `/.well-known/oauth-protected-resource*` keeps `Access-Control-Allow-Origin: *`.
+
 Cross-origin clients authenticate with an explicit `Authorization` header. Browser requests marked
 `Sec-Fetch-Site: same-site` or `cross-site` cannot use cookies. `same-origin` requests work behind
 TLS termination proxies; proxies must preserve this browser header. When it is absent, cookies

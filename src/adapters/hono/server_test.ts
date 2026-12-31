@@ -418,4 +418,127 @@ describe("hono server", () => {
 			abortController.abort();
 		}
 	});
+
+	it("enforces corsAllowedOrigins on REST preflight, 200, and 401 responses without touching /mcp or .well-known", async () => {
+		const varyTokens = (res: Response) =>
+			(res.headers.get("Vary") ?? "")
+				.split(",")
+				.map((part) => part.trim().toLowerCase())
+				.filter(Boolean);
+
+		// Default (empty corsAllowedOrigins): never emits Allow-Credentials: true
+		const defaultFetch = createFetch([fakeTenant()], async () => {});
+		for (
+			const req of [
+				new Request("http://localhost/v2/nodes", {
+					method: "OPTIONS",
+					headers: { Origin: "https://vsco.lightray.cloud" },
+				}),
+				new Request("http://localhost/v2/nodes", {
+					method: "GET",
+					headers: { Origin: "https://vsco.lightray.cloud" },
+				}),
+				new Request("http://localhost/v2/login/me", {
+					method: "GET",
+					headers: { Origin: "https://vsco.lightray.cloud" },
+				}),
+			]
+		) {
+			const res = await defaultFetch(req);
+			expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+			expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+		}
+
+		// Configured allowlist
+		const configuredTenant = {
+			...fakeTenant(),
+			corsAllowedOrigins: ["https://vsco.lightray.cloud"],
+		} as unknown as AntboxTenant;
+		const configuredFetch = createFetch([configuredTenant], async () => {});
+
+		for (
+			const allowedOrigin of [
+				"https://vsco.lightray.cloud",
+				"HTTPS://VSCO.LIGHTRAY.CLOUD:443",
+			]
+		) {
+			const preflight = await configuredFetch(
+				new Request("http://localhost/v2/nodes", {
+					method: "OPTIONS",
+					headers: { Origin: allowedOrigin },
+				}),
+			);
+			expect(preflight.status).toBe(200);
+			expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe(allowedOrigin);
+			expect(preflight.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+			expect(varyTokens(preflight)).toContain("origin");
+
+			const ok = await configuredFetch(
+				new Request("http://localhost/v2/nodes", {
+					method: "GET",
+					headers: { Origin: allowedOrigin },
+				}),
+			);
+			expect(ok.status).toBe(200);
+			expect(ok.headers.get("Access-Control-Allow-Origin")).toBe(allowedOrigin);
+			expect(ok.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+			expect(varyTokens(ok)).toContain("origin");
+
+			const unauth = await configuredFetch(
+				new Request("http://localhost/v2/login/me", {
+					method: "GET",
+					headers: { Origin: allowedOrigin },
+				}),
+			);
+			expect(unauth.status).toBe(401);
+			expect(unauth.headers.get("Access-Control-Allow-Origin")).toBe(allowedOrigin);
+			expect(unauth.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+			expect(varyTokens(unauth)).toContain("origin");
+		}
+
+		for (
+			const disallowedOrigin of [
+				"null",
+				"https://vsco.lightray.cloud.evil.com",
+				"https://evil-vsco.lightray.cloud",
+				"https://other.example",
+			]
+		) {
+			for (
+				const [path, method, expectedStatus] of [
+					["/v2/nodes", "OPTIONS", 200],
+					["/v2/nodes", "GET", 200],
+					["/v2/login/me", "GET", 401],
+				] as const
+			) {
+				const res = await configuredFetch(
+					new Request(`http://localhost${path}`, {
+						method,
+						headers: { Origin: disallowedOrigin },
+					}),
+				);
+				expect(res.status).toBe(expectedStatus);
+				expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+				expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+				expect(varyTokens(res)).toContain("origin");
+			}
+		}
+
+		// No Origin header -> wildcard without credentials, still Vary: Origin when allowlist is set
+		const noOrigin = await configuredFetch(new Request("http://localhost/v2/nodes"));
+		expect(noOrigin.status).toBe(200);
+		expect(noOrigin.headers.get("Access-Control-Allow-Origin")).toBe("*");
+		expect(noOrigin.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+		expect(varyTokens(noOrigin)).toContain("origin");
+
+		// /mcp OPTIONS remains untouched (no REST CORS headers)
+		const mcpOptions = await configuredFetch(
+			new Request("http://localhost/mcp", {
+				method: "OPTIONS",
+				headers: { Origin: "https://vsco.lightray.cloud" },
+			}),
+		);
+		expect(mcpOptions.headers.get("Access-Control-Allow-Origin")).toBeNull();
+		expect(mcpOptions.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+	});
 });

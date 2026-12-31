@@ -27,6 +27,7 @@ import adminRouter from "adapters/hono/admin_v2_router.ts";
 import metricsRouter from "adapters/hono/metrics_router.ts";
 
 import type { AntboxTenant } from "api/antbox_tenant.ts";
+import { applyRestCorsHeaders, buildAllowedOriginSet } from "api/cors.ts";
 import type { McpHttpOptions } from "api/http_server_configuration.ts";
 import { Hono } from "hono";
 import type { HttpServerOpts, startHttpServer } from "api/http_server.ts";
@@ -100,17 +101,28 @@ function allowedMethods(app: Hono, path: string): string[] {
  * 404 for unknown paths; for known paths, 405 (or 200 for OPTIONS) with an Allow header, and
  * 501 when the method is not one the server knows at all.
  */
-function notFound(app: Hono, request: Request): Response {
-	const allowed = allowedMethods(app, matchPath(request));
+function notFound(app: Hono, request: Request, tenants: AntboxTenant[]): Response {
+	const path = matchPath(request);
+	const allowed = allowedMethods(app, path);
 	if (allowed.length === 0) {
 		return new Response(null, { status: 404 });
 	}
 
-	const headers = { Allow: allowed.join(", ") };
+	const headers = new Headers({ Allow: allowed.join(", ") });
 	if (!IMPLEMENTED_METHODS.has(request.method)) {
 		return new Response(null, { status: 501, headers });
 	}
 	if (request.method === "OPTIONS") {
+		if (path === "/v2" || path.startsWith("/v2/")) {
+			const configuredOrigins = tenants.find((tenant) => tenant.corsAllowedOrigins !== undefined)
+				?.corsAllowedOrigins;
+			applyRestCorsHeaders(
+				headers,
+				request.headers.get("origin"),
+				buildAllowedOriginSet(configuredOrigins),
+				true,
+			);
+		}
 		return new Response(null, { status: 200, headers });
 	}
 	return new Response(null, { status: 405, headers });
@@ -166,7 +178,7 @@ function createApp(
 	app.route("/", mcpRouter(tenants, mcpOptions));
 	app.route("/", webdavRouter(tenants));
 
-	app.notFound((ctx) => notFound(app, ctx.req.raw));
+	app.notFound((ctx) => notFound(app, ctx.req.raw, tenants));
 
 	return app;
 }

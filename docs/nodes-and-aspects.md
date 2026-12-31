@@ -172,6 +172,8 @@ applied to nodes. They have no node mimetype and are not returned by node search
 | `POST /v2/aspects/-/upload`       | admin  | Create or replace an aspect from a JSON file      |
 | `DELETE /v2/aspects/{uuid}`       | admin  | Delete an aspect                                  |
 | `GET /v2/aspects/{uuid}/-/export` | all    | Download the aspect as `<uuid>.json`              |
+| `GET /v2/aspects/-/export`        | all    | Export stored aspects as OWL or SHACL (Turtle)    |
+| `POST /v2/aspects/-/export`       | all    | Validate and export draft aspects as OWL or SHACL |
 | `POST /v2/aspects/{uuid}/-/refile`| admin  | Re-file (or dry-run) all nodes with this aspect   |
 
 There is no update endpoint. Upload the full aspect again with the same `uuid` to change it: the
@@ -620,3 +622,35 @@ or update; `[]` or omitted disables it).
   `propertiesExtraction` summary explaining why.
 - **Cost:** each newly indexed document in a configured folder consumes one AI model call against
   the tenant's token limit.
+
+### Export (OWL and SHACL)
+
+Any authenticated user can export the tenant's stored aspects — or a draft set of aspects — in
+Turtle (`text/turtle; charset=utf-8`):
+
+- `GET /v2/aspects/-/export?format=owl|shacl[&baseIri=<iri>]` exports all stored aspects.
+- `POST /v2/aspects/-/export` with `{ "format": "owl" | "shacl", "aspects": [ ... ], "baseIri"?: "<iri>" }`
+  validates the draft against the current hierarchy overlaid with the draft (returning `400` on
+  validation errors) and exports the draft aspects.
+
+By default, class IRIs use `urn:antbox:aspect:<uuid>`, property IRIs use
+`urn:antbox:property:<definingAspect>/<propertyName>`, and SHACL shapes use
+`urn:antbox:shape:<uuid>`. Supplying `baseIri` replaces those prefixes with `<baseIri>aspect/`,
+`<baseIri>property/`, and `<baseIri>shape/`.
+
+- **OWL (`format=owl`):** emits lightweight RDFS + OWL (`owl:Class`, `rdfs:label`,
+  `skos:prefLabel`, `rdfs:comment`, `skos:scopeNote`, `skos:altLabel`, `rdfs:subClassOf`,
+  `owl:DatatypeProperty`, `owl:ObjectProperty`, `rdfs:domain`, `rdfs:range`, and `owl:unionOf` for
+  multi-target `uuid` properties).
+- **SHACL (`format=shacl`):** emits one `sh:NodeShape` per aspect with `sh:targetClass` and one
+  `sh:property` per **effective** property (including inherited properties and accumulated
+  refinements), mapping `required`, scalar cardinality (`sh:maxCount 1`), `minItems`/`maxItems`,
+  `sh:datatype` / `sh:class` (or `sh:or` for multiple targets), `validationList` (`sh:in`),
+  `validationRegex` (`sh:pattern`, or `sh:and` for stacked regex refinements), `sh:name`, and
+  `sh:description`.
+- **Datatype mapping:** `string → xsd:string`, `number → xsd:decimal`, `boolean → xsd:boolean`,
+  `date → xsd:dateTime` (matching Antbox's date/date-time validation), `object → rdfs:Literal`,
+  and `array` uses the mapping of its `arrayType`.
+- **Not exported:** Antbox-specific operational fields are intentionally omitted from OWL and SHACL
+  exports: `filters`, `validationFilters`, `locations`, `locationPolicy`, `onDelete`, `readonly`,
+  `searchable`, `defaultValue`, and `contentType`.

@@ -1,5 +1,11 @@
 import { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import {
+	type AspectExportFormat,
+	exportAspectsAsOwl,
+	exportAspectsAsShacl,
+	validateBaseIri,
+} from "domain/aspects/aspect_export.ts";
+import {
 	AspectHierarchySnapshot,
 	validateAspectInHierarchy,
 } from "domain/aspects/aspect_hierarchy.ts";
@@ -270,7 +276,14 @@ export class AspectsService {
 	async #prepareDraftValidation(
 		rawDrafts: readonly unknown[],
 	): Promise<
-		Either<AntboxError, { result: AspectDraftValidationResult; validDrafts: AspectData[] }>
+		Either<
+			AntboxError,
+			{
+				result: AspectDraftValidationResult;
+				validDrafts: AspectData[];
+				overlayHierarchy: AspectHierarchySnapshot;
+			}
+		>
 	> {
 		const existingListOrErr = await this.configRepo.list("aspects");
 		if (existingListOrErr.isLeft()) {
@@ -419,7 +432,67 @@ export class AspectsService {
 		return right({
 			result: { valid, results },
 			validDrafts,
+			overlayHierarchy,
 		});
+	}
+
+	/**
+	 * Exports either the stored aspects (when `options.drafts` is omitted) or a validated draft set
+	 * as OWL or SHACL in Turtle syntax. Available to any authenticated (non-anonymous) user.
+	 */
+	async exportOntology(
+		ctx: AuthenticationContext,
+		format: AspectExportFormat,
+		options: { readonly baseIri?: string; readonly drafts?: readonly unknown[] } = {},
+	): Promise<Either<AntboxError, string>> {
+		if (this.#isAnonymous(ctx)) {
+			return left(new ForbiddenError("Anonymous users cannot export aspects"));
+		}
+
+		if (options.baseIri !== undefined) {
+			const iriError = validateBaseIri(options.baseIri);
+			if (iriError) {
+				return left(new BadRequestError(iriError));
+			}
+		}
+
+		let hierarchy: AspectHierarchySnapshot;
+		let onlyUuids: string[] | undefined;
+
+		if (options.drafts !== undefined) {
+			const preparedOrErr = await this.#prepareDraftValidation(options.drafts);
+			if (preparedOrErr.isLeft()) {
+				return left(preparedOrErr.value);
+			}
+			const { result, validDrafts, overlayHierarchy } = preparedOrErr.value;
+			if (!result.valid) {
+				const errors = result.results.flatMap((item) =>
+					item.errors.map((msg) =>
+						new BadRequestError(item.uuid ? `${item.uuid}: ${msg}` : msg)
+					)
+				);
+				return left(ValidationError.from(...errors));
+			}
+			hierarchy = overlayHierarchy;
+			onlyUuids = validDrafts.map((a) => a.uuid);
+		} else {
+			const hierarchyOrErr = await this.#hierarchy.get();
+			if (hierarchyOrErr.isLeft()) {
+				return left(hierarchyOrErr.value);
+			}
+			hierarchy = hierarchyOrErr.value;
+		}
+
+		const exportOptions = {
+			...(options.baseIri !== undefined ? { baseIri: options.baseIri } : {}),
+			...(onlyUuids !== undefined ? { onlyUuids } : {}),
+		};
+
+		return right(
+			format === "owl"
+				? exportAspectsAsOwl(hierarchy, exportOptions)
+				: exportAspectsAsShacl(hierarchy, exportOptions),
+		);
 	}
 
 	async updateAspect(

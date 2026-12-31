@@ -1,0 +1,97 @@
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<urn:antbox:aspect:client> a owl:Class ;
+	rdfs:label "Cliente" , "Client"@en ;
+	skos:prefLabel "Cliente" ;
+	rdfs:comment "Customer entity." .
+
+<urn:antbox:property:client/name> a owl:DatatypeProperty ;
+	rdfs:label "Nome" ;
+	rdfs:domain <urn:antbox:aspect:client> ;
+	rdfs:range xsd:string .
+
+<urn:antbox:aspect:document> a owl:Class ;
+	rdfs:label "Documento" , "Document"@en , "Documento"@pt ;
+	skos:prefLabel "Documento" ;
+	rdfs:comment "Base document." .
+
+<urn:antbox:property:document/date> a owl:DatatypeProperty ;
+	rdfs:label "Data" ;
+	rdfs:domain <urn:antbox:aspect:document> ;
+	rdfs:range xsd:dateTime .
+
+<urn:antbox:property:document/status> a owl:DatatypeProperty ;
+	rdfs:label "Estado" ;
+	rdfs:domain <urn:antbox:aspect:document> ;
+	rdfs:range xsd:string .
+
+<urn:antbox:property:document/code> a owl:DatatypeProperty ;
+	rdfs:label "Código" ;
+	rdfs:domain <urn:antbox:aspect:document> ;
+	rdfs:range xsd:string .
+
+<urn:antbox:property:document/tags> a owl:DatatypeProperty ;
+	rdfs:label "Etiquetas" ;
+	rdfs:domain <urn:antbox:aspect:document> ;
+	rdfs:range xsd:string .
+
+<urn:antbox:property:document/related> a owl:ObjectProperty ;
+	rdfs:label "Relacionado" ;
+	rdfs:domain <urn:antbox:aspect:document> .
+
+<urn:antbox:property:document/metadata> a owl:DatatypeProperty ;
+	rdfs:label "Metadados" ;
+	rdfs:domain <urn:antbox:aspect:document> ;
+	rdfs:range rdfs:Literal .
+
+<urn:antbox:aspect:invoice> a owl:Class ;
+	rdfs:label "Factura" , "Invoice"@en ;
+	skos:prefLabel "Factura" ;
+	rdfs:comment "Documento fiscal emitido a um cliente." ;
+	skos:scopeNote "Exclui proformas." ;
+	skos:altLabel "fatura" , "factura comercial" ;
+	rdfs:subClassOf <urn:antbox:aspect:document> , <urn:antbox:aspect:taxable> .
+
+<urn:antbox:property:invoice/amount> a owl:DatatypeProperty ;
+	rdfs:label "Valor" ;
+	rdfs:comment "Total amount." ;
+	rdfs:domain <urn:antbox:aspect:invoice> ;
+	rdfs:range xsd:decimal .
+
+<urn:antbox:property:invoice/paid> a owl:DatatypeProperty ;
+	rdfs:label "Pago" ;
+	rdfs:domain <urn:antbox:aspect:invoice> ;
+	rdfs:range xsd:boolean .
+
+<urn:antbox:property:invoice/customer> a owl:ObjectProperty ;
+	rdfs:label "Cliente" ;
+	rdfs:domain <urn:antbox:aspect:invoice> ;
+	rdfs:range <urn:antbox:aspect:client> .
+
+<urn:antbox:property:invoice/counterparties> a owl:ObjectProperty ;
+	rdfs:label "Contrapartes" ;
+	rdfs:domain <urn:antbox:aspect:invoice> ;
+	rdfs:range [ a owl:Class ; owl:unionOf ( <urn:antbox:aspect:client> <urn:antbox:aspect:supplier> ) ] .
+
+<urn:antbox:aspect:supplier> a owl:Class ;
+	rdfs:label "Fornecedor" ;
+	skos:prefLabel "Fornecedor" ;
+	rdfs:comment "Supplier entity." .
+
+<urn:antbox:property:supplier/tax-id> a owl:DatatypeProperty ;
+	rdfs:label "NIF" ;
+	rdfs:domain <urn:antbox:aspect:supplier> ;
+	rdfs:range xsd:string .
+
+<urn:antbox:aspect:taxable> a owl:Class ;
+	rdfs:label "Tributável" ;
+	skos:prefLabel "Tributável" ;
+	rdfs:comment "Taxable record." .
+
+<urn:antbox:property:taxable/tax-rate> a owl:DatatypeProperty ;
+	rdfs:label "Taxa" ;
+	rdfs:domain <urn:antbox:aspect:taxable> ;
+	rdfs:range xsd:decimal .

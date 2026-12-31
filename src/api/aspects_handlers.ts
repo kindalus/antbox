@@ -22,6 +22,14 @@ const RefileBodySchema = z.object({
 	dryRun: z.boolean().optional().default(true),
 });
 
+const ExportFormatSchema = z.enum(["owl", "shacl"]);
+
+const ExportDraftBodySchema = z.object({
+	format: ExportFormatSchema,
+	aspects: z.array(z.unknown()).min(1),
+	baseIri: z.string().min(1).optional(),
+});
+
 export function listHandler(tenants: AntboxTenant[]): HttpHandler {
 	return defaultMiddlewareChain(
 		tenants,
@@ -184,6 +192,85 @@ export function refileHandler(tenants: AntboxTenant[]): HttpHandler {
 				.refileAspect(getAuthenticationContext(req), params.uuid, parsed.data.dryRun)
 				.then(processServiceResult)
 				.catch(processError);
+		},
+	);
+}
+
+export function exportOntologyHandler(tenants: AntboxTenant[]): HttpHandler {
+	return defaultMiddlewareChain(
+		tenants,
+		async (req: Request): Promise<Response> => {
+			const url = new URL(req.url);
+			const formatParam = url.searchParams.get("format");
+			const formatParsed = ExportFormatSchema.safeParse(formatParam);
+			if (!formatParsed.success) {
+				return processError(
+					new BadRequestError("Query parameter 'format' must be 'owl' or 'shacl'"),
+				);
+			}
+
+			const baseIriParam = url.searchParams.get("baseIri") ?? undefined;
+			const service = getTenant(req, tenants).aspectsService;
+			const turtleOrErr = await service.exportOntology(
+				getAuthenticationContext(req),
+				formatParsed.data,
+				baseIriParam !== undefined ? { baseIri: baseIriParam } : {},
+			);
+
+			if (turtleOrErr.isLeft()) {
+				return processError(turtleOrErr.value);
+			}
+
+			return new Response(turtleOrErr.value, {
+				status: 200,
+				headers: {
+					"Content-Type": "text/turtle; charset=utf-8",
+				},
+			});
+		},
+	);
+}
+
+export function exportDraftOntologyHandler(tenants: AntboxTenant[]): HttpHandler {
+	return defaultMiddlewareChain(
+		tenants,
+		async (req: Request): Promise<Response> => {
+			let rawBody: unknown;
+			try {
+				rawBody = await req.json();
+			} catch {
+				return processError(new BadRequestError("Invalid JSON body"));
+			}
+
+			const parsed = ExportDraftBodySchema.safeParse(rawBody);
+			if (!parsed.success) {
+				return processError(
+					new BadRequestError(
+						"Body must contain format ('owl' or 'shacl') and non-empty aspects array",
+					),
+				);
+			}
+
+			const service = getTenant(req, tenants).aspectsService;
+			const turtleOrErr = await service.exportOntology(
+				getAuthenticationContext(req),
+				parsed.data.format,
+				{
+					drafts: parsed.data.aspects,
+					...(parsed.data.baseIri !== undefined ? { baseIri: parsed.data.baseIri } : {}),
+				},
+			);
+
+			if (turtleOrErr.isLeft()) {
+				return processError(turtleOrErr.value);
+			}
+
+			return new Response(turtleOrErr.value, {
+				status: 200,
+				headers: {
+					"Content-Type": "text/turtle; charset=utf-8",
+				},
+			});
 		},
 	);
 }

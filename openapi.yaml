@@ -971,6 +971,84 @@ paths:
                            $ref: "#/components/schemas/Aspect"
             default:
                $ref: "#/components/responses/Error"
+   "/aspects/-/export":
+      get:
+         tags:
+            - aspects
+         summary: Export stored aspects as OWL or SHACL (Turtle)
+         operationId: exportAspectsOntology
+         description: 'Exports all stored aspects in Turtle (`text/turtle; charset=utf-8`) as lightweight RDFS/OWL (`format=owl`) or SHACL NodeShapes (`format=shacl`). Optional `baseIri` replaces the default `urn:antbox:aspect:` / `urn:antbox:property:` IRI prefixes with `<baseIri>aspect/` and `<baseIri>property/`. Authenticated users only.'
+         parameters:
+            - name: format
+              in: query
+              required: true
+              schema:
+                 type: string
+                 enum: [owl, shacl]
+              description: Target semantic web export format
+            - name: baseIri
+              in: query
+              required: false
+              schema:
+                 type: string
+              description: Optional absolute IRI prefix overriding the default `urn:antbox:` prefixes
+         responses:
+            "200":
+               description: Aspects exported as Turtle
+               content:
+                  text/turtle:
+                     schema:
+                        type: string
+            "400":
+               description: Invalid format or baseIri
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
+            default:
+               $ref: "#/components/responses/Error"
+      post:
+         tags:
+            - aspects
+         summary: Validate and export a draft set of aspects as OWL or SHACL (Turtle)
+         operationId: exportDraftAspectsOntology
+         description: 'Validates a draft array of aspects against the current hierarchy overlaid with the draft (same rules as `aspects.validate`) and exports them as Turtle (`text/turtle; charset=utf-8`). Returns 400 with validation errors if any draft aspect is invalid. Authenticated users only.'
+         requestBody:
+            required: true
+            content:
+               application/json:
+                  schema:
+                     type: object
+                     required:
+                        - format
+                        - aspects
+                     properties:
+                        format:
+                           type: string
+                           enum: [owl, shacl]
+                        aspects:
+                           type: array
+                           minItems: 1
+                           items:
+                              type: object
+                        baseIri:
+                           type: string
+                           description: Optional absolute IRI prefix overriding the default `urn:antbox:` prefixes
+         responses:
+            "200":
+               description: Draft aspects exported as Turtle
+               content:
+                  text/turtle:
+                     schema:
+                        type: string
+            "400":
+               description: Invalid request body, baseIri, or draft aspect validation error
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
+            default:
+               $ref: "#/components/responses/Error"
    "/aspects/-/upload":
       post:
          tags:

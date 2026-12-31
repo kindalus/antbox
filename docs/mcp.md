@@ -153,6 +153,8 @@ Every successful result has `resultType: "complete"` and
   order (parents before children), replacing existing UUIDs with upload semantics. The upload is
   non-atomic: if a save fails midway, execution stops and reports which aspects were saved and which
   one failed
+- `aspects.export` — export stored aspects (or a validated draft array) as OWL or SHACL in Turtle
+  (`text/turtle`) format, with an optional `baseIri` override
 
 All tool calls use existing Antbox authorization checks.
 

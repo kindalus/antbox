@@ -1,0 +1,148 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<urn:antbox:shape:client> a sh:NodeShape ;
+	sh:targetClass <urn:antbox:aspect:client> ;
+	sh:property [
+		sh:path <urn:antbox:property:client/name> ;
+		sh:name "Nome" ;
+		sh:datatype xsd:string ;
+		sh:minCount 1 ;
+		sh:maxCount 1
+	] .
+
+<urn:antbox:shape:document> a sh:NodeShape ;
+	sh:targetClass <urn:antbox:aspect:document> ;
+	sh:property [
+		sh:path <urn:antbox:property:document/date> ;
+		sh:name "Data" ;
+		sh:datatype xsd:dateTime ;
+		sh:minCount 1 ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/status> ;
+		sh:name "Estado" ;
+		sh:datatype xsd:string ;
+		sh:maxCount 1 ;
+		sh:in ( "draft" "issued" "paid" )
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/code> ;
+		sh:name "Código" ;
+		sh:datatype xsd:string ;
+		sh:maxCount 1 ;
+		sh:pattern "^[A-Z0-9-]+$"
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/tags> ;
+		sh:name "Etiquetas" ;
+		sh:datatype xsd:string ;
+		sh:minCount 1 ;
+		sh:maxCount 5
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/related> ;
+		sh:name "Relacionado" ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/metadata> ;
+		sh:name "Metadados" ;
+		sh:maxCount 1
+	] .
+
+<urn:antbox:shape:invoice> a sh:NodeShape ;
+	sh:targetClass <urn:antbox:aspect:invoice> ;
+	sh:property [
+		sh:path <urn:antbox:property:invoice/amount> ;
+		sh:name "Valor" ;
+		sh:description "Total amount." ;
+		sh:datatype xsd:decimal ;
+		sh:minCount 1 ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:invoice/paid> ;
+		sh:name "Pago" ;
+		sh:datatype xsd:boolean ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:invoice/customer> ;
+		sh:name "Cliente" ;
+		sh:class <urn:antbox:aspect:client> ;
+		sh:minCount 1 ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:invoice/counterparties> ;
+		sh:name "Contrapartes" ;
+		sh:or ( [ sh:class <urn:antbox:aspect:client> ] [ sh:class <urn:antbox:aspect:supplier> ] ) ;
+		sh:minCount 1 ;
+		sh:maxCount 3
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/date> ;
+		sh:name "Data" ;
+		sh:datatype xsd:dateTime ;
+		sh:minCount 1 ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/status> ;
+		sh:name "Estado" ;
+		sh:datatype xsd:string ;
+		sh:minCount 1 ;
+		sh:maxCount 1 ;
+		sh:in ( "issued" "paid" )
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/code> ;
+		sh:name "Código" ;
+		sh:datatype xsd:string ;
+		sh:maxCount 1 ;
+		sh:and ( [ sh:pattern "^[A-Z0-9-]+$" ] [ sh:pattern "^FT-[0-9]{4}$" ] )
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/tags> ;
+		sh:name "Etiquetas" ;
+		sh:datatype xsd:string ;
+		sh:minCount 1 ;
+		sh:maxCount 5
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/related> ;
+		sh:name "Relacionado" ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:document/metadata> ;
+		sh:name "Metadados" ;
+		sh:maxCount 1
+	] ;
+	sh:property [
+		sh:path <urn:antbox:property:taxable/tax-rate> ;
+		sh:name "Taxa" ;
+		sh:datatype xsd:decimal ;
+		sh:maxCount 1
+	] .
+
+<urn:antbox:shape:supplier> a sh:NodeShape ;
+	sh:targetClass <urn:antbox:aspect:supplier> ;
+	sh:property [
+		sh:path <urn:antbox:property:supplier/tax-id> ;
+		sh:name "NIF" ;
+		sh:datatype xsd:string ;
+		sh:maxCount 1
+	] .
+
+<urn:antbox:shape:taxable> a sh:NodeShape ;
+	sh:targetClass <urn:antbox:aspect:taxable> ;
+	sh:property [
+		sh:path <urn:antbox:property:taxable/tax-rate> ;
+		sh:name "Taxa" ;
+		sh:datatype xsd:decimal ;
+		sh:maxCount 1
+	] .

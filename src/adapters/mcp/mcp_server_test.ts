@@ -504,6 +504,7 @@ describe("mcp_server", () => {
 			"aspects.get",
 			"aspects.validate",
 			"aspects.upload",
+			"aspects.export",
 		]);
 		expect(result.resultType).toBe("complete");
 		expect(result.ttlMs).toBe(300000);
@@ -1303,6 +1304,80 @@ describe("mcp_server", () => {
 				(await fixture.aspectsService.getAspect(fixture.adminAuthContext, "child-invoice"))
 					.isRight(),
 			).toBe(true);
+		});
+
+		it("aspects.export returns Turtle text for stored aspects and drafts, and errors on invalid drafts", async () => {
+			const fixture = await createFixture();
+
+			await fixture.aspectsService.createAspect(fixture.adminAuthContext, {
+				uuid: "document",
+				title: "Documento",
+				description: "Base",
+				filters: [],
+				properties: [{ name: "date", title: "Data", type: "date", required: true }],
+			});
+
+			// Stored OWL export (available to non-admin authenticated member)
+			const storedOwlRes = await processMcpRequest(
+				modernRequest(340, "tools/call", {
+					name: "aspects.export",
+					arguments: { format: "owl" },
+				}),
+				fixture.memberContext,
+			);
+			const storedOwl = toolResultOf(storedOwlRes) as {
+				isError?: boolean;
+				content: Array<{ type: string; text: string }>;
+			};
+			expect(storedOwl.isError).toBeUndefined();
+			expect(storedOwl.content[0].text).toContain("<urn:antbox:aspect:document> a owl:Class ;");
+
+			// Draft SHACL export with custom baseIri
+			const draftShaclRes = await processMcpRequest(
+				modernRequest(341, "tools/call", {
+					name: "aspects.export",
+					arguments: {
+						format: "shacl",
+						baseIri: "https://example.org/onto/",
+						aspects: [
+							{
+								uuid: "invoice",
+								title: "Factura",
+								description: "Invoice",
+								extends: ["document"],
+								properties: [
+									{ name: "amount", title: "Valor", type: "number", required: true },
+								],
+							},
+						],
+					},
+				}),
+				fixture.memberContext,
+			);
+			const draftShacl = toolResultOf(draftShaclRes) as {
+				isError?: boolean;
+				content: Array<{ type: string; text: string }>;
+			};
+			expect(draftShacl.isError).toBeUndefined();
+			expect(draftShacl.content[0].text).toContain(
+				"<https://example.org/onto/shape/invoice> a sh:NodeShape ;",
+			);
+			expect(draftShacl.content[0].text).toContain(
+				"sh:path <https://example.org/onto/property/document/date>",
+			);
+
+			// Invalid draft -> isError: true
+			const badDraftRes = await processMcpRequest(
+				modernRequest(342, "tools/call", {
+					name: "aspects.export",
+					arguments: {
+						format: "owl",
+						aspects: [{ uuid: "bad-asp", title: "Bad", extends: ["ghost"], properties: [] }],
+					},
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(badDraftRes).isError).toBe(true);
 		});
 	});
 });

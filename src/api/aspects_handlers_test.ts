@@ -12,6 +12,8 @@ import { right } from "shared/either.ts";
 import type { AntboxTenant } from "./antbox_tenant.ts";
 import {
 	createOrReplaceHandler,
+	exportDraftOntologyHandler,
+	exportOntologyHandler,
 	getHandler,
 	parseAspectUpload,
 	refileHandler,
@@ -518,6 +520,131 @@ describe("aspects_handlers", () => {
 				}),
 			);
 			expect(notFoundRes.status).toBe(404);
+		});
+	});
+
+	describe("exportOntologyHandler & exportDraftOntologyHandler", () => {
+		it("exports stored aspects as OWL/SHACL Turtle and rejects invalid format", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const aspectHierarchy = new AspectHierarchy(configRepo);
+			const service = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+			const tenant = makeTenant(service);
+
+			await createOrReplaceHandler([tenant])(uploadRequest({
+				uuid: "document",
+				title: "Documento",
+				description: "Base document",
+				properties: [{ name: "date", title: "Data", type: "date", required: true }],
+			}));
+
+			const getExport = exportOntologyHandler([tenant]);
+
+			const owlRes = await getExport(
+				new Request("http://localhost/v2/aspects/-/export?format=owl", {
+					method: "GET",
+					headers: { Authorization: "ApiKey admin-secret" },
+				}),
+			);
+			expect(owlRes.status).toBe(200);
+			expect(owlRes.headers.get("Content-Type")).toBe("text/turtle; charset=utf-8");
+			const owlText = await owlRes.text();
+			expect(owlText).toContain("<urn:antbox:aspect:document> a owl:Class ;");
+			expect(owlText).toContain(
+				"<urn:antbox:property:document/date> a owl:DatatypeProperty ;",
+			);
+
+			const shaclRes = await getExport(
+				new Request(
+					"http://localhost/v2/aspects/-/export?format=shacl&baseIri=https://example.org/onto/",
+					{
+						method: "GET",
+						headers: { Authorization: "ApiKey admin-secret" },
+					},
+				),
+			);
+			expect(shaclRes.status).toBe(200);
+			expect(shaclRes.headers.get("Content-Type")).toBe("text/turtle; charset=utf-8");
+			const shaclText = await shaclRes.text();
+			expect(shaclText).toContain(
+				"<https://example.org/onto/shape/document> a sh:NodeShape ;",
+			);
+
+			const badFormat = await getExport(
+				new Request("http://localhost/v2/aspects/-/export?format=xml", {
+					method: "GET",
+					headers: { Authorization: "ApiKey admin-secret" },
+				}),
+			);
+			expect(badFormat.status).toBe(400);
+		});
+
+		it("validates and exports draft aspects via POST /-/export and returns 400 on invalid drafts", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const aspectHierarchy = new AspectHierarchy(configRepo);
+			const service = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+			const tenant = makeTenant(service);
+
+			await createOrReplaceHandler([tenant])(uploadRequest({
+				uuid: "document",
+				title: "Documento",
+				description: "Base document",
+				properties: [{ name: "date", title: "Data", type: "date", required: true }],
+			}));
+
+			const postExport = exportDraftOntologyHandler([tenant]);
+
+			const okRes = await postExport(
+				new Request("http://localhost/v2/aspects/-/export", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						format: "shacl",
+						aspects: [
+							{
+								uuid: "invoice",
+								title: "Factura",
+								description: "Invoice",
+								extends: ["document"],
+								properties: [
+									{ name: "amount", title: "Valor", type: "number", required: true },
+								],
+							},
+						],
+					}),
+				}),
+			);
+			expect(okRes.status).toBe(200);
+			expect(okRes.headers.get("Content-Type")).toBe("text/turtle; charset=utf-8");
+			const shaclText = await okRes.text();
+			expect(shaclText).toContain("<urn:antbox:shape:invoice> a sh:NodeShape ;");
+			expect(shaclText).toContain("sh:path <urn:antbox:property:document/date>");
+			expect(shaclText).toContain("sh:path <urn:antbox:property:invoice/amount>");
+
+			// Invalid draft -> 400
+			const invalidRes = await postExport(
+				new Request("http://localhost/v2/aspects/-/export", {
+					method: "POST",
+					headers: {
+						Authorization: "ApiKey admin-secret",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						format: "owl",
+						aspects: [
+							{
+								uuid: "broken-aspect",
+								title: "Broken",
+								extends: ["missing-parent"],
+								properties: [],
+							},
+						],
+					}),
+				}),
+			);
+			expect(invalidRes.status).toBe(400);
 		});
 	});
 });

@@ -163,6 +163,12 @@ const toolAspectsDraftArgsSchema = z.object({
 	aspects: z.array(z.unknown()).min(1),
 });
 
+const toolAspectsExportArgsSchema = z.object({
+	format: z.enum(["owl", "shacl"]),
+	aspects: z.array(z.unknown()).min(1).optional(),
+	baseIri: z.string().min(1).optional(),
+});
+
 type JsonRpcRequestId = string | number;
 type JsonRpcResponseId = JsonRpcRequestId | null;
 
@@ -911,6 +917,66 @@ const mcpTools: McpToolDefinition[] = [
 				saved: outcome.saved,
 				warnings: outcome.warnings,
 			});
+		},
+	},
+	{
+		name: "aspects.export",
+		description:
+			"Export stored aspects (or a validated draft array) as OWL or SHACL in Turtle (text/turtle) format.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				format: {
+					type: "string",
+					enum: ["owl", "shacl"],
+					description:
+						"Export format: 'owl' (RDFS + lightweight OWL) or 'shacl' (SHACL NodeShapes).",
+				},
+				aspects: {
+					type: "array",
+					minItems: 1,
+					items: { type: "object" },
+					description:
+						"Optional draft aspects to validate and export instead of stored aspects.",
+				},
+				baseIri: {
+					type: "string",
+					description:
+						"Optional IRI prefix overriding urn:antbox:aspect: / urn:antbox:property:.",
+				},
+			},
+			required: ["format"],
+			additionalProperties: false,
+		},
+		execute: async (rawArgs, context) => {
+			const parsed = toolAspectsExportArgsSchema.safeParse(rawArgs);
+			if (!parsed.success) {
+				return toolErrorResult({
+					errorCode: "InvalidToolArguments",
+					message: `Invalid aspects.export arguments: ${parsed.error.message}`,
+				});
+			}
+
+			if (!context.aspectsService) {
+				return toolErrorResult({
+					errorCode: "ServiceUnavailable",
+					message: "Aspects service is not available",
+				});
+			}
+
+			const turtleOrErr = await context.aspectsService.exportOntology(
+				context.authContext,
+				parsed.data.format,
+				{
+					...(parsed.data.aspects !== undefined ? { drafts: parsed.data.aspects } : {}),
+					...(parsed.data.baseIri !== undefined ? { baseIri: parsed.data.baseIri } : {}),
+				},
+			);
+			if (turtleOrErr.isLeft()) {
+				return toolErrorResult(turtleOrErr.value);
+			}
+
+			return toolSuccessResult(turtleOrErr.value);
 		},
 	},
 ];

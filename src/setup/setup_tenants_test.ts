@@ -550,4 +550,87 @@ describe("setupTenants", () => {
 			await fs.unlink(jwksPath);
 		}
 	});
+
+	it("wraps configured multimodal OCR providers with deterministic converters automatically", async () => {
+		const { jwksPath } = await createJwksFile();
+		const adaptersDir = `${process.cwd()}/src/adapters`;
+		const ocrModulePath = tempPath(adaptersDir, ".tmp-ocr-provider-") + ".ts";
+		const relativeOcrModule = `./${basename(ocrModulePath)}`;
+
+		await fs.writeFile(
+			ocrModulePath,
+			[
+				'import { right } from "../shared/either.ts";',
+				"",
+				"export const seenMimetypes: string[] = [];",
+				"",
+				"export default function buildOcrProvider() {",
+				"\treturn Promise.resolve(right({",
+				"\t\tocr: async (file: File) => {",
+				"\t\t\tseenMimetypes.push(file.type);",
+				'\t\t\treturn right({ text: "fallback-ocr-output" });',
+				"\t\t},",
+				"\t}));",
+				"}",
+			].join("\n"),
+		);
+
+		try {
+			const [tenant] = await setupTenants({
+				rootPasswd: "global-root",
+				key: "c2VydmVyLXNlY3JldA==",
+				jwks: jwksPath,
+				tenants: [{
+					...createTenantConfig("tenant-composite-ocr"),
+					limits: { storage: 10, tokens: 1 },
+					ai: {
+						enabled: true,
+						defaultModel: ["google/gemini-2.5-flash"],
+						embeddingProvider: ["embeddings/deterministic_embeddings_provider.ts", "128"],
+						ocrProvider: [relativeOcrModule],
+					},
+				}],
+			});
+
+			const adminCtx = createAdminContext("tenant-composite-ocr");
+			const folder = await tenant.nodeService.create(adminCtx, {
+				uuid: "json-folder",
+				title: "Docs",
+				mimetype: "application/vnd.antbox.folder",
+				parent: "--root--",
+			});
+			expect(folder.isRight()).toBe(true);
+
+			const created = await tenant.nodeService.createFile(
+				adminCtx,
+				new File(['{"hello":"world"}'], "data.json", { type: "application/json" }),
+				{
+					uuid: "json-doc",
+					title: "data.json",
+					mimetype: "application/json",
+					parent: "json-folder",
+				},
+			);
+			expect(created.isRight()).toBe(true);
+			expect(tenant.ragService).toBeDefined();
+
+			// Wait for the RAG indexing queue to process the created JSON file
+			let contentMd: string | undefined;
+			for (let i = 0; i < 40; i++) {
+				const mdOrErr = await tenant.nodeService.getContentMd(adminCtx, "json-doc");
+				if (mdOrErr.isRight() && mdOrErr.value.includes("```json")) {
+					contentMd = mdOrErr.value;
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 25));
+			}
+
+			expect(contentMd).toBe('```json\n{"hello":"world"}\n```');
+			const ocrModuleExports = await import(`file://${ocrModulePath}`);
+			expect(ocrModuleExports.seenMimetypes).toEqual([]);
+		} finally {
+			await fs.unlink(ocrModulePath);
+			await fs.unlink(jwksPath);
+		}
+	});
 });

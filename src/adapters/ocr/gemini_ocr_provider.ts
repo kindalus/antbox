@@ -24,12 +24,13 @@ export function geminiUsageToTokenUsage(
 	};
 }
 
-const OCR_MARKDOWN_PROMPT = [
+export const OCR_MARKDOWN_PROMPT = [
 	"Convert this document or image into faithful, clean Markdown.",
 	"Rules:",
 	"- Transcribe all text verbatim in its original language. Do not summarize, paraphrase, translate, or omit any content.",
 	"- Preserve the exact spelling, numbers, dates, identifiers, currency symbols, URLs, emails, and punctuation.",
 	"- Preserve document structure and reading order using Markdown: headings, paragraphs, bullet/numbered lists, and Markdown tables.",
+	"- For multi-page documents, insert <!-- page: N --> on its own line between pages (starting with <!-- page: 2 --> before page 2; omit page markers on single-page documents).",
 	"- If any text is illegible or cut off, write [illegible] rather than guessing.",
 	"- Return only the Markdown content, with no preamble, commentary, or wrapping code fences.",
 ].join("\n");

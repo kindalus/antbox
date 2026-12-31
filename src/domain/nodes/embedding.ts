@@ -24,6 +24,13 @@ export const EMBEDDINGS_SUPPORTED_MIMETYPES = [
 	"application/rtf", // .rtf
 	"text/csv",
 	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // .xlsx
+	"application/json",
+	"text/json",
+	"application/yaml",
+	"text/yaml",
+	"application/x-yaml",
+	"application/xml",
+	"text/xml",
 ] as const;
 
 export type EmbeddingsSupportedMimetype = typeof EMBEDDINGS_SUPPORTED_MIMETYPES[number];

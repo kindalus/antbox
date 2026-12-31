@@ -53,6 +53,9 @@ import { loadSkills } from "application/ai/skills_loader.ts";
 import type { EmbeddingsProvider } from "domain/ai/embeddings_provider.ts";
 import type { OCRProvider } from "domain/ai/ocr_provider.ts";
 import type { TenantLimits } from "domain/metrics/tenant_limits.ts";
+import { CompositeOCRProvider } from "adapters/ocr/composite_ocr_provider.ts";
+import { defaultMarkdownConverters } from "adapters/ocr/converters/index.ts";
+import { DeterministicOCRProvider } from "adapters/ocr/deterministic_ocr_provider.ts";
 import { NullOCRProvider } from "adapters/ocr/null_ocr_provider.ts";
 
 import { resolve } from "node:path";
@@ -233,10 +236,21 @@ async function setupTenant(
 			? await loadProvider<EmbeddingsProvider>(cfg.ai.embeddingProvider)
 			: undefined;
 
-		// Load OCR provider (fall back to null provider if not configured)
-		ocrProvider = cfg.ai.ocrProvider
+		// Load OCR provider (wrap multimodal OCR providers with deterministic converters first)
+		const loadedOcrProvider = cfg.ai.ocrProvider
 			? await loadProvider<OCRProvider>(cfg.ai.ocrProvider)
-			: new NullOCRProvider();
+			: undefined;
+		if (!loadedOcrProvider) {
+			ocrProvider = new NullOCRProvider();
+		} else if (
+			loadedOcrProvider instanceof NullOCRProvider ||
+			loadedOcrProvider instanceof DeterministicOCRProvider ||
+			loadedOcrProvider instanceof CompositeOCRProvider
+		) {
+			ocrProvider = loadedOcrProvider;
+		} else {
+			ocrProvider = new CompositeOCRProvider(defaultMarkdownConverters(), loadedOcrProvider);
+		}
 
 		// Check if repository supports embeddings
 		if (embeddingsProvider && !nodeRepository.supportsEmbeddings()) {

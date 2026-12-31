@@ -1,6 +1,6 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
-import { geminiUsageToTokenUsage } from "./gemini_ocr_provider.ts";
+import { geminiUsageToTokenUsage, OCR_MARKDOWN_PROMPT } from "./gemini_ocr_provider.ts";
 
 describe("geminiUsageToTokenUsage", () => {
 	it("counts thinking tokens as completion tokens", () => {
@@ -19,5 +19,10 @@ describe("geminiUsageToTokenUsage", () => {
 
 	it("returns undefined when the response has no usage metadata", () => {
 		expect(geminiUsageToTokenUsage(undefined)).toBeUndefined();
+	});
+
+	it("instructs the model to paginate multi-page documents with <!-- page: N -->", () => {
+		expect(OCR_MARKDOWN_PROMPT).toContain("<!-- page: N -->");
+		expect(OCR_MARKDOWN_PROMPT).toContain("<!-- page: 2 -->");
 	});
 });

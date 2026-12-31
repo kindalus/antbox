@@ -1,100 +1,109 @@
 # Antbox Ontology Modeling Rules
 
-Apply every rule below while negotiating and drafting aspects so you never propose structures Antbox
-rejects.
+Apply every rule below while negotiating and drafting aspects/classes. Antbox rejects definitions
+that violate these rules.
 
 ## Hierarchy and Classification
 
 - **One aspect per branch:** a node may carry at most one aspect from any inheritance branch. Keep
-  only the most specific aspect (e.g. `invoice`, never both `document` and `invoice`).
-- **Inheritance (`extends`):** multiple inheritance is allowed; direct or indirect cycles are
+  only the most specific aspect (for example, `invoice`, never both `document` and `invoice`).
+- **Inheritance (`extends`):** multiple inheritance is allowed. Direct or indirect cycles are
   rejected. Deleting an aspect that another aspect extends is blocked.
-- **Refinements (`refinements`):** keyed by the inherited property's qualified key
-  (`<definingAspect>:<propertyName>`). Refinements strictly tighten constraints:
-  - `required: true` and `readonly: true` can only be added (`false` is rejected).
-  - `validationList` must be a non-empty subset of the inherited list (or add a list when none
-    existed).
-  - `validationRegex` and `validationFilters` are intersected with inherited ones (all must match).
-  - `minItems` may only increase; `maxItems` may only decrease; `minItems <= maxItems`.
-  - `type`, `arrayType`, `defaultValue`, `target` and `onDelete` cannot be refined; refinement
-    `validationRegex` only on `string`/`array<string>`, `validationFilters` only on `uuid`,
-    `min`/`maxItems` only on arrays.
+- **Refinements (`refinements`):** use the inherited property's qualified key
+  (`<definingAspect>:<propertyName>`). Refinements only tighten constraints:
+  - Add `required: true` or `readonly: true` only (`false` is rejected).
+  - Set `validationList` to a non-empty subset of the inherited list, or add a list when none
+    existed.
+  - Intersect `validationRegex` and `validationFilters` with inherited rules (all must match).
+  - Increase `minItems` only; decrease `maxItems` only; keep `minItems <= maxItems`.
+  - Do not refine `type`, `arrayType`, `defaultValue`, `target`, or `onDelete`.
+  - Apply refinement `validationRegex` only to `string` or `array<string>`, `validationFilters` only
+    to `uuid`, and `minItems`/`maxItems` only to arrays.
 
 ## Properties and Relations
 
-- **Qualified property keys:** stored on nodes as `<definingAspectUuid>:<propertyName>`. Inherited
-  properties always keep the UUID of the aspect that originally defined them — use that key in
-  node properties, `refinements`, `filters`, and `locations`.
-- **Relation constraints:** `target` and `onDelete` are allowed only on `type: "uuid"` or
-  `type: "array"` with `arrayType: "uuid"`.
-- **Array bounds:** `minItems` (integer >= 1) and `maxItems` (integer >= 2, `>= minItems`) are
-  allowed only on `type: "array"`.
-- **Referential integrity (`onDelete`):** defaults to `"restrict"` (blocks deleting a referenced
-  node). Setting `onDelete: "unset"` clears the reference on delete, except when clearing would
-  violate `required: true` or `minItems`, in which case deletion is still blocked with 400.
-- **Empty values:** in non-`string` properties, `""` means no value (like `null`). In `array`
-  properties, `[]` also means no value. `defaultValue` is not allowed on `array` or `object`.
-- **Cross-field filters (`${field}`):** the value must be exactly `"${field}"` (no surrounding text,
-  not inside a list); it keeps its type; the condition fails when the field is empty; `find`/smart
-  folders reject it.
+- **Qualified property keys:** nodes store properties as `<definingAspectUuid>:<propertyName>`.
+  Inherited properties always keep the UUID of the defining aspect. Use that qualified key in node
+  properties, `refinements`, `filters`, and `locations`.
+- **Relation constraints:** allow `target` and `onDelete` only on `type: "uuid"` or `type: "array"`
+  with `arrayType: "uuid"`.
+- **Array bounds:** allow `minItems` (integer >= 1) and `maxItems` (integer >= 2, `>= minItems`)
+  only on `type: "array"`.
+- **Referential integrity (`onDelete`):** defaults to `"restrict"`, which blocks deleting a
+  referenced node. Use `"unset"` to clear references on delete only when the relation is optional
+  and has no `minItems`; otherwise deletion stays blocked with HTTP 400.
+- **Empty values:** in non-`string` properties, `""` means empty (like `null`). In `array`
+  properties, `[]` also means empty. Do not set `defaultValue` on `array` or `object` properties.
+- **Cross-field filters (`${field}`):** write the value as `"${field}"` only (no surrounding text,
+  not inside a list). It keeps its type and fails when the field is empty. Search `find` and smart
+  folders reject `${field}`.
 
-## Constructs Not Supported in Antbox
+## Constructs Not Supported in Antbox Aspects
 
-Do not propose or attempt to encode:
+Do not encode these constructs in aspect definitions:
 
 - Class disjointness (`owl:disjointWith`)
 - Inverse object properties (`owl:inverseOf`)
 - Property hierarchies (`rdfs:subPropertyOf`)
-- Defined / equivalent classes (`owl:equivalentClass`)
+- Defined or equivalent classes (`owl:equivalentClass`)
+- Conditional required fields (for example, requiring `cost-type` only when `kind == expense`)
+- Cross-field comparisons between non-`uuid` properties (for example, `expiry-date > document-date`)
+
+When a user needs conditional or cross-field business rules, explain that they belong in an Antbox
+feature or external validation.
 
 ## Auto-filing Locations (`locations`)
 
-- **Evaluation order:** templates are tried in order; the first whose required fields are present
-  and whose destination folder exists (or can be created under `locationPolicy: "create-if-missing"`)
+- **Applicable node types:** `locations` apply to **all node types** — files, folders
+  (`FolderNode`), and metanodes. When moving folders, Antbox automatically blocks cycles.
+- **Evaluation order:** Antbox tries templates in order. The first template whose referenced fields
+  are non-empty and whose destination folder exists (or can be created under `"create-if-missing"`)
   and accepts the node wins.
-- **No match = save rejected:** if no template applies (missing field value, missing folder under
-  `"existing"`, locked/unwritable folder, folder filters reject, segment < 3 chars),
-  creating/updating the node fails with 400. Always end the list with a literal folder-only fallback
-  such as `"/Facturas/Por classificar/"`, and use only required properties in the first template.
-- **Folder vs title:** a trailing `/` sets only the destination folder (keeping the node's current
-  title). Without a trailing `/`, the last segment sets the node's title (preserving a coherent
-  file extension).
+- **Template ordering:** list templates from **most specific (with optional fields) to most
+  general**, and end with a literal folder-only fallback.
+
+  **Example progressive templates for a folder aspect (`import-case`):**
+
+  1. `/Importações/{import-case:start-date, yyyy}/{import-case:start-date, yyyy-MM-dd} - {import-case:supplier} - {import-case:invoice-number} - {import-case:transport-number}`
+  2. `/Importações/{import-case:start-date, yyyy}/{import-case:start-date, yyyy-MM-dd} - {import-case:supplier} - {import-case:invoice-number}`
+  3. `/Importações/{import-case:start-date, yyyy}/{import-case:start-date, yyyy-MM-dd} - {import-case:supplier}`
+  4. `/Importações/Em Revisão/`
+
+- **No match rejects save:** if no template applies (missing field, missing folder under
+  `"existing"`, locked or unwritable folder, rejected folder filters, or segment < 3 characters),
+  create and update fail with HTTP 400. Always end with a literal folder-only fallback.
+- **Folder vs. title:** a trailing `/` sets only the destination folder and keeps the node title.
+  Without a trailing `/`, the last segment sets the node title and preserves a valid file extension.
 - **Inheritance and conflicts:** a child inherits `locations` from its nearest ancestor that defines
-  them; when two parents define different effective `locations`, the child must define its own.
-- **One location-bearing aspect per node:** a node cannot carry two aspects from different branches
-  that both define effective `locations`.
-- **Segment length:** literal path/title segments must be at least 3 characters (matching Antbox's
-  minimum node title length). Treat the `"<3 characters"` warning as an error: use `yyyy-MM`, not
-  `MM`, as a folder segment.
-- **Interpolation and formatting rules:**
-  - Date formats (`yyyy`, `MM`, `dd`, `MMM`, `MMMM`, etc.) are allowed only on `date` fields;
-    `MMM`/`MMMM` are rendered in Portuguese and dates are formatted in UTC.
-  - `%d`/`%f` formats are allowed only on `number` fields; `array` and `object` properties cannot be
-    interpolated.
-  - `{aspect:prop.field}` dot-navigation works only on a single `uuid` property and only one level
-    deep.
-  - `{{` and `}}` produce literal braces.
-  - System folders (`--name--`) cannot be targeted.
-- **Parent references (`@`):** `@` fields (such as `{@title}`) are allowed only in the title
-  segment and read the destination folder.
-- **Path sanitization:** `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` and control characters inside
-  interpolated field values are replaced with `-`.
-- **Forbidden self-mutating fields:** `title`, `fid`, `parent`, and `modifiedTime` without `@` are
-  rejected in templates (they break idempotency).
+  them. When two parents define different effective `locations`, the child must define its own. A
+  node cannot carry two aspects from different branches that both define effective `locations`.
+- **Segment length:** every literal path or title segment must contain at least 3 characters. Treat
+  the `"<3 characters"` warning as an error (for example, use `yyyy-MM`, not `MM`).
+- **Interpolation and formatting:**
+  - Use date patterns (`yyyy`, `MM`, `dd`, `MMM`, `MMMM`) only on `date` fields (`MMM`/`MMMM` render
+    in Portuguese; dates format in UTC).
+  - Use `%d` or `%f` formats only on `number` fields. Do not interpolate `array` or `object` fields.
+  - Use `{aspect:prop.field}` dot-navigation only on a single `uuid` property, one level deep.
+  - Use `{{` and `}}` for literal braces. Do not target system folders (`--name--`).
+- **Parent references (`@`):** use `@` fields (such as `{@title}`) in the title segment only; they
+  read the destination folder.
+- **Path sanitization:** Antbox replaces `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, and control
+  characters inside interpolated values with `-`.
+- **Forbidden self-mutating fields:** do not use `title`, `fid`, `parent`, or `modifiedTime` without
+  `@` in templates; Antbox rejects them because they break idempotency.
 
-## Inbox folders (`extractProperties`)
+## Inbox Folders (`extractProperties`)
 
-- Accepts an ordered list of up to **10** aspect UUIDs (most specific first); unknown aspect UUIDs
-  fail with 400 on folder create/update, so the folder can only be created **after** uploading the
-  aspects.
-- Runs only on direct child files of the folder, on their first indexing (requires embeddings
-  enabled), and never on anonymous uploads.
-- Consumes one AI model call per newly indexed document.
-- `readonly` and already-filled properties are skipped (never overwritten).
-- There is no MCP tool to create folders — suggest the folder JSON for the user to create via the
-  HTTP API or UI.
+- `extractProperties` accepts an ordered list of at most **10** aspect UUIDs, most specific first.
+- Unknown aspect UUIDs fail with HTTP 400 on folder create or update. Create the inbox folder only
+  after uploading the aspects.
+- Extraction runs only on direct child files on first indexing, requires enabled embeddings, skips
+  anonymous uploads, and consumes one AI call per newly indexed file.
+- Extraction skips `readonly` properties and already-filled properties.
+- No MCP tool creates folders. Suggest the folder JSON for the user to create via HTTP API or UI.
 
 ## Skill Session Bounds
 
-- **Sample documents:** read at most 20 documents per planning session.
-- **Class count:** aim for around 5 classes, and stay at or below 10 classes.
+- **Sample documents:** default limit is 20 documents per session. Exceed 20 only when the user
+  explicitly approves.
+- **Aspect/class count:** target ~5 aspects/classes, and keep the default ceiling at 10.

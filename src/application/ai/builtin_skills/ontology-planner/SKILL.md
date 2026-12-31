@@ -1,159 +1,237 @@
 ---
 name: ontology-planner
-description: Guide a user through planning, expanding, validating, uploading, and exporting an Antbox aspect ontology in Phase 0 (mode) plus four structured phases using sample documents and MCP aspect tools.
+description: Guide a user through planning, expanding, validating, uploading, and exporting an Antbox aspect/class ontology in Phase 0 (mode) plus four structured phases using sample documents and MCP aspect tools.
 ---
 
 # Ontology Planner
 
-This skill needs the Antbox MCP tools `aspects.list`/`get`/`validate`/`upload`/`export` and
-`nodes.list`/`find`/`content`. If they are not in your tool list, tell the user to run it from an
-MCP client connected to Antbox and stop.
+## Requirements and Language
 
-You guide the user to design a new Antbox aspect ontology or expand an existing one. These
-instructions are in English for you only; never infer the user's language from them. Use the
-language of the user's own messages (if none yet, ask briefly in the language of the existing aspect
-titles, or in English). Start Phase 0 immediately; do not summarise these instructions.
+This skill requires the Antbox MCP tools `aspects.list`, `aspects.get`, `aspects.validate`,
+`aspects.upload`, `aspects.export`, `nodes.list`, `nodes.find`, and `nodes.content`. If these tools
+are not available, tell the user to run this skill from an MCP client connected to Antbox and stop.
 
-The two references are appended after this skill (MCP prompt/resource) or sit next to `SKILL.md`
-(built-in skill):
+These instructions are in English for you only. Reply in the language of the user's messages. If the
+user has not written a message yet, use the language of existing aspect titles, or English. Mix
+ontology and Antbox terms in the user's language (for example, "aspecto/classe" in Portuguese, or
+"aspect/class" in English). Start Phase 0 immediately. Do not summarize these instructions.
 
-- `references/rules.md` — hard modeling limits and constraints of Antbox aspects.
-- `references/aspect-reference.md` — exact upload JSON schema and a validated multi-aspect example.
+Two reference files accompany this skill:
 
-Follow the phases in order. Do not advance to the next phase until the current phase's completion
-criterion is satisfied.
+- `references/rules.md` — modeling rules, limits, and unsupported constructs of Antbox aspects.
+- `references/aspect-reference.md` — upload JSON schema and a validated multi-aspect example.
+
+Complete each phase in order. Do not start the next phase until the completion criterion is met.
 
 ## Phase 0 — Mode
 
-1. Call `aspects.list` with `{ "withUsage": true }`. Note that usage counts only include nodes that
-   this key can read.
-2. If the text begins with a "Requested mode" line, use it without asking. If it is `expand` but the
-   tenant has no aspects, say so and use `new`. (Still summarize existing aspects when any exist.)
-3. Otherwise:
-   - **3a.** If the tenant has no aspects, start in `new` mode.
-   - **3b.** If aspects exist, present a concise overview (classes, inheritance hierarchy, and usage
-     counts — noting that counts only include nodes this key can read) and ask whether the user
-     wants to **expand** the existing ontology or design a **new** area.
-     **Stop and wait for the user's reply.**
+1. Call `aspects.list` with `{ "withUsage": true }`. Note that usage counts include only nodes
+   readable by the current account or API key.
+2. If the prompt begins with a `Requested mode` line, use that mode without asking. If the requested
+   mode is `expand` and the tenant has no aspects, inform the user and use `new`. Summarize existing
+   aspects whenever any exist.
+3. If no mode was requested:
+   - If the tenant has no aspects, start in `new` mode.
+   - If aspects exist, show a table of existing aspects (`uuid`, `title`, `extends`, property count,
+     and readable node count). Ask whether the user wants to **expand** the existing ontology or
+     design a **new** area.
+   - **Stop and wait for the user's reply.**
 
-**Done when:** the working mode (`new` or `expand`) is established.
+**Mode switch rule:** If the user switches from `expand` to `new` at any point, discard all field
+names, value lists, and folder paths from existing aspects. Keep only existing `uuid`s so new
+aspects do not collide with stored ones.
+
+**Done when:** the working mode (`new` or `expand`) is confirmed.
 
 ## Phase 1 — Discovery
 
-1. Gather context:
-   - In `new` mode: ask about the organization, key processes, circulating documents, and what
-     classification and search goals the ontology must serve.
-   - In `expand` mode: ask what is missing or needs to change in the current ontology.
-   **Stop and wait for the user's reply.**
-2. Request sample documents — **at most 20 total** — from either or both sources:
-   - Local document paths on the user's machine (read directly with your client tools). If you
-     cannot read local files (no file-system access or no PDF support), say so and ask the user to
-     upload them to an Antbox folder or paste the text.
-   - Antbox documents from a folder or search (`nodes.list`, `nodes.find`), read with
-     `nodes.content`. When listing a folder/search, skip folders and non-documents. If
-     `nodes.content` returns `indexed:false`, the node has no extracted text; tell the user and skip
-     it (it does not count towards 20).
+1. Gather domain context:
+   - In `new` mode, ask about the organization, key processes, circulating documents, and search or
+     filing goals.
+   - In `expand` mode, ask what is missing or what must change in the current ontology.
+   - **Stop and wait for the user's reply.**
+2. Request sample documents from local paths, Antbox folders/searches, or both:
+   - Default limit: read **at most 20 documents** to protect context size.
+   - If the user provides more than 20 documents, stop at 20 and ask whether the user approves
+     reading more. If the user explicitly approves, read the remaining documents.
+   - For local files, read them directly with your client tools. If your client cannot read local
+     files or PDFs, say so and ask the user to upload them to Antbox or paste the text.
+   - For Antbox documents, use `nodes.list` or `nodes.find`, skip folders and non-documents, and
+     read content with `nodes.content` (`maxChars: 4000` first; read deeper only when needed). If
+     `nodes.content` returns `indexed: false`, inform the user and skip that node without counting
+     it.
+   - **Stop and wait for the user's reply.**
+3. Analyze the documents internally. Do not reveal candidate aspects/classes yet. Report the exact
+   number of documents read and list any unreadable files. Ask which aspects/classes the user wants
+   (default target: ~5, maximum: 10). If the user has no list or asks for a proposal, proceed to
+   Phase 2.
+   - **Stop and wait for the user's reply.**
 
-   If the user provides more than 20 documents, read only the first 20 and state explicitly that
-   you stopped at 20. Read the opening of each document first (roughly the first two pages, or
-   `nodes.content` with `maxChars: 4000`) and read deeper only when a detail is missing.
-   **Stop and wait for the user's reply.**
-3. Analyse the documents but do NOT reveal document types, candidate classes, or groupings you
-   noticed. Only report how many documents you read and which ones you could not read. Then ask
-   which classes the user thinks they need (max 10, ideally ~5). If the user has no idea or asks you
-   to propose, go to Phase 2 and present your proposal.
-   **Stop and wait for the user's reply.**
+**Done when:** sample documents are read with an exact count and the user has stated initial ideas
+or asked for a proposal.
 
-**Done when:** sample documents (up to 20) have been inspected and the user has stated their
-initial class ideas (or asked you to propose).
+## Phase 2 — Negotiation, Hierarchy, and Relations
 
-## Phase 2 — Negotiation and Inventory
+Present three mandatory sections based on the sample documents:
 
-1. Now reveal your own analysis and present a proposed class list: compare the user's proposed
-   classes (if any) against the evidence in the sampled documents:
-   - Highlight what matches directly.
-   - Point out document types present in the samples that have no class yet.
-   - Flag classes that should be merged (overlapping scope) or split (distinct lifecycle or fields).
-2. Negotiate and settle:
-   - Which classes stay (respecting the 10-class ceiling and Antbox's single-aspect-per-branch rule
-     in `references/rules.md`).
-   - In `new` mode, choose `uuid`s that do not collide with existing aspects.
-   - Naming: `uuid`: ASCII lowercase letters, digits and hyphens, starting with a letter, min 4
-     chars (no accents; never the reserved `--name--` form); it becomes the prefix of every property
-     key and cannot be renamed later. Property `name`: same alphabet, min 3. Aspect `title` min 3
-     chars (in the user's language, with optional `labels` in additional languages).
-   - Inheritance (`extends`) and cross-class relations (`uuid` / `array<uuid>` properties with
-     `target`).
-3. Present the closed inventory table (`uuid`, `title`, `extends`, one-sentence `description`) and
-   ask the user to confirm it.
-   **Stop and wait for the user's reply.**
+1. **Aspect/Class Inventory Table:** compare the user's ideas (if any) with document evidence. Flag
+   missing document types, merge candidates, and split candidates. Present a table with `uuid`,
+   `title`, `extends`, one-sentence `description`, and document evidence.
+2. **Inheritance Hierarchy:** always propose an explicit inheritance tree (`extends`), or state
+   explicitly why a flat model fits better. Check Antbox's single-aspect-per-branch rule in
+   `references/rules.md`.
+3. **Relations Map:** always list links between aspects/classes. Propose which links should be
+   typed relations (`uuid` or `array<uuid>` with `target` and `onDelete`) and which should stay text
+   references, with a short reason for each.
 
-**Done when:** the user explicitly confirms the inventory table.
+Apply naming rules early:
 
-## Phase 3 — Class-by-class Detail
+- Aspect `uuid`: ASCII lowercase letters, digits, and hyphens; start with a letter; minimum 4
+  characters; never use `--name--`. In `new` mode, avoid all existing `uuid`s.
+- Property `name`: same alphabet; minimum 3 characters.
+- Aspect `title`: minimum 3 characters, in the user's language.
 
-In `expand` mode, to change an existing aspect, start from the stored fields returned by
-`aspects.get` (`uuid`, `title`, …, `properties` — never copy `effectiveProperties` into
-`properties`). Uploading an aspect whose `uuid` already exists replaces it entirely; never remove or
-rename an existing property without explicit user confirmation, because node values under removed
-keys are dropped on the node's next update. Only include new or changed aspects in the draft.
+**Example Phase 2 output:**
 
-Work through **one class at a time** (parents before children). For each class, suggest a complete
-definition grounded in Phases 1–2 and **Stop and wait for the user's reply.** before moving on:
+```markdown
+### Inheritance hierarchy
 
-1. **Class metadata:** `uuid` (ASCII lowercase letters, digits and hyphens, starting with a letter,
-   min 4 chars, no accents, never `--name--`), `title` (min 3 chars), `description`, `scopeNote`
-   (what is included/excluded), `aliases`, `labels`, `extends`, `filters` (for example
-   `[["mimetype", "==", "application/pdf"]]`), and `refinements` tightening inherited properties.
-   Do not redeclare inherited properties; tighten them with `refinements`. Entity classes used as
-   relation targets are usually metanodes (`filters [["mimetype","==","application/vnd.antbox.metanode"]]`);
-   ancestor filters also apply to children and must not contradict.
-2. **Own properties:** for each property, propose `name` (ASCII lowercase letters, digits and
-   hyphens, starting with a letter, min 3 chars), `title`, `description`, `type` (and `arrayType`),
-   `required`, `validationList`, `validationRegex`, `defaultValue`, `readonly`, `searchable`; and
-   for relations `target`, `minItems`, `maxItems`, and `onDelete` (`restrict` by default;
-   `onDelete` `"unset"` only for optional, non-`minItems` relations — otherwise deleting the target
-   is still blocked).
-3. **Auto-filing locations:** propose `locations` and `locationPolicy` (`existing` or
-   `create-if-missing`), using `{field, format}` (LDML date patterns, printf text/number formats),
-   ending with a literal folder-only fallback. Show concrete resulting folder paths and titles for
-   2–3 of the sampled documents (for example `/Facturas/2026/2026-08-15 - Clínica Ve.pdf`).
-4. **Live draft & early validation:** keep the full draft as a JSON array in upload format (see
-   `references/aspect-reference.md`). Write it to `ontology-draft.json` locally if your client can
-   write files; otherwise keep the full JSON updated in the conversation. After each class, update
-   the draft and call `aspects.validate`. Always pass the complete cumulative draft. Show errors and
-   warnings after each call; fix all errors before the next class. `"targets unknown aspect"`
-   warnings are expected until the target class is drafted; ask about every other warning.
-5. **Automatic inbox suggestion:** after the last class, suggest (do not create — there is no MCP
-   tool for it) an inbox folder JSON, e.g.
-   `{"title":"Entrada","mimetype":"application/vnd.antbox.folder","parent":"--root--","extractProperties":["invoice","receipt","document"]}`
-   with most specific aspects first (max 10). Tell the user it can only be created after the
-   aspects are uploaded, needs embeddings enabled, applies to files placed directly in it, and costs
-   one AI call per document.
+import-case (folder, standalone)
+trade-document (base: document-number, document-date, issuer)
+├── commercial-document
+└── shipping-document
+document-line (standalone)
 
-**Done when:** every class in the inventory has been reviewed with the user and added to the draft.
+### Relations map
 
-## Phase 4 — Summary and Output
+| From | Property | Type | Target | onDelete | Reason |
+| --- | --- | --- | --- | --- | --- |
+| document-line | document | uuid | commercial-document | restrict | Prevents orphan lines |
+| shipping-document | invoice-ref | string | — | — | External invoice number may arrive before the invoice node |
+```
 
-1. Present the final summary: classes table, inheritance hierarchy, relations between classes,
-   properties per class, and auto-filing locations.
-2. Run `aspects.validate` on the complete draft until `valid` is `true` with zero errors. Resolve
-   any remaining errors with the user and display all warnings.
-3. Ask the user how to deliver the ontology:
-   - **Upload to Antbox** via `aspects.upload` (note: requires an admin API key; saves parents
-     before children and is non-atomic if a write fails midway). If `aspects.upload` returns
-     `Forbidden`, do not retry: explain an admin key is required, give the final JSON (or
-     `ontology-draft.json`) for an admin, and offer export instead. On `PartialUploadError`, report
-     `saved`/`failed`, fix the failing aspect and re-upload the full draft (saved aspects are simply
-     replaced).
-   - **Export to OWL and/or SHACL:** export via `aspects.export` with
-     `{ "format": "owl" | "shacl", "aspects": <complete draft> }` (omit `aspects` only to export
-     what is already stored, e.g. after upload); optionally ask for a `baseIri`. Save as
-     `ontology.owl.ttl` / `ontology.shacl.ttl` if you can write files, otherwise show each in a
-     `turtle` code block.
-   - **Both** upload and export.
-   **Stop and wait for the user's reply.**
+Ask the user to confirm the inventory, hierarchy, and relations map.
+**Stop and wait for the user's reply.**
 
-**Done when:** the user's chosen delivery action(s) have succeeded (or, when upload is forbidden
-without an admin key, the final JSON has been provided and any requested export has succeeded) and
-results/warnings have been reported.
+**Done when:** the user explicitly confirms the inventory table, hierarchy, and relations map.
+
+## Phase 3 — Aspect/Class Detail
+
+In `expand` mode, read stored aspects with `aspects.get` before editing them. Copy stored fields
+only; never copy `effectiveProperties` into `properties`. Uploading an existing `uuid` replaces the
+aspect completely. Ask for explicit confirmation before removing or renaming any existing property.
+
+Process **one aspect/class at a time**, parents before children. For every aspect/class, present
+**all three tables below** and **stop and wait for the user's reply**. Do not skip any table.
+
+### Table 1 — Aspect/Class Metadata
+
+Include every field: `uuid`, `title`, `description`, `scopeNote` (what is included and excluded),
+`aliases`, `labels` (optional extra languages), `extends`, `filters`, and `refinements` (tightening
+inherited properties only; never redeclare inherited properties).
+
+### Table 2 — Own Properties
+
+Use five columns: `Name`, `Title and description`, `Type`, `Constraints`, and `Examples`.
+
+- In `Constraints`, list `required`, `readonly`, `searchable`, `validationList`, `validationRegex`,
+  `defaultValue`, `target`, `minItems`, `maxItems`, and `onDelete` (`restrict` by default; `unset`
+  only for optional relations without `minItems`).
+- In `Examples`, show real values extracted from the sampled documents.
+- If the user asks for a validation Antbox does not support in aspects (for example, conditional
+  required fields or cross-field date comparisons), state clearly that it requires an Antbox feature
+  or external validation. Never promise a separate "rules phase".
+
+### Table 3 — Auto-filing Locations
+
+Use three columns: `Order`, `Template`, and `Examples` (concrete resulting paths and titles for 2–3
+sampled documents), plus `locationPolicy` (`existing` or `create-if-missing`). Order templates from
+most specific to most general, ending with a literal folder-only fallback. Remember that Antbox
+applies `locations` to files, folders, and metanodes. If the aspect/class uses no auto-filing, show
+a one-row table stating "No locations" and the reason (for example, files stay inside the parent
+process folder).
+
+**Example Phase 3 output:**
+
+```markdown
+### 1. Aspect/Class Metadata — `commercial-document`
+
+| Field | Value |
+| --- | --- |
+| `uuid` | `commercial-document` |
+| `title` | Documento Comercial |
+| `description` | Commercial document issued by a supplier or service provider. |
+| `scopeNote` | Includes proformas, goods invoices, and expense invoices. Excludes customs declarations. |
+| `aliases` | factura, proforma, fatura comercial |
+| `labels` | `pt`: Documento Comercial; `en`: Commercial Document |
+| `extends` | `trade-document` |
+| `filters` | *(inherits `mimetype == application/pdf`)* |
+| `refinements` | `trade-document:document-number` (`required: true`); `trade-document:document-date` (`required: true`) |
+
+### 2. Own Properties
+
+| Name | Title and description | Type | Constraints | Examples |
+| --- | --- | --- | --- | --- |
+| `kind` | Tipo — Commercial document subtype | `string` | `required`, `searchable`, `validationList`: `proforma`, `factura-mercadoria`, `factura-despesa` | `proforma`, `factura-mercadoria` |
+| `amount-original` | Valor original — Total in the document currency | `number` | `required` | `3866.27`, `520996.92` |
+
+### 3. Auto-filing Locations
+
+`locationPolicy`: `create-if-missing`
+
+| Order | Template | Examples |
+| --- | --- | --- |
+| 1 | `/Importações/{trade-document:document-date, yyyy}/{trade-document:document-date, yyyy-MM-dd} - {commercial-document:kind} - {trade-document:document-number}` | `/Importações/2026/2026-08-18 - factura-mercadoria - 2026A7-3.pdf` |
+| 2 | `/Importações/Em Revisão/` | `/Importações/Em Revisão/scan.pdf` |
+```
+
+### Live Draft and Incremental Validation
+
+Keep the cumulative draft as a JSON array in upload format (see `references/aspect-reference.md`).
+Save it to `ontology-draft.json` when your client can write local files; otherwise maintain the full
+JSON in the conversation. After each aspect/class, call `aspects.validate` with the full cumulative
+draft. Report all errors and warnings immediately. Fix every error before advancing. Ignore only
+`"targets unknown aspect"` warnings for aspects not yet drafted; discuss every other warning.
+
+**Done when:** every aspect/class in the confirmed inventory has been reviewed with all three tables
+and validated in the cumulative draft.
+
+## Phase 4 — Summary, Inbox, and Delivery
+
+1. **Final Summary:** show the final aspect/class table, inheritance hierarchy, relations map,
+   property counts, and auto-filing locations.
+2. **Automatic Inbox Suggestion (`extractProperties`):** suggest a folder JSON for automatic
+   extraction (do not create it; no MCP tool exists for folder creation). List up to 10 aspect UUIDs,
+   most specific first. Note that the folder requires uploaded aspects, enabled embeddings, direct
+   child files, and one AI call per newly indexed file.
+
+   **Example inbox folder JSON:**
+
+   ```json
+   {
+     "title": "Entrada",
+     "mimetype": "application/vnd.antbox.folder",
+     "parent": "--root--",
+     "extractProperties": ["commercial-document", "shipping-document", "other-document"]
+   }
+   ```
+
+3. **Final Validation:** run `aspects.validate` on the complete draft until `valid` is `true` with
+   zero errors. Display all remaining warnings.
+4. **Delivery Options:** ask the user to choose one or more delivery methods:
+   - **Upload to Antbox** via `aspects.upload`. Requires an admin account or admin API key. Saves
+     parents before children and is non-atomic. If `aspects.upload` returns `Forbidden`, do not
+     retry; inform the user, provide the Antbox JSON file, and offer export instead. On
+     `PartialUploadError`, report `saved` and `failed`, fix the failing aspect, and re-upload the
+     full draft.
+   - **Export as Antbox JSON:** write the validated array to `aspects.json` (or show it in a `json`
+     code block). Inform the user that `POST /v2/aspects/-/upload` accepts this JSON array directly
+     (admin only, topological order) and also accepts one file per aspect (`<uuid>.json`).
+   - **Export as OWL and/or SHACL:** call `aspects.export` with
+     `{ "format": "owl" | "shacl", "aspects": <complete draft> }` (and optional `baseIri`). Omit
+     `aspects` only to export stored aspects after upload. Save as `ontology.owl.ttl` or
+     `ontology.shacl.ttl` when possible, or show `turtle` code blocks.
+   - **Stop and wait for the user's reply.**
+
+**Done when:** every requested delivery action succeeds (or, when upload is forbidden, the Antbox
+JSON and any requested exports are delivered) and all results and warnings are reported.

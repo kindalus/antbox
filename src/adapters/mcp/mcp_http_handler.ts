@@ -1,9 +1,11 @@
 import type { AntboxTenant } from "api/antbox_tenant.ts";
+import { resolveTenantByName } from "api/get_tenant.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import {
 	DEFAULT_MCP_MAX_REQUEST_BODY_BYTES,
 	type McpHttpOptions,
 } from "api/http_server_configuration.ts";
+import type { UserData } from "domain/configuration/user_data.ts";
 import { Users } from "domain/users_groups/users.ts";
 import {
 	createJsonRpcErrorResponse,
@@ -401,13 +403,7 @@ function resolveRequestedTenantName(req: Request): string | undefined {
 }
 
 function resolveTenant(req: Request, tenants: AntboxTenant[]): AntboxTenant | undefined {
-	const requestedTenant = resolveRequestedTenantName(req);
-	if (!requestedTenant) return tenants[0];
-
-	const namedTenant = tenants.find((tenant) => tenant.name === requestedTenant);
-	if (namedTenant) return namedTenant;
-
-	return requestedTenant === "default" ? tenants[0] : undefined;
+	return resolveTenantByName(resolveRequestedTenantName(req), tenants);
 }
 
 function buildApiKeyAuthContext(tenantName: string, group: string): AuthenticationContext {
@@ -417,6 +413,18 @@ function buildApiKeyAuthContext(tenantName: string, group: string): Authenticati
 		principal: {
 			email: Users.API_KEY_USER_EMAIL,
 			groups: [group],
+		},
+	};
+}
+
+function buildOAuthUserAuthContext(tenantName: string, user: UserData): AuthenticationContext {
+	const groups = Array.from(new Set([user.group, ...user.groups].filter(Boolean)));
+	return {
+		tenant: tenantName,
+		mode: "Direct",
+		principal: {
+			email: user.email,
+			groups,
 		},
 	};
 }
@@ -432,11 +440,16 @@ function buildAnonymousAuthContext(tenantName: string): AuthenticationContext {
 	};
 }
 
-function buildJsonResponse(status: number, body: unknown): Response {
+function buildJsonResponse(
+	status: number,
+	body: unknown,
+	extraHeaders?: Record<string, string>,
+): Response {
 	return new Response(JSON.stringify(body), {
 		status,
 		headers: {
 			"Content-Type": "application/json",
+			...extraHeaders,
 		},
 	});
 }
@@ -576,11 +589,56 @@ export function mcpHttpHandler(
 			);
 		}
 
+		// Only the Authorization header authenticates MCP requests; cookies are always ignored.
 		const token = extractBearerToken(req);
 		let authContext = buildAnonymousAuthContext(tenant.name);
 		let toolsEnabled = false;
 
-		if (token) {
+		if (tenant.mcpOAuth) {
+			if (!token) {
+				return buildJsonResponse(
+					401,
+					createJsonRpcErrorResponse(
+						null,
+						JSON_RPC_ERROR.AUTHENTICATION_FAILED,
+						"Authentication required",
+					),
+					{ "WWW-Authenticate": tenant.mcpOAuth.wwwAuthenticateChallenge() },
+				);
+			}
+
+			const apiKeyOrErr = await tenant.apiKeysService.getApiKeyBySecret(token);
+			if (apiKeyOrErr.isRight()) {
+				authContext = buildApiKeyAuthContext(tenant.name, apiKeyOrErr.value.group);
+				toolsEnabled = true;
+			} else {
+				const oauthResult = await tenant.mcpOAuth.verifyAccessToken(token);
+				if (oauthResult.status === "ok") {
+					authContext = buildOAuthUserAuthContext(tenant.name, oauthResult.user);
+					toolsEnabled = true;
+				} else if (oauthResult.status === "insufficient_scope") {
+					return buildJsonResponse(
+						403,
+						createJsonRpcErrorResponse(
+							null,
+							JSON_RPC_ERROR.AUTHENTICATION_FAILED,
+							"Insufficient scope",
+						),
+						{ "WWW-Authenticate": tenant.mcpOAuth.wwwAuthenticateInsufficientScope() },
+					);
+				} else {
+					return buildJsonResponse(
+						401,
+						createJsonRpcErrorResponse(
+							null,
+							JSON_RPC_ERROR.AUTHENTICATION_FAILED,
+							"Invalid access token",
+						),
+						{ "WWW-Authenticate": tenant.mcpOAuth.wwwAuthenticateInvalidToken() },
+					);
+				}
+			}
+		} else if (token) {
 			const apiKeyOrErr = await tenant.apiKeysService.getApiKeyBySecret(token);
 			if (apiKeyOrErr.isLeft()) {
 				return buildJsonResponse(

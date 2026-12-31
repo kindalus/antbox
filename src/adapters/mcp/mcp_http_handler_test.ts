@@ -1,16 +1,23 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
 import { InMemoryEventBus } from "adapters/inmem/inmem_event_bus.ts";
+import { InMemoryEventStoreRepository } from "adapters/inmem/inmem_event_store_repository.ts";
 import { InMemoryNodeRepository } from "adapters/inmem/inmem_node_repository.ts";
 import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.ts";
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
+import { AuditLoggingService } from "application/audit/audit_logging_service.ts";
 import { NodeService } from "application/nodes/node_service.ts";
 import { ApiKeysService } from "application/security/api_keys_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
+import { MCP_OAUTH_SCOPE, McpOAuthService } from "application/security/mcp_oauth_service.ts";
+import { UsersService } from "application/security/users_service.ts";
+import { resolveTenantByName } from "api/get_tenant.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
+import { Users } from "domain/users_groups/users.ts";
 import type { AntboxTenant } from "api/antbox_tenant.ts";
 import type { McpHttpOptions } from "api/http_server_configuration.ts";
 import { MCP_PROTOCOL_VERSION } from "./mcp_server.ts";
@@ -981,5 +988,381 @@ describe("mcp_http_handler", () => {
 		);
 		expect(unknownPrompt.status).toBe(200);
 		expect((await unknownPrompt.json() as { error: { code: number } }).error.code).toBe(-32602);
+	});
+
+	describe("OAuth protected resource (mcpOAuth)", () => {
+		async function createOAuthFixture() {
+			const { publicKey, privateKey } = await generateKeyPair("RS256");
+			const jwks = {
+				keys: [{ ...(await exportJWK(publicKey)), alg: "RS256", kid: "oauth-key" }],
+			};
+			const tenantNames = [{ name: "vsco" }, { name: "legacy" }];
+			const resolveTenantName = (claim: string) => resolveTenantByName(claim, tenantNames)?.name;
+
+			async function buildTenant(name: string, withOAuth: boolean) {
+				const configRepo = new InMemoryConfigurationRepository();
+				const eventStore = new InMemoryEventStoreRepository();
+				const eventBus = new InMemoryEventBus();
+				const auditLoggingService = new AuditLoggingService(eventStore, eventBus);
+				const aspectHierarchy = new AspectHierarchy(configRepo);
+				const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+				const usersService = new UsersService(configRepo);
+				const apiKeysService = new ApiKeysService(configRepo);
+				const nodeService = new NodeService({
+					repository: new InMemoryNodeRepository(),
+					storage: new InMemoryStorageProvider(),
+					bus: eventBus,
+					configRepo,
+					aspectHierarchy,
+				});
+
+				const adminCtx: AuthenticationContext = {
+					tenant: name,
+					mode: "Direct",
+					principal: { email: Users.ROOT_USER_EMAIL, groups: [Groups.ADMINS_GROUP_UUID] },
+				};
+
+				const userCreated = await usersService.createUser(adminCtx, {
+					email: "ana@example.com",
+					title: "Ana Silva",
+					group: "editors",
+					groups: ["editors"],
+					hasWhatsapp: false,
+					active: true,
+				});
+				expect(userCreated.isRight()).toBe(true);
+
+				const adminUserCreated = await usersService.createUser(adminCtx, {
+					email: "boss@example.com",
+					title: "Boss Admin",
+					group: Groups.ADMINS_GROUP_UUID,
+					groups: [Groups.ADMINS_GROUP_UUID],
+					hasWhatsapp: false,
+					active: true,
+				});
+				expect(adminUserCreated.isRight()).toBe(true);
+
+				await nodeService.create(adminCtx, {
+					uuid: "editors-folder",
+					title: "Editors Folder",
+					mimetype: Nodes.FOLDER_MIMETYPE,
+					parent: Nodes.ROOT_FOLDER_UUID,
+					group: "editors",
+					permissions: {
+						group: ["Read", "Write", "Export"],
+						authenticated: [],
+						anonymous: [],
+						advanced: {},
+					},
+				});
+				await nodeService.create(adminCtx, {
+					uuid: "secret-folder",
+					title: "Secret Folder",
+					mimetype: Nodes.FOLDER_MIMETYPE,
+					parent: Nodes.ROOT_FOLDER_UUID,
+					group: Groups.ADMINS_GROUP_UUID,
+					permissions: {
+						group: ["Read", "Write", "Export"],
+						authenticated: [],
+						anonymous: [],
+						advanced: {},
+					},
+				});
+				await nodeService.createFile(
+					adminCtx,
+					new File(["editors doc"], "editors.txt", { type: "text/plain" }),
+					{ uuid: "editors-file", parent: "editors-folder" },
+				);
+				await nodeService.createFile(
+					adminCtx,
+					new File(["admin secret"], "secret.txt", { type: "text/plain" }),
+					{ uuid: "secret-file", parent: "secret-folder" },
+				);
+
+				const apiKey = await apiKeysService.createApiKey(adminCtx, {
+					title: "API Key",
+					group: "editors",
+					active: true,
+				});
+				if (apiKey.isLeft()) throw apiKey.value;
+
+				const mcpOAuth = withOAuth
+					? new McpOAuthService(
+						usersService,
+						{ type: "local", jwks },
+						{
+							tenantName: name,
+							resource: `https://${name}.lightray.example/mcp`,
+							issuer: `https://${name}.lightray.example`,
+							resolveTenantName,
+						},
+					)
+					: undefined;
+
+				const tenant = {
+					name,
+					nodeService,
+					aspectsService,
+					apiKeysService,
+					usersService,
+					auditLoggingService,
+					...(mcpOAuth ? { mcpOAuth } : {}),
+				} as unknown as AntboxTenant;
+
+				return { tenant, apiKey: apiKey.value.secret, eventStore };
+			}
+
+			const vsco = await buildTenant("vsco", true);
+			const legacy = await buildTenant("legacy", false);
+			const handler = mcpHttpHandler([vsco.tenant, legacy.tenant], {
+				allowedOrigins: ["https://app.example"],
+			});
+
+			async function signOAuthJwt(
+				overrides: Record<string, unknown> = {},
+				options: {
+					exp?: string | number;
+					iss?: string;
+					aud?: string | string[];
+				} = {},
+			): Promise<string> {
+				return new SignJWT({
+					sub: "u1",
+					email: "ana@example.com",
+					name: "Ana Silva",
+					tenant: "vsco",
+					scope: MCP_OAUTH_SCOPE,
+					token_use: "access",
+					client_id: "https://client.example/oauth/client.json",
+					...overrides,
+				})
+					.setProtectedHeader({ alg: "RS256", kid: "oauth-key" })
+					.setIssuedAt()
+					.setIssuer(options.iss ?? "https://vsco.lightray.example")
+					.setAudience(options.aud ?? "https://vsco.lightray.example/mcp")
+					.setExpirationTime(options.exp ?? "1h")
+					.sign(privateKey);
+			}
+
+			return { handler, vsco, legacy, signOAuthJwt };
+		}
+
+		it("returns 401 with WWW-Authenticate challenge when Authorization is missing and ignores Cookies", async () => {
+			const { handler, signOAuthJwt } = await createOAuthFixture();
+			const expectedChallenge =
+				'Bearer resource_metadata="https://vsco.lightray.example/.well-known/oauth-protected-resource/mcp", scope="antbox:mcp"';
+
+			const unauth = await handler(post({ headers: { "X-Tenant": "vsco" } }));
+			expect(unauth.status).toBe(401);
+			expect(unauth.headers.get("WWW-Authenticate")).toBe(expectedChallenge);
+
+			// Cookie header MUST be ignored even if it carries a valid OAuth JWT (Adenda 2)
+			const validJwt = await signOAuthJwt();
+			const withCookie = await handler(
+				post({
+					headers: {
+						"X-Tenant": "vsco",
+						Cookie: `token=${validJwt}`,
+					},
+				}),
+			);
+			expect(withCookie.status).toBe(401);
+			expect(withCookie.headers.get("WWW-Authenticate")).toBe(expectedChallenge);
+
+			// Tenant without mcpOAuth ALSO ignores cookies and stays in anonymous resource-only mode
+			const legacyWithCookie = await handler(
+				post({
+					method: "tools/list",
+					headers: {
+						"X-Tenant": "legacy",
+						Cookie: `token=${validJwt}`,
+					},
+				}),
+			);
+			expect(legacyWithCookie.status).toBe(404);
+			expect(legacyWithCookie.headers.get("WWW-Authenticate")).toBeNull();
+		});
+
+		it("authenticates valid OAuth JWT as the Antbox user (respecting Read, admin-only upload, private cacheScope, and audit email)", async () => {
+			const { handler, vsco, signOAuthJwt } = await createOAuthFixture();
+
+			// Forged groups in JWT must be ignored; Antbox uses stored user groups
+			const editorToken = await signOAuthJwt({
+				email: "ana@example.com",
+				groups: [Groups.ADMINS_GROUP_UUID],
+			});
+
+			// server/discover and tools/list keep cacheScope: "private"
+			const discover = await handler(
+				post({
+					method: "server/discover",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(discover.status).toBe(200);
+			const discoverBody = await discover.json() as {
+				result: { cacheScope: string; capabilities: Record<string, unknown> };
+			};
+			expect(discoverBody.result.cacheScope).toBe("private");
+			expect(discoverBody.result.capabilities).toHaveProperty("tools");
+
+			const toolsList = await handler(
+				post({
+					method: "tools/list",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(toolsList.status).toBe(200);
+			expect((await toolsList.json() as { result: { cacheScope: string } }).result.cacheScope)
+				.toBe("private");
+
+			// Editor can read editors-file, cannot read admin-only secret-file
+			const readable = await handler(
+				post({
+					method: "tools/call",
+					params: { name: "nodes.get", arguments: { uuid: "editors-file" } },
+					name: "nodes.get",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(readable.status).toBe(200);
+			expect((await readable.json() as { result: { isError?: boolean } }).result.isError)
+				.toBeUndefined();
+
+			const forbidden = await handler(
+				post({
+					method: "tools/call",
+					params: { name: "nodes.get", arguments: { uuid: "secret-file" } },
+					name: "nodes.get",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(forbidden.status).toBe(200);
+			expect((await forbidden.json() as { result: { isError?: boolean } }).result.isError)
+				.toBe(true);
+
+			// Non-admin cannot upload aspects
+			const editorUpload = await handler(
+				post({
+					method: "tools/call",
+					params: {
+						name: "aspects.upload",
+						arguments: {
+							aspects: [{
+								uuid: "note",
+								title: "Note",
+								description: "Note",
+								properties: [],
+							}],
+						},
+					},
+					name: "aspects.upload",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(editorUpload.status).toBe(200);
+			const editorUploadBody = await editorUpload.json() as {
+				result: { isError?: boolean; structuredContent?: { errorCode?: string } };
+			};
+			expect(editorUploadBody.result.isError).toBe(true);
+			expect(editorUploadBody.result.structuredContent?.errorCode).toBe("ForbiddenError");
+
+			// Admin user CAN upload aspects, and tenant: "default" resolves to first tenant (vsco)
+			const adminToken = await signOAuthJwt({
+				email: "boss@example.com",
+				tenant: "default",
+			});
+			const adminUpload = await handler(
+				post({
+					method: "tools/call",
+					params: {
+						name: "aspects.upload",
+						arguments: {
+							aspects: [{
+								uuid: "note",
+								title: "Note",
+								description: "Note",
+								properties: [],
+							}],
+						},
+					},
+					name: "aspects.upload",
+					token: adminToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(adminUpload.status).toBe(200);
+			expect((await adminUpload.json() as { result: { isError?: boolean } }).result.isError)
+				.toBeUndefined();
+
+			// Audit trail: verify a node created with editor's principal carries user's email, not API_KEY_USER_EMAIL
+			const origGet = vsco.tenant.nodeService.get.bind(vsco.tenant.nodeService);
+			let capturedEmail: string | undefined;
+			vsco.tenant.nodeService.get = (ctx, uuid) => {
+				capturedEmail = ctx.principal.email;
+				return origGet(ctx, uuid);
+			};
+			await handler(
+				post({
+					method: "tools/call",
+					params: { name: "nodes.get", arguments: { uuid: "editors-file" } },
+					name: "nodes.get",
+					token: editorToken,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(capturedEmail).toBe("ana@example.com");
+			expect(capturedEmail).not.toBe(Users.API_KEY_USER_EMAIL);
+		});
+
+		it("rejects invalid OAuth tokens with 401 invalid_token, missing scope with 403 insufficient_scope, and keeps API keys working", async () => {
+			const { handler, vsco, signOAuthJwt } = await createOAuthFixture();
+			const expectedInvalidToken =
+				'Bearer error="invalid_token", resource_metadata="https://vsco.lightray.example/.well-known/oauth-protected-resource/mcp"';
+			const expectedInsufficientScope =
+				'Bearer error="insufficient_scope", scope="antbox:mcp", resource_metadata="https://vsco.lightray.example/.well-known/oauth-protected-resource/mcp"';
+
+			const rejectedTokens = [
+				await signOAuthJwt({}, { aud: "antbox" }), // REST API audience
+				await signOAuthJwt({}, { iss: "https://other.example" }), // wrong issuer
+				await signOAuthJwt({ tenant: "legacy" }), // other tenant
+				await signOAuthJwt({ token_use: "id" }), // ID token
+				await signOAuthJwt({}, { exp: Math.floor(Date.now() / 1000) - 30 }), // expired
+				await signOAuthJwt({ email: Users.ROOT_USER_EMAIL }), // root email (Adenda 5)
+				await signOAuthJwt({ email: "ghost@example.com" }), // unknown user
+				"not-an-api-key-or-jwt",
+			];
+
+			for (const token of rejectedTokens) {
+				const res = await handler(
+					post({ token, headers: { "X-Tenant": "vsco" } }),
+				);
+				expect(res.status).toBe(401);
+				expect(res.headers.get("WWW-Authenticate")).toBe(expectedInvalidToken);
+			}
+
+			// Missing scope -> 403 insufficient_scope
+			const noScopeToken = await signOAuthJwt({ scope: "openid profile" });
+			const scopeRes = await handler(
+				post({ token: noScopeToken, headers: { "X-Tenant": "vsco" } }),
+			);
+			expect(scopeRes.status).toBe(403);
+			expect(scopeRes.headers.get("WWW-Authenticate")).toBe(expectedInsufficientScope);
+
+			// API key continues working on the same OAuth-enabled tenant
+			const apiKeyRes = await handler(
+				post({
+					method: "tools/list",
+					token: vsco.apiKey,
+					headers: { "X-Tenant": "vsco" },
+				}),
+			);
+			expect(apiKeyRes.status).toBe(200);
+		});
 	});
 });

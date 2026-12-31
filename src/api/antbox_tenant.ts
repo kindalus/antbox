@@ -17,6 +17,7 @@ import type { ConfigurationRepository } from "domain/configuration/configuration
 import type { NotificationsService } from "application/notifications/notifications_service.ts";
 import type { UserPreferencesService } from "application/preferences/user_preferences_service.ts";
 import type { ExternalLoginService } from "application/security/external_login_service.ts";
+import type { McpOAuthService } from "application/security/mcp_oauth_service.ts";
 import type { TenantLimits } from "domain/metrics/tenant_limits.ts";
 
 export interface AntboxTenant {
@@ -44,6 +45,7 @@ export interface AntboxTenant {
 	notificationsService: NotificationsService;
 	userPreferencesService: UserPreferencesService;
 	externalLoginService: ExternalLoginService;
+	mcpOAuth?: McpOAuthService;
 	ragService?: RAGService;
 	metricsService: import("application/metrics/metrics_service.ts").MetricsService;
 

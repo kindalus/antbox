@@ -317,23 +317,207 @@ paths:
                         description: JSON-RPC 2.0 error response
             "401":
                description: >-
-                  Invalid presented bearer credential, or authentication supplied via
-                  query parameters, which MCP does not accept. A request with no
-                  bearer token is accepted in anonymous resources-only mode.
+                  Invalid or missing bearer credential (when `mcpOAuth` is configured
+                  for the tenant, missing or invalid tokens include a
+                  `WWW-Authenticate: Bearer` header pointing to the Protected Resource
+                  Metadata URL), or authentication supplied via query parameters.
+                  Without `mcpOAuth`, a request with no bearer token runs in anonymous
+                  resources-only mode.
+               headers:
+                  WWW-Authenticate:
+                     description: >-
+                        Present when `mcpOAuth` is configured on the tenant, advertising
+                        `resource_metadata` (and `error="invalid_token"` when a presented
+                        token fails validation).
+                     schema:
+                        type: string
                content:
                   application/json:
                      schema:
                         type: object
             "403":
-               description: Origin header present but not in the server-side allowlist
+               description: >-
+                  Origin header present but not in the server-side allowlist, or valid
+                  OAuth access token missing the required `antbox:mcp` scope (includes
+                  `WWW-Authenticate: Bearer error="insufficient_scope"`).
+               headers:
+                  WWW-Authenticate:
+                     description: Present when an OAuth access token lacks the `antbox:mcp` scope.
+                     schema:
+                        type: string
             "404":
                description: Unknown method; JSON-RPC error -32601
                content:
                   application/json:
                      schema:
                         type: object
+            "405":
+               description: "Unsupported HTTP method on `/mcp`; includes `Allow: POST`"
+               headers:
+                  Allow:
+                     schema:
+                        type: string
+                        example: POST
             "413":
                description: Request body exceeds the configured request-body limit; rejected before JSON parsing
+   /.well-known/oauth-protected-resource:
+      servers:
+         - url: /
+           description: RFC 9728 Protected Resource Metadata is mounted at the server root
+      get:
+         tags:
+            - mcp
+         summary: OAuth Protected Resource Metadata (RFC 9728)
+         operationId: getOAuthProtectedResourceMetadata
+         description: >-
+            Public RFC 9728 metadata describing the tenant's MCP OAuth resource URL,
+            authorization server(s), and supported scopes. Returns 404 when the
+            resolved tenant does not configure `mcpOAuth`.
+         security:
+            - {}
+         parameters:
+            - in: header
+              name: X-Tenant
+              required: false
+              schema:
+                 type: string
+              description: Exact configured tenant name.
+            - in: query
+              name: x-tenant
+              required: false
+              schema:
+                 type: string
+              description: Exact configured tenant name. Takes precedence over X-Tenant if provided.
+         responses:
+            "200":
+               description: OAuth Protected Resource Metadata for the tenant
+               headers:
+                  Cache-Control:
+                     schema:
+                        type: string
+                        example: public, max-age=300
+                  Access-Control-Allow-Origin:
+                     schema:
+                        type: string
+                        example: "*"
+               content:
+                  application/json:
+                     schema:
+                        type: object
+                        required:
+                           - resource
+                           - authorization_servers
+                           - scopes_supported
+                           - bearer_methods_supported
+                           - resource_name
+                        properties:
+                           resource:
+                              type: string
+                              format: uri
+                              example: https://vsco.lightray.example/mcp
+                           authorization_servers:
+                              type: array
+                              items:
+                                 type: string
+                                 format: uri
+                              example:
+                                 - https://vsco.lightray.example
+                           scopes_supported:
+                              type: array
+                              items:
+                                 type: string
+                              example:
+                                 - antbox:mcp
+                           bearer_methods_supported:
+                              type: array
+                              items:
+                                 type: string
+                              example:
+                                 - header
+                           resource_name:
+                              type: string
+                              example: Antbox (vsco)
+            "404":
+               description: Tenant not found or `mcpOAuth` is not configured for the tenant
+   /.well-known/oauth-protected-resource/mcp:
+      servers:
+         - url: /
+           description: RFC 9728 Protected Resource Metadata for `/mcp` is mounted at the server root
+      get:
+         tags:
+            - mcp
+         summary: OAuth Protected Resource Metadata for MCP (RFC 9728)
+         operationId: getMcpOAuthProtectedResourceMetadata
+         description: >-
+            Public RFC 9728 metadata for the `/mcp` resource (same payload as
+            `/.well-known/oauth-protected-resource`). Returns 404 when the resolved
+            tenant does not configure `mcpOAuth`.
+         security:
+            - {}
+         parameters:
+            - in: header
+              name: X-Tenant
+              required: false
+              schema:
+                 type: string
+              description: Exact configured tenant name.
+            - in: query
+              name: x-tenant
+              required: false
+              schema:
+                 type: string
+              description: Exact configured tenant name. Takes precedence over X-Tenant if provided.
+         responses:
+            "200":
+               description: OAuth Protected Resource Metadata for the tenant's MCP endpoint
+               headers:
+                  Cache-Control:
+                     schema:
+                        type: string
+                        example: public, max-age=300
+                  Access-Control-Allow-Origin:
+                     schema:
+                        type: string
+                        example: "*"
+               content:
+                  application/json:
+                     schema:
+                        type: object
+                        required:
+                           - resource
+                           - authorization_servers
+                           - scopes_supported
+                           - bearer_methods_supported
+                           - resource_name
+                        properties:
+                           resource:
+                              type: string
+                              format: uri
+                              example: https://vsco.lightray.example/mcp
+                           authorization_servers:
+                              type: array
+                              items:
+                                 type: string
+                                 format: uri
+                              example:
+                                 - https://vsco.lightray.example
+                           scopes_supported:
+                              type: array
+                              items:
+                                 type: string
+                              example:
+                                 - antbox:mcp
+                           bearer_methods_supported:
+                              type: array
+                              items:
+                                 type: string
+                              example:
+                                 - header
+                           resource_name:
+                              type: string
+                              example: Antbox (vsco)
+            "404":
+               description: Tenant not found or `mcpOAuth` is not configured for the tenant
    /metrics/storage:
       get:
          tags:

@@ -1,6 +1,9 @@
 import { describe, it } from "bdd";
 import { expect } from "expect";
 import { SERVER_HEADER_VALUE } from "shared/app_metadata.ts";
+import { InMemoryConfigurationRepository } from "adapters/inmem/inmem_configuration_repository.ts";
+import { McpOAuthService } from "application/security/mcp_oauth_service.ts";
+import { UsersService } from "application/security/users_service.ts";
 import type { AntboxTenant } from "api/antbox_tenant.ts";
 import { MCP_PROTOCOL_VERSION } from "adapters/mcp/mcp_server.ts";
 import { Hono } from "hono";
@@ -193,6 +196,73 @@ describe("hono server", () => {
 		expect((await request("/openapi.yaml")).status).toBe(200);
 		expect((await request("/mcp", { method: "POST", body: "{}" })).status).not.toBe(404);
 		expect((await request("/webdav/default/", { method: "PROPFIND" })).status).not.toBe(404);
+	});
+
+	it("serves RFC 9728 OAuth Protected Resource Metadata per tenant and returns 404 without mcpOAuth", async () => {
+		const usersService = new UsersService(new InMemoryConfigurationRepository());
+		const vscoOAuth = new McpOAuthService(
+			usersService,
+			{ type: "local", jwks: { keys: [] } },
+			{
+				tenantName: "vsco",
+				resource: "https://vsco.lightray.example/mcp",
+				issuer: "https://vsco.lightray.example",
+			},
+		);
+		const vsco = {
+			...fakeTenant(),
+			name: "vsco",
+			mcpOAuth: vscoOAuth,
+		} as unknown as AntboxTenant;
+		const plain = { ...fakeTenant(), name: "plain" } as unknown as AntboxTenant;
+		const fetch = createFetch([vsco, plain], () => Promise.resolve());
+
+		const expectedBody = {
+			resource: "https://vsco.lightray.example/mcp",
+			authorization_servers: ["https://vsco.lightray.example"],
+			scopes_supported: ["antbox:mcp"],
+			bearer_methods_supported: ["header"],
+			resource_name: "Antbox (vsco)",
+		};
+
+		for (
+			const path of [
+				"/.well-known/oauth-protected-resource",
+				"/.well-known/oauth-protected-resource/mcp",
+			]
+		) {
+			const res = await fetch(
+				new Request(`http://localhost${path}`, { headers: { "X-Tenant": "vsco" } }),
+			);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("application/json");
+			expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
+			expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+			expect(await res.json()).toEqual(expectedBody);
+
+			// Query parameter tenant selection works identically
+			const byQuery = await fetch(new Request(`http://localhost${path}?x-tenant=vsco`));
+			expect(byQuery.status).toBe(200);
+			expect(await byQuery.json()).toEqual(expectedBody);
+
+			// Tenant without mcpOAuth -> 404
+			const noOAuth = await fetch(
+				new Request(`http://localhost${path}`, { headers: { "X-Tenant": "plain" } }),
+			);
+			expect(noOAuth.status).toBe(404);
+
+			// Unknown tenant -> 404
+			const unknown = await fetch(
+				new Request(`http://localhost${path}`, { headers: { "X-Tenant": "missing" } }),
+			);
+			expect(unknown.status).toBe(404);
+		}
+
+		// CORS wildcard is NOT applied on /mcp
+		const mcpRes = await fetch(
+			new Request("http://localhost/mcp", { method: "POST", body: "{}" }),
+		);
+		expect(mcpRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
 	});
 
 	it("routes every WebDAV verb to the WebDAV handler with a raw body", async () => {

@@ -62,17 +62,68 @@ rejected with HTTP 400 and JSON-RPC error `-32020` (`HeaderMismatch`).
 
 ## Authentication and tenant selection
 
-- Bearer auth: `Authorization: Bearer <token>`, where `<token>` is an Antbox API key secret
+- Bearer auth: `Authorization: Bearer <token>`, where `<token>` is either an Antbox API key secret
+  or (when `[tenants.mcpOAuth]` is configured) an OAuth 2.1 RS256 access token
 - A valid bearer token exposes tools, prompts, and resources
 - An invalid bearer token is rejected with HTTP 401
-- Without a bearer token the endpoint runs in resource-only mode and does not advertise tools or
-  prompts
-- Cookie auth and query auth are not accepted on this endpoint
+- Without a bearer token:
+  - When `[tenants.mcpOAuth]` is **not** configured, the endpoint runs in anonymous resource-only
+    mode and does not advertise tools or prompts
+  - When `[tenants.mcpOAuth]` **is** configured, the endpoint returns HTTP 401 with a
+    `WWW-Authenticate` challenge pointing to Protected Resource Metadata so MCP clients initiate
+    OAuth
+- Cookie auth and query auth are never accepted on `/mcp` (`Cookie` headers are always ignored)
 - Tenant selection uses `X-Tenant: <tenant-name>` or `?x-tenant=<tenant-name>`
-- The tenant name must match a configured tenant `name` exactly (for example `demo`, `sandbox`,
-  `production`); if omitted, the first configured tenant is used
+- The tenant name must match a configured tenant `name` exactly (or `"default"`, which resolves to
+  the first configured tenant when no tenant is named `"default"`); if omitted, the first configured
+  tenant is used
 
 Capabilities are computed per request from that request's authentication.
+
+## OAuth
+
+Tenants can enable OAuth 2.1 resource-server support on `/mcp` with an optional `[tenants.mcpOAuth]`
+table in `config.toml` (or `[mcpOAuth]` in `tenants.d/<name>.toml`):
+
+```toml
+[tenants.mcpOAuth]
+resource = "https://vsco.lightray.example/mcp"
+issuer = "https://vsco.lightray.example"
+jwks = "http://localhost:8099/.well-known/jwks.json" # optional; defaults to tenant/server jwks
+```
+
+When `[tenants.mcpOAuth]` is configured:
+
+- **Protected Resource Metadata (RFC 9728):** `GET /.well-known/oauth-protected-resource/mcp` and
+  `GET /.well-known/oauth-protected-resource` return:
+
+  ```json
+  {
+  	"resource": "https://vsco.lightray.example/mcp",
+  	"authorization_servers": ["https://vsco.lightray.example"],
+  	"scopes_supported": ["antbox:mcp"],
+  	"bearer_methods_supported": ["header"],
+  	"resource_name": "Antbox (vsco)"
+  }
+  ```
+
+  Responses carry `Cache-Control: public, max-age=300` and `Access-Control-Allow-Origin: *` (only on
+  these metadata endpoints). Tenants without `mcpOAuth` return HTTP 404.
+- **Unauthenticated challenge:** requests to `/mcp` without a Bearer token return HTTP 401 with
+  `WWW-Authenticate: Bearer resource_metadata="<resource-origin>/.well-known/oauth-protected-resource/mcp", scope="antbox:mcp"`.
+- **Access token validation:** Bearer JWTs are verified against `mcpOAuth.jwks` (or the
+  tenant/server `jwks`) using `RS256` with `exp` required, `iss == mcpOAuth.issuer`, `aud` matching
+  `mcpOAuth.resource` (string or array), `token_use == "access"`, `scope` containing `antbox:mcp`,
+  and `tenant` resolving to the request's tenant (`"default"` maps to the first tenant). The local
+  Antbox user is resolved by `email` (must exist, be active, and never be a built-in account such as
+  `root@antbox.io`), and groups always come from the stored user record.
+- **Errors:** invalid/expired tokens or unknown/inactive users return HTTP 401 with
+  `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="..."`. Valid tokens missing
+  the `antbox:mcp` scope return HTTP 403 with
+  `WWW-Authenticate: Bearer error="insufficient_scope", scope="antbox:mcp", resource_metadata="..."`.
+- **API keys, cookies, passthrough, and audit:** API keys continue to work alongside OAuth; cookies
+  are ignored; access tokens are never forwarded to agents or features; and audit events record the
+  authenticated user's email instead of `apikey@antbox.io`.
 
 ## Origin policy
 
@@ -114,9 +165,9 @@ A notification that the server accepts returns HTTP 202 with no body.
 | Missing or invalid `_meta` metadata                                   | 400  | `-32602`                                  |
 | Resource not found                                                    | 200  | `-32602`                                  |
 | Unknown method                                                        | 404  | `-32601`                                  |
-| Invalid `Origin`                                                      | 403  | —                                         |
+| Invalid `Origin` or missing `antbox:mcp` OAuth scope                  | 403  | — (`WWW-Authenticate` on OAuth scope)     |
 | Request body over `mcpMaxRequestBodyBytes`                            | 413  | —                                         |
-| Invalid bearer token                                                  | 401  | —                                         |
+| Invalid or missing bearer token (with `mcpOAuth`)                     | 401  | — (`WWW-Authenticate` with `mcpOAuth`)    |
 | Accepted notification                                                 | 202  | no body                                   |
 
 Tool business failures are returned as results with `isError: true`, not as JSON-RPC errors.

@@ -16,6 +16,7 @@ import extensionsRouter from "adapters/hono/extensions_v2_router.ts";
 import templatesRouter from "adapters/hono/templates_v2_router.ts";
 import docsRouter from "adapters/hono/docs_v2_router.ts";
 import mcpRouter from "adapters/hono/mcp_v2_router.ts";
+import oauthProtectedResourceRouter from "adapters/hono/oauth_protected_resource_router.ts";
 import workflowsRouter from "adapters/hono/workflows_v2_router.ts";
 import articlesRouter from "adapters/hono/articles_v2_router.ts";
 import auditRouter from "adapters/hono/audit_v2_router.ts";
@@ -161,6 +162,7 @@ function createApp(
 	v2.route("/", metricsRouter(tenants));
 
 	app.route("/v2", v2);
+	app.route("/", oauthProtectedResourceRouter(tenants));
 	app.route("/", mcpRouter(tenants, mcpOptions));
 	app.route("/", webdavRouter(tenants));
 

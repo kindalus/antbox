@@ -467,6 +467,23 @@ describe("setupTenants", () => {
 				.setExpirationTime("1h")
 				.sign(privateKey);
 			expect((await acme.externalLoginService.resolvePrincipal(mcpToken)).isLeft()).toBe(true);
+
+			// vsco has mcpOAuth wired using server jwks fallback; acme does not
+			expect(vsco.mcpOAuth).toBeDefined();
+			expect(acme.mcpOAuth).toBeUndefined();
+			const validMcpOAuthToken = await new SignJWT({
+				email: "ana@example.com",
+				tenant: "vsco",
+				scope: "antbox:mcp",
+				token_use: "access",
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuedAt()
+				.setIssuer("https://vsco.lightray.example")
+				.setAudience("https://vsco.lightray.example/mcp")
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			expect((await vsco.mcpOAuth!.verifyAccessToken(validMcpOAuthToken)).status).toBe("ok");
 		} finally {
 			await fs.unlink(jwksPath);
 		}

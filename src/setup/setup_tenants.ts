@@ -45,6 +45,7 @@ import { SessionWorkspaceStore } from "application/ai/session_workspace.ts";
 import { NotificationsService } from "application/notifications/notifications_service.ts";
 import { UserPreferencesService } from "application/preferences/user_preferences_service.ts";
 import { ExternalLoginService } from "application/security/external_login_service.ts";
+import { McpOAuthService } from "application/security/mcp_oauth_service.ts";
 import { RAGService } from "application/ai/rag_service.ts";
 import { MetricsService } from "application/metrics/metrics_service.ts";
 import { TenantLimitsGuard } from "application/metrics/tenant_limits_guard.ts";
@@ -293,6 +294,18 @@ async function setupTenant(
 		requireTenantClaim: externalTokens.requireTenantClaim,
 		forbiddenAudiences: mcpResourceAudiences,
 	});
+	const mcpOAuth = cfg.mcpOAuth
+		? new McpOAuthService(
+			usersService,
+			cfg.mcpOAuth.jwks ? await loadJwks(cfg.mcpOAuth.jwks) : externalJwks,
+			{
+				tenantName: cfg.name,
+				resource: cfg.mcpOAuth.resource,
+				issuer: cfg.mcpOAuth.issuer,
+				resolveTenantName,
+			},
+		)
+		: undefined;
 	const aspectsService = new AspectsService(configRepo, {
 		hierarchy: aspectHierarchy,
 		findNodesPage: async (filters: NodeFilters, pageSize: number, pageToken: number) => {
@@ -417,6 +430,7 @@ async function setupTenant(
 		aspectsService,
 		auditLoggingService,
 		externalLoginService,
+		...(mcpOAuth ? { mcpOAuth } : {}),
 		featuresService,
 		groupsService,
 		metricsService,

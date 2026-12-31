@@ -24,6 +24,16 @@ export function geminiUsageToTokenUsage(
 	};
 }
 
+const OCR_MARKDOWN_PROMPT = [
+	"Convert this document or image into faithful, clean Markdown.",
+	"Rules:",
+	"- Transcribe all text verbatim in its original language. Do not summarize, paraphrase, translate, or omit any content.",
+	"- Preserve the exact spelling, numbers, dates, identifiers, currency symbols, URLs, emails, and punctuation.",
+	"- Preserve document structure and reading order using Markdown: headings, paragraphs, bullet/numbered lists, and Markdown tables.",
+	"- If any text is illegible or cut off, write [illegible] rather than guessing.",
+	"- Return only the Markdown content, with no preamble, commentary, or wrapping code fences.",
+].join("\n");
+
 /**
  * GeminiOCRProvider - Uses Google Gemini multimodal models for OCR.
  *
@@ -60,8 +70,7 @@ export class GeminiOCRProvider implements OCRProvider {
 						role: "user",
 						parts: [
 							{
-								text:
-									"Extract all text content from this document or image. Return only the extracted text, preserving structure where possible.",
+								text: OCR_MARKDOWN_PROMPT,
 							},
 							{
 								inlineData: {

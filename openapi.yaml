@@ -2073,7 +2073,11 @@ paths:
                            type: string
          responses:
             "200":
-               description: Node copied
+               description: Node copied. Returns the new node's metadata; when its aspects define locations, `parent` and `title` are those chosen by filing, which may differ from `to`.
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/NodeMetadata"
             default:
                $ref: "#/components/responses/Error"
    "/nodes/{uuid}/-/duplicate":

@@ -122,13 +122,20 @@ export class RAGService {
 		this.#retry = options.retry ?? {};
 		this.#queue = new IndexingQueue(
 			(uuid, request) => this.#runJob(uuid, request),
-			(a, b) => ({
-				contentChanged: a.contentChanged || b.contentChanged,
-				publish: a.publish || b.publish,
-				tenant: b.tenant,
-				actor: b.actor,
-				actorGroups: b.actor === a.actor ? (b.actorGroups ?? a.actorGroups) : b.actorGroups,
-			}),
+			(a, b) => {
+				const keepA = b.actorGroups === undefined && a.actorGroups !== undefined;
+				return {
+					contentChanged: a.contentChanged || b.contentChanged,
+					publish: a.publish || b.publish,
+					tenant: b.tenant,
+					actor: keepA ? a.actor : b.actor,
+					actorGroups: keepA
+						? a.actorGroups
+						: b.actor === a.actor
+						? (b.actorGroups ?? a.actorGroups)
+						: b.actorGroups,
+				};
+			},
 			options.concurrency ?? DEFAULT_CONCURRENCY,
 		);
 

@@ -26,6 +26,7 @@ import type { ChatMessage } from "domain/ai/chat_message.ts";
 import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
 import { EmbeddingUpdatedEvent } from "domain/nodes/embedding_updated_event.ts";
 import { NodeUpdatedEvent } from "domain/nodes/node_updated_event.ts";
+import { NodeCreatedEvent } from "domain/nodes/node_created_event.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
@@ -2326,5 +2327,270 @@ describe("Folder extractProperties and propertiesExtraction summary (E2)", () =>
 			reason: "validation_failed",
 			rejectedTargets: [expect.objectContaining({ aspect: "invoice", reason: "invalid" })],
 		});
+	});
+
+	it("does not elevate Action contexts to admins (G2), preserves uploader groups over system writes in RAGService and skips root without actorGroups (G3)", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			bus,
+			agentsEngine,
+			extractionService,
+		} = await createFixture();
+
+		const ragService = new RAGService(
+			bus,
+			repository,
+			nodeService,
+			new DeterministicEmbeddingsProvider(128),
+			new TextOCRProvider(),
+		);
+		extractionService.subscribeToEvents(bus);
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "memo",
+			title: "Memo",
+			description: "Memo",
+			filters: [],
+			properties: [],
+		});
+
+		const inbox = (await nodeService.create(adminCtx, {
+			title: "Action Inbox",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: Nodes.FOLDER_MIMETYPE,
+			group: "editors",
+			extractProperties: ["memo"],
+			permissions: {
+				group: ["Read", "Write", "Export"],
+				authenticated: [],
+				anonymous: [],
+				advanced: {},
+			},
+		})).right;
+
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({ role: "model", parts: [{ text: '{"aspect":"memo","properties":{}}' }] }),
+			);
+
+		// G2: Action context with [admins] (like FeaturesEngine.#actionContext) omits actorGroups
+		// so automatic extraction resolves the user's real groups ["editors"] via UsersService.
+		const elevatedActionCtx: AuthenticationContext = {
+			tenant: "test",
+			mode: "Action",
+			principal: {
+				email: userCtx.principal.email,
+				groups: [Groups.ADMINS_GROUP_UUID],
+			},
+		};
+		await nodeService.createFile(
+			elevatedActionCtx,
+			new File(["Action uploaded text"], "action-doc.txt", { type: "text/plain" }),
+			{ title: "action-doc.txt", parent: inbox.uuid },
+		);
+
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+
+		expect(agentsEngine.calls).toHaveLength(1);
+		expect(agentsEngine.calls[0].ctx.principal.email).toBe(userCtx.principal.email);
+		expect(agentsEngine.calls[0].ctx.principal.groups).toEqual(["editors"]);
+		expect(agentsEngine.calls[0].ctx.principal.groups).not.toContain(Groups.ADMINS_GROUP_UUID);
+
+		// G3a: System root EmbeddingCreatedEvent without actorGroups is skipped
+		const sysFile = (await nodeService.createFile(
+			userCtx,
+			new File(["Sys text"], "sys-doc.txt", { type: "text/plain" }),
+			{ title: "sys-doc.txt", parent: inbox.uuid },
+		)).right;
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+		const callsBeforeSystemRoot = agentsEngine.calls.length;
+
+		bus.publish(new EmbeddingCreatedEvent(Users.ROOT_USER_EMAIL, "test", sysFile.uuid));
+		await Promise.resolve();
+		await extractionService.idle();
+		expect(agentsEngine.calls).toHaveLength(callsBeforeSystemRoot);
+
+		// G3b: In RAGService queue merge, a system root NodeUpdatedEvent without actorGroups
+		// does not overwrite the uploader's actor/actorGroups from a pending NodeCreatedEvent.
+		const mergedFile = (await nodeService.createFile(
+			userCtx,
+			new File(["Merged text"], "merged-doc.txt", { type: "text/plain" }),
+			{ title: "merged-doc.txt", parent: inbox.uuid },
+		)).right;
+		// Immediately publish a system root update (no actorGroups) before the queue drains
+		bus.publish(
+			new NodeUpdatedEvent(Users.ROOT_USER_EMAIL, "test", {
+				uuid: mergedFile.uuid,
+				mimetype: mergedFile.mimetype,
+				oldValues: {},
+				newValues: { description: "system-touch" },
+			}),
+		);
+		// Also test direct queue merge when both events arrive in the same tick
+		const directNode = (await nodeService.create(adminCtx, {
+			title: "Direct Merge",
+			parent: inbox.uuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		await repository.saveContent(directNode.uuid, { markdown: "Direct merge body" });
+		await repository.deleteEmbedding(directNode.uuid);
+		bus.publish(new NodeCreatedEvent(userCtx.principal.email, "test", directNode, ["editors"]));
+		bus.publish(
+			new NodeUpdatedEvent(Users.ROOT_USER_EMAIL, "test", {
+				uuid: directNode.uuid,
+				mimetype: directNode.mimetype,
+				oldValues: {},
+				newValues: { description: "root-system" },
+			}),
+		);
+
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+		await Promise.resolve();
+		await ragService.idle();
+		await Promise.resolve();
+		await extractionService.idle();
+
+		const lastCalls = agentsEngine.calls.slice(callsBeforeSystemRoot);
+		expect(lastCalls.length).toBeGreaterThanOrEqual(1);
+		for (const call of lastCalls) {
+			expect(call.ctx.principal.email).toBe(userCtx.principal.email);
+			expect(call.ctx.principal.groups).toEqual(["editors"]);
+			expect(call.ctx.principal.groups).not.toContain(Groups.ADMINS_GROUP_UUID);
+		}
+	});
+
+	it("handles object subpaths as indeterminate and readonly empty properties as strict in Step 0.3 (G4), and skips saving summary when final update fails due to lock/permission (G6)", async () => {
+		const {
+			aspectsService,
+			nodeService,
+			repository,
+			agentsEngine,
+			extractionService,
+			inboxUuid,
+		} = await createFixture();
+
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "obj-inv",
+			title: "Object Invoice",
+			description: "Object filter aspect",
+			filters: [["obj-inv:meta.kind", "==", "tax"]],
+			properties: [{ name: "meta", title: "Meta", type: "object", required: true }],
+		});
+		await aspectsService.createAspect(adminCtx, {
+			uuid: "ro-inv",
+			title: "Readonly Invoice",
+			description: "Readonly filter aspect",
+			filters: [["ro-inv:flag", "==", "yes"]],
+			properties: [{ name: "flag", title: "Flag", type: "string", readonly: true }],
+		});
+
+		// G4a: empty readonly property is NOT indeterminate -> rejected in Step 0.3 with "filters"
+		const roDoc = (await nodeService.create(userCtx, {
+			title: "RO Filter Doc",
+			parent: inboxUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		await repository.saveContent(roDoc.uuid, { markdown: "Flag yes" });
+		const roFiltered = await extractionService.extract(userCtx, roDoc.uuid, ["ro-inv"]);
+		expect(roFiltered.right).toMatchObject({
+			status: "no_candidates",
+			rejectedTargets: [{ aspect: "ro-inv", reason: "filters" }],
+		});
+		expect(agentsEngine.calls).toHaveLength(0);
+
+		// G4b: object subpath on empty property passes Step 0.3, applies when matching, rejects in Step 3 when not
+		const okObjDoc = (await nodeService.create(userCtx, {
+			title: "Obj Ok",
+			parent: inboxUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		await repository.saveContent(okObjDoc.uuid, { markdown: "Tax doc" });
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({
+					role: "model",
+					parts: [{
+						text: JSON.stringify({
+							aspect: "obj-inv",
+							properties: { "obj-inv:meta": { kind: "tax" } },
+						}),
+					}],
+				}),
+			);
+		const objApplied = await extractionService.extract(userCtx, okObjDoc.uuid, ["obj-inv"]);
+		expect(objApplied.right).toMatchObject({
+			status: "applied",
+			aspect: "obj-inv",
+			filled: { "obj-inv:meta": { kind: "tax" } },
+		});
+
+		const badObjDoc = (await nodeService.create(userCtx, {
+			title: "Obj Bad",
+			parent: inboxUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		await repository.saveContent(badObjDoc.uuid, { markdown: "Other doc" });
+		agentsEngine.handler = () =>
+			Promise.resolve(
+				right({
+					role: "model",
+					parts: [{
+						text: JSON.stringify({
+							aspect: "obj-inv",
+							properties: { "obj-inv:meta": { kind: "other" } },
+						}),
+					}],
+				}),
+			);
+		const objRejected = await extractionService.extract(userCtx, badObjDoc.uuid, ["obj-inv"]);
+		expect(objRejected.right).toMatchObject({
+			status: "no_match",
+			modelChoice: "obj-inv",
+			reason: "validation_failed",
+			rejectedTargets: [expect.objectContaining({ aspect: "obj-inv", reason: "invalid" })],
+		});
+
+		// G6: node locked during the model call -> final update fails with lock error,
+		// and propertiesExtraction is NOT written silently
+		const lockDuringDoc = (await nodeService.create(userCtx, {
+			title: "Lock Mid Extraction",
+			parent: inboxUuid,
+			mimetype: Nodes.META_NODE_MIMETYPE,
+		})).right;
+		await repository.saveContent(lockDuringDoc.uuid, { markdown: "Tax doc" });
+		agentsEngine.handler = async () => {
+			await nodeService.lock(adminCtx, lockDuringDoc.uuid);
+			return right({
+				role: "model",
+				parts: [{
+					text: JSON.stringify({
+						aspect: "obj-inv",
+						properties: { "obj-inv:meta": { kind: "tax" } },
+					}),
+				}],
+			});
+		};
+		const lockMidRes = await extractionService.extract(userCtx, lockDuringDoc.uuid, ["obj-inv"]);
+		expect(lockMidRes.right).toMatchObject({
+			status: "failed",
+			reason: "update_failed",
+		});
+		expect((await nodeService.get(adminCtx, lockDuringDoc.uuid)).right.propertiesExtraction)
+			.toBeUndefined();
 	});
 });

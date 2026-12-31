@@ -704,7 +704,7 @@ export class PostgresNodeRepository implements NodeRepository {
 				UPDATE nodes
 				SET body = jsonb_set(body, '{propertiesExtraction}', ${
 				JSON.stringify(summary)
-			}::jsonb, true)
+			}::text::jsonb, true)
 				WHERE uuid = ${uuid}
 				RETURNING uuid
 			`;

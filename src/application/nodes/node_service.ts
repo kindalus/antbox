@@ -115,7 +115,14 @@ const NodeMetadataInputSchema = z.object({
 
 const MAX_FOLDER_EXTRACT_PROPERTIES = 10;
 
-function actorGroupsOf(ctx: AuthenticationContext): string[] {
+function actorGroupsOf(ctx: AuthenticationContext): string[] | undefined {
+	if (
+		ctx.mode === "Action" ||
+		ctx.principal.email === Users.WORKFLOW_INSTANCE_USER_EMAIL ||
+		ctx.principal.email === Users.LOCK_SYSTEM_USER_EMAIL
+	) {
+		return undefined;
+	}
 	const groups = ctx.principal.groups ?? [];
 	return [...new Set(groups.filter((g): g is string => typeof g === "string" && g.length > 0))];
 }
@@ -1360,10 +1367,6 @@ export class NodeService {
 			);
 		}
 
-		const modifiableOrErr = this.#checkModifiable(ctx, nodeOrErr.value, currentParentOrErr.value);
-		if (modifiableOrErr.isLeft()) {
-			return left(modifiableOrErr.value);
-		}
 		if (Nodes.isFolder(nodeOrErr.value) && metadata.permissions != null) {
 			const aclAllowedOrErr = this.authorizationService.isPrincipalAllowedTo(
 				ctx,
@@ -1373,6 +1376,10 @@ export class NodeService {
 			if (aclAllowedOrErr.isLeft()) {
 				return left(aclAllowedOrErr.value);
 			}
+		}
+		const modifiableOrErr = this.#checkModifiable(ctx, nodeOrErr.value, currentParentOrErr.value);
+		if (modifiableOrErr.isLeft()) {
+			return left(modifiableOrErr.value);
 		}
 
 		if (

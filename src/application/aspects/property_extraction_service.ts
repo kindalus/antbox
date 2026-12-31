@@ -231,6 +231,11 @@ export class PropertyExtractionService {
 						),
 					),
 				];
+			} else if (userEmail === Users.ROOT_USER_EMAIL) {
+				Logger.info(
+					`PropertyExtraction: skipping system root write for node ${evt.payload.uuid}`,
+				);
+				return;
 			} else {
 				const resolved = await this.#resolveUserGroups(rootCtx, userEmail);
 				if (resolved === undefined) {
@@ -275,9 +280,6 @@ export class PropertyExtractionService {
 		rootCtx: AuthenticationContext,
 		userEmail: string,
 	): Promise<string[] | undefined> {
-		if (userEmail === Users.ROOT_USER_EMAIL) {
-			return [Groups.ADMINS_GROUP_UUID];
-		}
 		if (!this.#usersService) {
 			return undefined;
 		}
@@ -993,7 +995,9 @@ export class PropertyExtractionService {
 				...(rejectedTargets.length ? { rejectedTargets } : {}),
 				truncated,
 			};
-			await this.#saveSummarySilently(node.uuid, res);
+			if (!isWriteRestrictionError(updateOrErr.value)) {
+				await this.#saveSummarySilently(node.uuid, res);
+			}
 			logNodeResult(res);
 			return right(res);
 		}
@@ -1035,7 +1039,10 @@ export class PropertyExtractionService {
 		const existingProperties = (node.properties ?? {}) as Record<string, unknown>;
 		const emptyCandidateKeys = new Set<string>();
 		for (const entry of hierarchy.effectivePropertiesOf(aspectUuid)) {
-			if (Aspects.isEmptyValue(entry.property, existingProperties[entry.key])) {
+			if (
+				!entry.property.readonly &&
+				Aspects.isEmptyValue(entry.property, existingProperties[entry.key])
+			) {
 				emptyCandidateKeys.add(entry.key);
 			}
 		}
@@ -1047,11 +1054,13 @@ export class PropertyExtractionService {
 				: field;
 			const colonIdx = stripped.indexOf(":");
 			if (colonIdx <= 0) return false;
-			if (emptyCandidateKeys.has(stripped)) return true;
-			const resolved = hierarchy.resolvePropertyKey(
-				stripped.slice(0, colonIdx),
-				stripped.slice(colonIdx + 1),
-			);
+			const aspectPrefix = stripped.slice(0, colonIdx);
+			const rest = stripped.slice(colonIdx + 1);
+			const dotIdx = rest.indexOf(".");
+			const propName = dotIdx === -1 ? rest : rest.slice(0, dotIdx);
+			const baseKey = `${aspectPrefix}:${propName}`;
+			if (emptyCandidateKeys.has(baseKey)) return true;
+			const resolved = hierarchy.resolvePropertyKey(aspectPrefix, propName);
 			return (resolved.status === "own" || resolved.status === "inherited") &&
 				emptyCandidateKeys.has(resolved.key);
 		};
@@ -1703,6 +1712,13 @@ async function mapWithConcurrency<T, R>(
 	const workerCount = Math.min(concurrency, items.length);
 	await Promise.all(Array.from({ length: workerCount }, () => worker()));
 	return results;
+}
+
+function isWriteRestrictionError(err: AntboxError): boolean {
+	if (err instanceof ForbiddenError) return true;
+	const msg = err.message;
+	return msg.startsWith("Node is locked by ") ||
+		msg.startsWith("Cannot modify node involved in a workflow instance.");
 }
 
 function logNodeResult(result: NodeExtractionResult): void {

@@ -432,6 +432,8 @@ describe("setPropertiesExtraction", () => {
 
 		const after = (await repo.getById(uuid)).right.metadata;
 		expect(after.modifiedTime).toBe(before.modifiedTime);
+		expect(typeof after.propertiesExtraction).toBe("object");
+		expect(after.propertiesExtraction).not.toBeNull();
 		expect(after.propertiesExtraction).toEqual(summary);
 		const { propertiesExtraction: _pe, ...restAfter } = after;
 		const { propertiesExtraction: _peBefore, ...restBefore } = before;

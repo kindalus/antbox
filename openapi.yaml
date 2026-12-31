@@ -4257,12 +4257,12 @@ components:
             (e.g. `@aspects`) is checked against the parent folder of the node, in searches and in
             single-node filters alike; the root folder is the parent of top-level nodes, and the
             condition fails when the parent cannot be loaded. A value written exactly `${field}`
-            (e.g. `${invoice:date}`) is replaced by that field of the node being written, keeping
-            its type; for array operators it must hold a list. Only folder child filters (reading
-            the child) and aspect validationFilters (reading the node that holds the property)
-            accept it, and the condition fails when the field has no value. Searches, smart
-            folders and aspect, feature and workflow filters reject it; `${@field}` is always
-            rejected.
+            (e.g. `${invoice:date}`) is replaced by that field of the node being evaluated, keeping
+            its type; for array operators it must hold a list. Folder child filters, aspect
+            `filters`, feature/action `filters`, and workflow/transition `filters` (reading the node
+            itself) as well as aspect `validationFilters` (reading the node that holds the property)
+            accept it, and the condition fails when the field has no value. Searches and smart
+            folders reject `${field}`; `${@field}` is always rejected.
          # A tuple (fixed-length array with a schema per position), OpenAPI 3.1 / JSON Schema 2020-12
          prefixItems:
             - type: string # field: string

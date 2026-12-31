@@ -16,6 +16,13 @@ import type { AspectData, AspectProperty } from "domain/configuration/aspect_dat
 import { NodeFactory } from "domain/node_factory.ts";
 import type { NodeLike } from "domain/node_like.ts";
 import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
+import {
+	isNodeFilters2D,
+	type NodeFilters,
+	type NodeFilters1D,
+	type NodeFilters2D,
+	selfReferenceField,
+} from "domain/nodes/node_filter.ts";
 import type { NodeMetadata, PropertiesExtractionSummary } from "domain/nodes/node_metadata.ts";
 import type { NodeRepository } from "domain/nodes/node_repository.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
@@ -503,7 +510,7 @@ export class PropertyExtractionService {
 		const eligibleCandidates: string[] = [];
 
 		for (const aspectUuid of validTargets) {
-			const filtersPass = await this.#aspectFiltersSatisfied(aspectUuid, nodeLike, hierarchy);
+			const filtersPass = await this.#aspectFiltersSatisfied(aspectUuid, node, hierarchy);
 			if (!filtersPass) {
 				rejectedTargets.push({ aspect: aspectUuid, reason: "filters" });
 			} else {
@@ -1011,12 +1018,62 @@ export class PropertyExtractionService {
 
 	async #aspectFiltersSatisfied(
 		aspectUuid: string,
-		nodeLike: NodeLike,
+		node: NodeMetadata,
 		hierarchy: AspectHierarchySnapshot,
 	): Promise<boolean> {
-		for (const { filters } of hierarchy.effectiveFiltersOf(aspectUuid)) {
+		const effectiveFilters = hierarchy.effectiveFiltersOf(aspectUuid);
+		if (effectiveFilters.length === 0) return true;
+
+		const candidateAspects = mergeCandidateAspect(node.aspects ?? [], aspectUuid, hierarchy);
+		const cloneOrErr = NodeFactory.from<NodeLike>({
+			...structuredClone(node),
+			aspects: candidateAspects,
+		});
+		if (cloneOrErr.isLeft()) return false;
+		const candidateClone = cloneOrErr.value;
+
+		const existingProperties = (node.properties ?? {}) as Record<string, unknown>;
+		const emptyCandidateKeys = new Set<string>();
+		for (const entry of hierarchy.effectivePropertiesOf(aspectUuid)) {
+			if (Aspects.isEmptyValue(entry.property, existingProperties[entry.key])) {
+				emptyCandidateKeys.add(entry.key);
+			}
+		}
+
+		const isEmptyCandidateField = (field: string): boolean => {
+			if (field.startsWith("@")) return false;
+			const stripped = field.startsWith("properties.")
+				? field.slice("properties.".length)
+				: field;
+			const colonIdx = stripped.indexOf(":");
+			if (colonIdx <= 0) return false;
+			if (emptyCandidateKeys.has(stripped)) return true;
+			const resolved = hierarchy.resolvePropertyKey(
+				stripped.slice(0, colonIdx),
+				stripped.slice(colonIdx + 1),
+			);
+			return (resolved.status === "own" || resolved.status === "inherited") &&
+				emptyCandidateKeys.has(resolved.key);
+		};
+
+		for (const { filters } of effectiveFilters) {
 			if (!filters.length) continue;
-			const check = await this.#nodeService.filtersSatisfiedBy(filters, nodeLike);
+			const groups: NodeFilters2D = isNodeFilters2D(filters)
+				? filters
+				: [filters as NodeFilters1D];
+			const prunedGroups = groups.map((group) =>
+				group.filter(([field, _op, value]) => {
+					if (isEmptyCandidateField(field)) return false;
+					const refField = selfReferenceField(value);
+					if (refField !== undefined && isEmptyCandidateField(refField)) return false;
+					return true;
+				})
+			);
+			if (prunedGroups.some((group) => group.length === 0)) {
+				continue;
+			}
+			const toCheck: NodeFilters = prunedGroups.length === 1 ? prunedGroups[0] : prunedGroups;
+			const check = await this.#nodeService.filtersSatisfiedBy(toCheck, candidateClone);
 			if (check.isLeft()) return false;
 		}
 		return true;
@@ -1426,7 +1483,7 @@ function buildExtractionPrompt(
 
 	lines.push("");
 	lines.push("<document>");
-	lines.push(content.replace(/<\/document\s*>/gi, ""));
+	lines.push(content.replace(/<(\/?document)/gi, "&lt;$1"));
 	lines.push("</document>");
 
 	return lines.join("\n").trimEnd();

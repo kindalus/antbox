@@ -317,8 +317,9 @@ interface AspectData {
 	properties: AspectProperty[];
 	// Required ([] when omitted on upload). Arrays only, no filter strings, no "fulltext".
 	// "@field" conditions read the node's parent folder, as in searches (also in folder, feature
-	// and workflow filters), e.g. [["@aspects", "contains", "reseller"]]. "${field}" values are
-	// rejected here.
+	// and workflow filters), e.g. [["@aspects", "contains", "reseller"]]. "${field}" values read
+	// the node itself (also in folder, feature and workflow filters; "${@field}" is rejected
+	// everywhere; only searches and smart folders reject "${field}").
 	filters: NodeFilters1D | NodeFilters2D;
 	createdTime: string;
 	modifiedTime: string;

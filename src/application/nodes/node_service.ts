@@ -256,22 +256,30 @@ export class NodeService {
 			);
 		}
 
+		return this.#checkModifiable(ctx, nodeOrErr.value, parentOrErr.value);
+	}
+
+	#checkModifiable(
+		ctx: AuthenticationContext,
+		node: NodeLike,
+		parentFolder: FolderNode,
+	): Either<AntboxError, void> {
 		const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
 			ctx,
-			parentOrErr.value,
+			parentFolder,
 			"Write",
 		);
 		if (allowedOrErr.isLeft()) {
 			return left(allowedOrErr.value);
 		}
 
-		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, nodeOrErr.value);
+		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, node);
 		if (lockCheckOrErr.isLeft()) {
 			return left(lockCheckOrErr.value);
 		}
 
 		if (
-			nodeOrErr.value.metadata.workflowInstanceUuid &&
+			node.metadata.workflowInstanceUuid &&
 			ctx.principal.email !== Users.WORKFLOW_INSTANCE_USER_EMAIL
 		) {
 			return left(
@@ -1352,13 +1360,9 @@ export class NodeService {
 			);
 		}
 
-		const allowedOrErr = this.authorizationService.isPrincipalAllowedTo(
-			ctx,
-			currentParentOrErr.value,
-			"Write",
-		);
-		if (allowedOrErr.isLeft()) {
-			return left(allowedOrErr.value);
+		const modifiableOrErr = this.#checkModifiable(ctx, nodeOrErr.value, currentParentOrErr.value);
+		if (modifiableOrErr.isLeft()) {
+			return left(modifiableOrErr.value);
 		}
 		if (Nodes.isFolder(nodeOrErr.value) && metadata.permissions != null) {
 			const aclAllowedOrErr = this.authorizationService.isPrincipalAllowedTo(
@@ -1368,24 +1372,6 @@ export class NodeService {
 			);
 			if (aclAllowedOrErr.isLeft()) {
 				return left(aclAllowedOrErr.value);
-			}
-		}
-
-		// Check if node is locked
-		const lockCheckOrErr = this.nodeLocking.checkModification(ctx, nodeOrErr.value);
-		if (lockCheckOrErr.isLeft()) {
-			return left(lockCheckOrErr.value);
-		}
-
-		// Check if node is involved in a workflow
-		// Only workflow-instance user can modify nodes in a workflow
-		if (nodeOrErr.value.metadata.workflowInstanceUuid) {
-			if (ctx.principal.email !== Users.WORKFLOW_INSTANCE_USER_EMAIL) {
-				return left(
-					new BadRequestError(
-						"Cannot modify node involved in a workflow instance. Use workflow transitions to modify.",
-					),
-				);
 			}
 		}
 

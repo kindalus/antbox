@@ -461,4 +461,78 @@ describe("PiAgentSessionRunner", () => {
 		const settings = pi.SettingsManager.inMemory(PI_SESSION_SETTINGS);
 		expect(settings.getCacheWarmingMode()).toBe("off");
 	});
+
+	it("sees each previous message exactly once on the second turn of a persistent session (F7)", async () => {
+		const dir = await fs.mkdtemp(join(tmpdir(), "antbox-pi-persist-test-"));
+		try {
+			const faux = fauxProvider({ provider: "persist-turn-test" });
+			let secondTurnUsers: string[] = [];
+			let secondTurnAssistants: string[] = [];
+
+			faux.setResponses([
+				fauxAssistantMessage("first reply"),
+				(context) => {
+					secondTurnUsers = context.messages
+						.filter((m) => m.role === "user")
+						.map((m) =>
+							typeof m.content === "string"
+								? m.content
+								: m.content.filter((c) => c.type === "text").map((c) => c.text)
+									.join("")
+						);
+					secondTurnAssistants = context.messages
+						.filter((m) => m.role === "assistant")
+						.map((m) =>
+							m.content.filter((c) => c.type === "text").map((c) => c.text).join("")
+						);
+					return fauxAssistantMessage("second reply");
+				},
+			]);
+
+			const runtime = await pi.ModelRuntime.create({
+				credentials: new InMemoryCredentialStore(),
+				modelsPath: null,
+				modelsStore: new InMemoryModelsStore(),
+				refreshOnCreate: false,
+			});
+			runtime.registerNativeProvider(faux.provider);
+			const runner = new PiAgentSessionRunner(runtime, 5_000);
+
+			// Turn 1
+			const manager1 = await runner.createPersistentManager(dir, dir, "session-1", {
+				tenant: "test",
+			});
+			await runner.run({
+				cwd: dir,
+				model: faux.getModel(),
+				thinkingLevel: "off",
+				systemPrompt: "Persistent session prompt.",
+				tools: [],
+				skills: [],
+				sessionManager: manager1,
+				userText: "turn one",
+			});
+
+			const sessionFile = manager1.getSessionFile();
+			expect(sessionFile).toBeDefined();
+
+			// Turn 2: reopen persistent session and send next message
+			const manager2 = await runner.openPersistentManager(sessionFile!);
+			await runner.run({
+				cwd: dir,
+				model: faux.getModel(),
+				thinkingLevel: "off",
+				systemPrompt: "Persistent session prompt.",
+				tools: [],
+				skills: [],
+				sessionManager: manager2,
+				userText: "turn two",
+			});
+
+			expect(secondTurnUsers).toEqual(["turn one", "turn two"]);
+			expect(secondTurnAssistants).toEqual(["first reply"]);
+		} finally {
+			await fs.rm(dir, { recursive: true });
+		}
+	});
 });

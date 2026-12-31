@@ -2,25 +2,16 @@ import { z } from "zod";
 import {
 	FULLTEXT_FILTER_ERROR,
 	hasFulltextFilter,
-	selfReferenceField,
+	hasInvalidSelfReference,
+	INVALID_SELF_REFERENCE_ERROR,
 } from "domain/nodes/node_filter.ts";
-
-const REFERENCE_FIELD = /^[^@\s{}$][^\s{}$]*$/;
-
-function hasInvalidSelfReference(filters: readonly [string, string, unknown][]): boolean {
-	return filters.some(([, , value]) => {
-		const field = selfReferenceField(value);
-		return field !== undefined && (!REFERENCE_FIELD.test(field) || field === "fulltext");
-	});
-}
 
 // Workflow filters are checked against one node in memory, where fulltext search is unavailable.
 const FiltersSchema = z.array(z.tuple([z.string(), z.string(), z.any()])).refine(
 	(filters) => !hasFulltextFilter(filters),
 	{ message: FULLTEXT_FILTER_ERROR },
 ).refine((filters) => !hasInvalidSelfReference(filters), {
-	message:
-		"A ${field} value must name a field of the node itself, such as ${invoice:date}; @ fields are not allowed",
+	message: INVALID_SELF_REFERENCE_ERROR,
 });
 
 // Schema for WorkflowTransition

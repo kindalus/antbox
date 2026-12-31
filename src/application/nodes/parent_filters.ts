@@ -55,10 +55,10 @@ export async function filtersSatisfiedBy(
 		return NodesFilters.satisfiedBy(filters, node);
 	}
 
-	const expandedFilters = hierarchy ? expandAspectHierarchy(filters, hierarchy) : filters;
-	const effectiveFilters = resolveSelf
-		? resolveSelfReferences(expandedFilters, node, hierarchy)
-		: expandedFilters;
+	const resolvedFilters = resolveSelf ? resolveSelfReferences(filters, node, hierarchy) : filters;
+	const effectiveFilters = hierarchy
+		? expandAspectHierarchy(resolvedFilters, hierarchy)
+		: resolvedFilters;
 
 	if (!hasParentFilter(effectiveFilters)) {
 		return NodesFilters.satisfiedBy(effectiveFilters, node);

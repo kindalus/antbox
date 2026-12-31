@@ -22,6 +22,9 @@ const arrayOperators = new Set(["in", "not-in", "contains-all", "contains-any", 
 export const SELF_REFERENCE_FILTER_ERROR =
 	"${field} values are not supported in searches or smart folders";
 
+export const INVALID_SELF_REFERENCE_ERROR =
+	"A ${field} value must name a field of the node itself, such as ${invoice:date}; @ fields are not allowed";
+
 const SELF_REFERENCE = /^\$\{(.*)\}$/s;
 const REFERENCE_FIELD = /^[^@\s{}$][^\s{}$]*$/;
 
@@ -46,8 +49,7 @@ export const NodeFilterSchema = z.tuple([
 	const field = selfReferenceField(value);
 	return field === undefined || (REFERENCE_FIELD.test(field) && field !== "fulltext");
 }, {
-	message:
-		"A ${field} value must name a field of the node itself, such as ${invoice:date}; @ fields are not allowed",
+	message: INVALID_SELF_REFERENCE_ERROR,
 });
 
 export const NodeFiltersSchema = z.union([
@@ -81,6 +83,19 @@ export function hasSelfReference(filters: readonly unknown[]): boolean {
 		Array.isArray(item) &&
 		(Array.isArray(item[0]) ? hasSelfReference(item) : selfReferenceField(item[2]) !== undefined)
 	);
+}
+
+/**
+ * True when 1D or 2D filters contain an invalid `${field}` reference (e.g. `${@title}`, `${}`,
+ * `${fulltext}`, or whitespace/braces inside `${...}`).
+ */
+export function hasInvalidSelfReference(filters: readonly unknown[]): boolean {
+	return filters.some((item) => {
+		if (!Array.isArray(item)) return false;
+		if (Array.isArray(item[0])) return hasInvalidSelfReference(item);
+		const field = selfReferenceField(item[2]);
+		return field !== undefined && (!REFERENCE_FIELD.test(field) || field === "fulltext");
+	});
 }
 
 export type NodeFilter = [

@@ -17,7 +17,7 @@ import type { NodeMetadata } from "domain/nodes/node_metadata.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
 import { Users } from "domain/users_groups/users.ts";
-import { type AntboxError, BadRequestError } from "shared/antbox_error.ts";
+import { type AntboxError, BadRequestError, UnknownError } from "shared/antbox_error.ts";
 import { type Either, right } from "shared/either.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import { NodeService } from "application/nodes/node_service.ts";
@@ -1794,5 +1794,44 @@ describe("FeaturesEngine", () => {
 		]);
 		expect(res.isRight(), res.isLeft() ? res.value.message : undefined).toBe(true);
 		expect(res.right).toEqual({ received: [validInv.uuid] });
+	});
+
+	it("catches unexpected exceptions from extract_properties and returns UnknownError (F7/E4)", async () => {
+		const configRepo = new InMemoryConfigurationRepository();
+		const eventBus = new InMemoryEventBus();
+		const repository = new InMemoryNodeRepository();
+		const aspectHierarchy = new AspectHierarchy(configRepo);
+		const nodeService = new NodeService({
+			repository,
+			storage: new InMemoryStorageProvider(),
+			bus: eventBus,
+			configRepo,
+			aspectHierarchy,
+		});
+		const featuresService = new FeaturesService({ configRepo });
+		const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+		const throwingExtractionService = {
+			extractBatch: () => Promise.reject(new Error("boom")),
+		} as unknown as PropertyExtractionService;
+
+		const engine = new FeaturesEngine({
+			featuresService,
+			nodeService,
+			aspectsService,
+			propertyExtractionService: throwingExtractionService,
+			eventBus,
+		});
+
+		const res = await engine.runAction(
+			adminCtx,
+			EXTRACT_PROPERTIES_FEATURE_UUID,
+			["node-1"],
+			{ targets: ["doc"] },
+		);
+		expect(res.isLeft()).toBe(true);
+		if (res.isLeft()) {
+			expect(res.value).toBeInstanceOf(UnknownError);
+			expect(res.value.message).toContain("Action error: boom");
+		}
 	});
 });

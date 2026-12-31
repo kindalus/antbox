@@ -269,4 +269,69 @@ describe("${field} filter values", () => {
 			})).isLeft(),
 		).toBe(true);
 	});
+
+	it("expands aspect hierarchy after resolving ${field} in aspects conditions (F5)", async () => {
+		const configRepo = new InMemoryConfigurationRepository();
+		const now = new Date().toISOString();
+		await configRepo.save("aspects", {
+			uuid: "document",
+			title: "Document",
+			filters: [],
+			properties: [],
+			createdTime: now,
+			modifiedTime: now,
+		});
+		await configRepo.save("aspects", {
+			uuid: "invoice",
+			title: "Invoice",
+			extends: ["document"],
+			filters: [],
+			properties: [],
+			createdTime: now,
+			modifiedTime: now,
+		});
+		await configRepo.save("aspects", {
+			uuid: "meta",
+			title: "Meta",
+			filters: [],
+			properties: [{ name: "required-aspect", title: "Required Aspect", type: "string" }],
+			createdTime: now,
+			modifiedTime: now,
+		});
+
+		const service = new NodeService({
+			configRepo,
+			repository: new InMemoryNodeRepository(),
+			storage: new InMemoryStorageProvider(),
+			bus: { publish() {}, subscribe() {}, unsubscribe() {} },
+		});
+
+		const parent = (await service.create(admin, {
+			title: "Hierarchy Folder",
+			parent: Nodes.ROOT_FOLDER_UUID,
+			mimetype: FOLDER,
+			filters: [["aspects", "contains", "${meta:required-aspect}"]],
+		})).right;
+
+		// Node has `invoice` (descendant of `document`) and `meta:required-aspect = "document"` ->
+		// `${meta:required-aspect}` resolves to `"document"`, then expands to `["document", "invoice"]`.
+		const matching = await service.create(admin, {
+			title: "Descendant Node",
+			parent: parent.uuid,
+			mimetype: META,
+			aspects: ["invoice", "meta"],
+			properties: { "meta:required-aspect": "document" },
+		});
+		expect(matching.isRight(), matching.isLeft() ? matching.value.message : undefined).toBe(true);
+
+		// Node has only `document` while requiring `invoice` -> must NOT match.
+		const nonMatching = await service.create(admin, {
+			title: "Ancestor Node",
+			parent: parent.uuid,
+			mimetype: META,
+			aspects: ["document", "meta"],
+			properties: { "meta:required-aspect": "invoice" },
+		});
+		expect(nonMatching.isLeft()).toBe(true);
+	});
 });

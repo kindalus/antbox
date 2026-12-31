@@ -962,6 +962,7 @@ describe("mcp_server", () => {
 			expect(body.structuredContent?.valid).toBe(true);
 			for (const item of body.structuredContent?.results ?? []) {
 				expect(item.errors).toEqual([]);
+				expect(item.warnings).toEqual([]);
 			}
 		});
 	});

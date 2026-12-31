@@ -167,12 +167,12 @@ Unknown prompt names or invalid prompt arguments return JSON-RPC error `-32602`.
 
 Built-in prompt:
 
-- `ontology-planner` — guides the client model through a four-phase workflow (Mode → Discovery →
-  Negotiation & Inventory → Class-by-class Detail → Summary & Output) to design or expand an Antbox
-  aspect ontology from up to 20 sample documents, validate drafts with `aspects.validate`, and
-  upload (`aspects.upload`) and/or export as OWL/SHACL (`aspects.export`). Accepts optional argument
-  `mode` (`"new"` or `"expand"`). The prompt bundles the `ontology-planner` skill together with its
-  Antbox rules and upload JSON reference.
+- `ontology-planner` — guides the client model through Phase 0 (mode) plus four phases (Mode →
+  Discovery → Negotiation & Inventory → Class-by-class Detail → Summary & Output) to design or
+  expand an Antbox aspect ontology from up to 20 sample documents, validate drafts with
+  `aspects.validate`, and upload (`aspects.upload`; upload requires an admin key) and/or export as
+  OWL/SHACL (`aspects.export`). Accepts optional argument `mode` (`"new"` or `"expand"`). The prompt
+  bundles the `ontology-planner` skill together with its Antbox rules and upload JSON reference.
 
 ## Resources
 

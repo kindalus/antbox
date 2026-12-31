@@ -8,7 +8,7 @@ This reference mirrors `src/domain/configuration/aspect_schema.ts`. Drafts passe
 
 | Field | Type | Required | Constraints |
 | --- | --- | --- | --- |
-| `uuid` | `string` | yes | Kebab-case, min 4 chars: `/^([a-z][a-z0-9-]{3,}\|--[a-z][a-z0-9-]+--)$/` |
+| `uuid` | `string` | yes | Kebab-case, min 4 chars: `/^([a-z][a-z0-9-]{3,}\|--[a-z][a-z0-9-]+--)$/` (the `--name--` form is reserved for built-ins; never use it) |
 | `title` | `string` | yes | Min 3 characters |
 | `description` | `string` | no | Trimmed; omitting produces an upload warning |
 | `labels` | `Record<string, string>` | no | Keys must be BCP 47 tags (`/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/`); trimmed non-empty values |
@@ -31,7 +31,7 @@ This reference mirrors `src/domain/configuration/aspect_schema.ts`. Drafts passe
 | `labels` | `Record<string, string>` | no | BCP 47 keys, trimmed non-empty values |
 | `aliases` | `string[]` | no | Trimmed non-empty unique strings |
 | `type` | `"uuid" \| "string" \| "number" \| "boolean" \| "object" \| "array" \| "date"` | yes | Scalar, date (ISO date or datetime), object, array, or node reference (`uuid`) |
-| `arrayType` | `"string" \| "number" \| "uuid"` | no | Element type for `type: "array"` |
+| `arrayType` | `"string" \| "number" \| "uuid"` | no | Set it whenever `type` is `"array"` |
 | `contentType` | `string` | no | Optional MIME hint for string/content fields |
 | `required` | `boolean` | no | Value must be present and non-empty |
 | `readonly` | `boolean` | no | Write-once (can be set once while empty; later updates keep stored value) |
@@ -40,7 +40,7 @@ This reference mirrors `src/domain/configuration/aspect_schema.ts`. Drafts passe
 | `validationList` | `Array<string \| number>` | no | Allowed values; must match `validationRegex` when both are set |
 | `validationFilters` | `NodeFilters` | no | Filters checked against referenced nodes (`uuid` / `array<uuid>`); supports `@field` and `${field}` |
 | `defaultValue` | `string \| number \| boolean` | no | Must satisfy the property's own type/list/regex rules (not allowed for `array` or `object`) |
-| `target` | `string \| string[]` | no | `uuid` / `array<uuid>` only; valid unique aspect UUID(s) |
+| `target` | `string \| string[]` | no | `uuid` / `array<uuid>` only; valid unique aspect UUID(s); unknown target aspects only warn |
 | `minItems` | `number` | no | `array` only; integer >= 1 and <= `maxItems` |
 | `maxItems` | `number` | no | `array` only; integer >= 2 and >= `minItems` |
 | `onDelete` | `"restrict" \| "unset"` | no | `uuid` / `array<uuid>` only; defaults to `"restrict"` |
@@ -65,7 +65,9 @@ Only the fields below are allowed (strict object; extra keys are rejected):
   `"contains"`, `"contains-all"`, `"contains-any"`, `"not-contains"`, `"contains-none"`.
 - `@field` reads the node's parent folder.
 - `${field}` reads another field of the node itself (or the node holding the property in
-  `validationFilters`). `${@field}` and `fulltext` are rejected.
+  `validationFilters`). The value must be exactly `"${field}"` (no surrounding text, not inside a
+  list); it keeps its type; the condition fails when the field is empty; `find`/smart folders reject
+  it. `${@field}` and `fulltext` are rejected.
 
 ## Location Template Formatting
 
@@ -149,7 +151,8 @@ Only the fields below are allowed (strict object; extra keys are rejected):
       }
     },
     "locations": [
-      "/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.20s}"
+      "/Facturas/{document:date, yyyy}/{document:date, yyyy-MM-dd} - {invoice:customer.title, %.20s}",
+      "/Facturas/Por classificar/"
     ],
     "locationPolicy": "create-if-missing",
     "filters": [],

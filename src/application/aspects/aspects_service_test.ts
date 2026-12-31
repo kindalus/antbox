@@ -874,6 +874,31 @@ describe("AspectsService", () => {
 			);
 			expect(emptyPropDesc.isLeft()).toBe(true);
 		});
+
+		it("rejects reserved --name-- aspect uuids in createAspect and validateDraft (M3-21)", async () => {
+			const service = new AspectsService(new InMemoryConfigurationRepository());
+
+			const created = await service.createAspect(
+				adminCtx,
+				createAspectInput({ uuid: "--foo--", title: "Reserved Foo" }),
+			);
+			expect(created.isLeft()).toBe(true);
+			expect(errorMessage(created.value)).toContain("reserved for builtin aspects");
+
+			const draft = await service.validateDraft(adminCtx, [
+				{
+					uuid: "--foo--",
+					title: "Reserved Foo",
+					description: "Should be rejected",
+					properties: [],
+				},
+			]);
+			expect(draft.isRight()).toBe(true);
+			if (draft.isRight()) {
+				expect(draft.value.valid).toBe(false);
+				expect(draft.value.results[0].errors[0]).toContain("reserved for builtin aspects");
+			}
+		});
 	});
 });
 

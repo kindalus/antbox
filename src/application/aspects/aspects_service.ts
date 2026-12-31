@@ -107,6 +107,11 @@ export interface AspectsServiceOptions {
 
 const MAX_REPORTED_NODES = 10;
 const DRY_RUN_PAGE_SIZE = 200;
+const RESERVED_ASPECT_UUID_REGEX = /^--.*--$/;
+
+function isReservedNonBuiltinAspectUuid(uuid: string): boolean {
+	return RESERVED_ASPECT_UUID_REGEX.test(uuid) && !BUILTIN_ASPECTS.some((a) => a.uuid === uuid);
+}
 
 /**
  * AspectsService - Manages aspects in the configuration repository
@@ -334,6 +339,15 @@ export class AspectsService {
 			}
 			seenUuids.add(rawUuid);
 
+			if (isReservedNonBuiltinAspectUuid(rawUuid)) {
+				entries.push({
+					uuid: rawUuid,
+					errors: ["uuid: Aspect uuid using '--...--' is reserved for builtin aspects"],
+					warnings: [],
+				});
+				continue;
+			}
+
 			const extracted = extractCreateAspectData(record, rawUuid);
 			const candidateInput: AspectData = {
 				...extracted,
@@ -539,6 +553,14 @@ export class AspectsService {
 
 	/** Saves the schema-parsed aspect, so keys the schema does not declare are never stored. */
 	async #validateAndSave(data: AspectData): Promise<Either<AntboxError, AspectUploadResult>> {
+		if (isReservedNonBuiltinAspectUuid(data.uuid)) {
+			return left(
+				new BadRequestError(
+					"uuid: Aspect uuid using '--...--' is reserved for builtin aspects",
+				),
+			);
+		}
+
 		const validation = AspectDataSchema.safeParse(data);
 		if (!validation.success) {
 			const errors = validation.error.issues.map((e) =>

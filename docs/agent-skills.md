@@ -51,10 +51,13 @@ Antbox ships with two built-in directory skills under `src/application/ai/builti
 
 - `sdk-consumer` — TypeScript interface reference for `NodeServiceProxy` and `AspectServiceProxy`
   when writing `run_code` snippets or custom features.
-- `ontology-planner` — four-phase interactive guide (plus `references/rules.md` and
+- `ontology-planner` — interactive guide (Phase 0 plus four phases, with `references/rules.md` and
   `references/aspect-reference.md`) for designing, validating, uploading, and exporting an Antbox
   aspect ontology. Also exposed via MCP as the `ontology-planner` prompt and the
-  `antbox://skills/ontology-planner` resource.
+  `antbox://skills/ontology-planner` resource. Because internal agents without an explicit `skills`
+  allow-list can see built-in skills, `ontology-planner` begins with a guard telling the model to
+  ask the user to run it from an MCP client connected to Antbox whenever the required MCP tools
+  (`aspects.*`, `nodes.*`) are not available.
 
 ## Skill frontmatter format
 

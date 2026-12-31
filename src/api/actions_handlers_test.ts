@@ -109,23 +109,23 @@ describe("actions_handlers", () => {
 			} as unknown as AntboxTenant["featuresEngine"],
 		});
 
-		const request = new Request("http://localhost/v2/actions/auto_tag/-/run", {
+		const request = new Request("http://localhost/v2/actions/extract_properties/-/run", {
 			method: "POST",
 			headers: new Headers({
 				"content-type": "application/json",
-				"x-params": JSON.stringify({ uuid: "auto_tag" }),
+				"x-params": JSON.stringify({ uuid: "extract_properties" }),
 			}),
 			body: JSON.stringify({
 				uuids: ["node-uuid"],
-				parameters: { "aspect-uuid": "invoice-aspect" },
+				parameters: { targets: ["invoice-aspect"] },
 			}),
 		});
 
 		const response = await runActionHandler([tenant])(request);
 
 		expect(response.status).toBe(200);
-		expect(observedUuid).toBe("auto_tag");
+		expect(observedUuid).toBe("extract_properties");
 		expect(observedUuids).toEqual(["node-uuid"]);
-		expect(observedParameters).toEqual({ aspectUuid: "invoice-aspect" });
+		expect(observedParameters).toEqual({ targets: ["invoice-aspect"] });
 	});
 });

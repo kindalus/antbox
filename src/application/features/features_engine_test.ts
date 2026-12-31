@@ -7,8 +7,8 @@ import { InMemoryStorageProvider } from "adapters/inmem/inmem_storage_provider.t
 import { NullOCRProvider } from "adapters/ocr/null_ocr_provider.ts";
 import type { ChatMessage } from "domain/ai/chat_message.ts";
 import {
-	AUTO_TAG_FEATURE_UUID,
 	CALL_AGENT_FEATURE_UUID,
+	EXTRACT_PROPERTIES_FEATURE_UUID,
 } from "domain/configuration/builtin_features.ts";
 import type { FeatureData } from "domain/configuration/feature_data.ts";
 import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
@@ -24,6 +24,13 @@ import { NodeService } from "application/nodes/node_service.ts";
 import { FeaturesEngine } from "./features_engine.ts";
 import { FeaturesService } from "./features_service.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
+import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import {
+	type ExtractionReport,
+	PropertyExtractionService,
+} from "application/aspects/property_extraction_service.ts";
+import { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
+import { createRootFolder } from "application/nodes/root_folder.ts";
 import { ASPECT_FIELD_EXTRACTOR_AGENT_UUID } from "application/ai/builtin_agents/aspect_field_extractor_agent.ts";
 import type { AgentAnswerExecutor } from "./features_engine.ts";
 
@@ -64,19 +71,36 @@ function createHarness(useOCR = false, agentsEngine?: AgentAnswerExecutor): Harn
 	const configRepo = new InMemoryConfigurationRepository();
 	const eventBus = new InMemoryEventBus();
 	const repository = new InMemoryNodeRepository();
+	const aspectHierarchy = new AspectHierarchy(configRepo);
 	const nodeService = new NodeService({
 		repository,
 		storage: new InMemoryStorageProvider(),
 		bus: eventBus,
 		configRepo,
+		aspectHierarchy,
 	});
 	const featuresService = new FeaturesService({ configRepo });
-	const aspectsService = new AspectsService(configRepo);
+	const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+	const nodeAspectRules = new NodeAspectRules(
+		configRepo,
+		(uuid) =>
+			uuid === Nodes.ROOT_FOLDER_UUID
+				? Promise.resolve(right(createRootFolder()))
+				: repository.getById(uuid),
+		aspectHierarchy,
+	);
+	const propertyExtractionService = new PropertyExtractionService({
+		nodeService,
+		agentsEngine,
+		aspectHierarchy,
+		nodeAspectRules,
+	});
 	const engine = new FeaturesEngine({
 		featuresService,
 		nodeService,
 		agentsEngine,
 		aspectsService,
+		propertyExtractionService,
 		ocrProvider: useOCR ? new NullOCRProvider() : undefined,
 		eventBus,
 	});
@@ -491,7 +515,25 @@ describe("FeaturesEngine", () => {
 		}
 	});
 
-	it("auto tag extracts declared aspect properties and ignores unknown fields", async () => {
+	it("auto_tag action is removed and fails like any unknown feature", async () => {
+		const harness = createHarness();
+		const actions = await harness.featuresService.listActions(adminCtx);
+		expect(actions.isRight()).toBe(true);
+		if (actions.isRight()) {
+			expect(actions.value.some((a) => a.uuid === "auto_tag")).toBe(false);
+			expect(actions.value.some((a) => a.uuid === EXTRACT_PROPERTIES_FEATURE_UUID)).toBe(true);
+		}
+
+		const res = await harness.engine.runAction(adminCtx, "auto_tag", ["n1"], {
+			aspects: ["invoice-aspect"],
+		});
+		expect(res.isLeft()).toBe(true);
+		if (res.isLeft()) {
+			expect(res.value.message).toContain("not found");
+		}
+	});
+
+	it("extract_properties action runs via FeaturesEngine and returns per-node report", async () => {
 		const agentsEngine = new MockAgentsEngine();
 		agentsEngine.internalAnswerImpl = () =>
 			Promise.resolve(
@@ -499,9 +541,12 @@ describe("FeaturesEngine", () => {
 					role: "model",
 					parts: [{
 						text: JSON.stringify({
-							"invoice-number": "INV-123",
-							"total-amount": 42,
-							"not-a-real-property": "ignored",
+							aspect: "invoice-aspect",
+							properties: {
+								"invoice-aspect:invoice-number": "INV-123",
+								"invoice-aspect:total-amount": "42",
+								"invoice-aspect:not-a-real-property": "ignored",
+							},
 						}),
 					}],
 				}),
@@ -518,136 +563,38 @@ describe("FeaturesEngine", () => {
 		await harness.repository.saveContent("invoice-node", {
 			markdown: "---\nuuid: invoice-node\ntitle: Invoice Node\n---\n\nInvoice INV-123 total 42",
 		});
-		await harness.repository.upsertEmbedding("invoice-node", [1]);
 
-		const result = await harness.engine.runAction<void>(
+		const result = await harness.engine.runAction<ExtractionReport>(
 			adminCtx,
-			AUTO_TAG_FEATURE_UUID,
+			EXTRACT_PROPERTIES_FEATURE_UUID,
 			["invoice-node"],
-			{ aspects: ["invoice-aspect"] },
+			{ targets: ["invoice-aspect"] },
 		);
 
-		expect(result.isRight()).toBe(true);
+		expect(result.isRight(), result.isLeft() ? result.value.message : undefined).toBe(true);
 		expect(agentsEngine.calls).toHaveLength(1);
 		expect(agentsEngine.calls[0].agentUuid).toBe(ASPECT_FIELD_EXTRACTOR_AGENT_UUID);
 		expect(agentsEngine.calls[0].text).toContain("Invoice INV-123 total 42");
-		expect(agentsEngine.calls[0].text).toContain("invoice-number");
+		expect(agentsEngine.calls[0].text).toContain("invoice-aspect:invoice-number");
+
+		if (result.isRight()) {
+			expect(result.value.results).toHaveLength(1);
+			expect(result.value.results[0].status).toBe("applied");
+			expect(result.value.results[0].modelChoice).toBe("invoice-aspect");
+			expect(result.value.results[0].aspect).toBe("invoice-aspect");
+			expect(result.value.results[0].filled).toEqual({
+				"invoice-aspect:invoice-number": "INV-123",
+				"invoice-aspect:total-amount": 42,
+			});
+		}
 
 		const nodeOrErr = await harness.nodeService.get(adminCtx, "invoice-node");
 		expect(nodeOrErr.isRight()).toBe(true);
 		if (nodeOrErr.isRight()) {
-			expect(nodeOrErr.value.aspects).toContain("invoice-aspect");
+			expect(nodeOrErr.value.aspects).toEqual(["invoice-aspect"]);
 			expect(nodeOrErr.value.properties?.["invoice-aspect:invoice-number"]).toBe("INV-123");
 			expect(nodeOrErr.value.properties?.["invoice-aspect:total-amount"]).toBe(42);
 			expect(nodeOrErr.value.properties?.["invoice-aspect:not-a-real-property"]).toBeUndefined();
-		}
-	});
-
-	it("auto tag skips nodes with no stored content", async () => {
-		const agentsEngine = new MockAgentsEngine();
-		const harness = createHarness(false, agentsEngine);
-		await createInvoiceAspect(harness);
-
-		await harness.nodeService.create(adminCtx, {
-			uuid: "no-content-node",
-			title: "No Content Node",
-			mimetype: Nodes.FOLDER_MIMETYPE,
-			parent: Nodes.ROOT_FOLDER_UUID,
-		});
-		// Re-adding the records drops their content, like nodes the search migration has not reached.
-		const records = harness.repository.records;
-		harness.repository.records = records;
-
-		const result = await harness.engine.runAction<void>(
-			adminCtx,
-			AUTO_TAG_FEATURE_UUID,
-			["no-content-node"],
-			{ aspects: ["invoice-aspect"] },
-		);
-
-		expect(result.isRight()).toBe(true);
-		expect(agentsEngine.calls).toHaveLength(0);
-
-		const nodeOrErr = await harness.nodeService.get(adminCtx, "no-content-node");
-		expect(nodeOrErr.isRight()).toBe(true);
-		if (nodeOrErr.isRight()) {
-			expect(nodeOrErr.value.aspects ?? []).toEqual([]);
-			expect(nodeOrErr.value.properties ?? {}).toEqual({});
-		}
-	});
-
-	it("auto tag skips invalid agent JSON without updating the node", async () => {
-		const agentsEngine = new MockAgentsEngine();
-		agentsEngine.internalAnswerImpl = () =>
-			Promise.resolve(right({ role: "model", parts: [{ text: "not json" }] }));
-		const harness = createHarness(false, agentsEngine);
-		await createInvoiceAspect(harness);
-
-		await harness.nodeService.create(adminCtx, {
-			uuid: "invalid-json-node",
-			title: "Invalid JSON Node",
-			mimetype: Nodes.FOLDER_MIMETYPE,
-			parent: Nodes.ROOT_FOLDER_UUID,
-		});
-		await harness.repository.saveContent("invalid-json-node", { markdown: "Invoice content" });
-		await harness.repository.upsertEmbedding("invalid-json-node", [1]);
-
-		const result = await harness.engine.runAction<void>(
-			adminCtx,
-			AUTO_TAG_FEATURE_UUID,
-			["invalid-json-node"],
-			{ aspects: ["invoice-aspect"] },
-		);
-
-		expect(result.isRight()).toBe(true);
-		expect(agentsEngine.calls).toHaveLength(1);
-
-		const nodeOrErr = await harness.nodeService.get(adminCtx, "invalid-json-node");
-		expect(nodeOrErr.isRight()).toBe(true);
-		if (nodeOrErr.isRight()) {
-			expect(nodeOrErr.value.aspects ?? []).toEqual([]);
-			expect(nodeOrErr.value.properties ?? {}).toEqual({});
-		}
-	});
-
-	it("auto tag does not attach an aspect when only hallucinated fields are returned", async () => {
-		const agentsEngine = new MockAgentsEngine();
-		agentsEngine.internalAnswerImpl = () =>
-			Promise.resolve(
-				right({
-					role: "model",
-					parts: [{ text: JSON.stringify({ "not-a-real-property": "ignored" }) }],
-				}),
-			);
-		const harness = createHarness(false, agentsEngine);
-		await createInvoiceAspect(harness);
-
-		await harness.nodeService.create(adminCtx, {
-			uuid: "hallucinated-fields-node",
-			title: "Hallucinated Fields Node",
-			mimetype: Nodes.FOLDER_MIMETYPE,
-			parent: Nodes.ROOT_FOLDER_UUID,
-		});
-		await harness.repository.saveContent("hallucinated-fields-node", {
-			markdown: "Invoice content",
-		});
-		await harness.repository.upsertEmbedding("hallucinated-fields-node", [1]);
-
-		const result = await harness.engine.runAction<void>(
-			adminCtx,
-			AUTO_TAG_FEATURE_UUID,
-			["hallucinated-fields-node"],
-			{ aspects: ["invoice-aspect"] },
-		);
-
-		expect(result.isRight()).toBe(true);
-		expect(agentsEngine.calls).toHaveLength(1);
-
-		const nodeOrErr = await harness.nodeService.get(adminCtx, "hallucinated-fields-node");
-		expect(nodeOrErr.isRight()).toBe(true);
-		if (nodeOrErr.isRight()) {
-			expect(nodeOrErr.value.aspects ?? []).toEqual([]);
-			expect(nodeOrErr.value.properties ?? {}).toEqual({});
 		}
 	});
 

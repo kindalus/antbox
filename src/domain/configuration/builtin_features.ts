@@ -38,7 +38,7 @@ const CALL_AGENT_RUN = `async function() {
 
 export const MOVE_UP_FEATURE_UUID = "move_up";
 export const CALL_AGENT_FEATURE_UUID = "call_agent";
-export const AUTO_TAG_FEATURE_UUID = "auto_tag";
+export const EXTRACT_PROPERTIES_FEATURE_UUID = "extract_properties";
 
 export const MOVE_UP_FEATURE: FeatureData = {
 	uuid: MOVE_UP_FEATURE_UUID,
@@ -139,21 +139,22 @@ export const CALL_AGENT_FEATURE: FeatureData = {
 	modifiedTime: BASE_TIME,
 };
 
-const AUTO_TAG_RUN = `async function() {
+const EXTRACT_PROPERTIES_RUN = `async function() {
 	return undefined;
 }`;
 
-export const AUTO_TAG_FEATURE: FeatureData = {
-	uuid: AUTO_TAG_FEATURE_UUID,
-	title: "Auto Tag",
-	description: "Automatically extracts aspect property values from node content using AI analysis",
+export const EXTRACT_PROPERTIES_FEATURE: FeatureData = {
+	uuid: EXTRACT_PROPERTIES_FEATURE_UUID,
+	title: "Extract properties",
+	description:
+		"Classifies each node with one of the candidate aspects and fills its properties from the node content using AI",
 	exposeAction: true,
+	runManually: true,
 	runOnCreates: false,
 	runOnUpdates: false,
 	runOnDeletes: false,
 	runOnEmbeddingsCreated: false,
 	runOnEmbeddingsUpdated: false,
-	runManually: true,
 	filters: [],
 	exposeExtension: false,
 	exposeAITool: false,
@@ -165,23 +166,21 @@ export const AUTO_TAG_FEATURE: FeatureData = {
 			type: "array",
 			arrayType: "string",
 			required: true,
-			description: "Array of node UUIDs to extract aspect properties from",
-			defaultValue: undefined,
+			description: "Nodes to process (at most 10)",
 		},
 		{
-			name: "aspects",
+			name: "targets",
 			type: "array",
 			arrayType: "string",
 			required: true,
-			description: "Array of aspect UUIDs to extract properties for",
-			defaultValue: undefined,
+			description: "Candidate aspect UUIDs, in order of preference (at most 10)",
 		},
 	],
-	returnType: "void",
-	returnDescription: "Extracts and applies aspect properties to the specified nodes",
-	returnContentType: undefined,
-	tags: ["ai", "auto-tag"],
-	run: AUTO_TAG_RUN,
+	returnType: "object",
+	returnDescription: "Per-node extraction report",
+	returnContentType: "application/json",
+	tags: ["ai", "aspects"],
+	run: EXTRACT_PROPERTIES_RUN,
 	createdTime: BASE_TIME,
 	modifiedTime: BASE_TIME,
 };
@@ -193,5 +192,5 @@ export const AUTO_TAG_FEATURE: FeatureData = {
 export const BUILTIN_FEATURES: readonly FeatureData[] = [
 	MOVE_UP_FEATURE,
 	CALL_AGENT_FEATURE,
-	AUTO_TAG_FEATURE,
+	EXTRACT_PROPERTIES_FEATURE,
 ];

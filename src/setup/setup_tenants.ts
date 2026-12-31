@@ -24,6 +24,8 @@ import { UsersService } from "application/security/users_service.ts";
 import { ApiKeysService } from "application/security/api_keys_service.ts";
 import { AspectsService } from "application/aspects/aspects_service.ts";
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import { PropertyExtractionService } from "application/aspects/property_extraction_service.ts";
+import { NodeAspectRules } from "application/nodes/node_aspect_rules.ts";
 import { createRootFolder } from "application/nodes/root_folder.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import type { NodeLike } from "domain/node_like.ts";
@@ -275,11 +277,26 @@ async function setupTenant(
 	});
 
 	// Create FeaturesEngine (execution logic)
+	const nodeAspectRules = new NodeAspectRules(
+		configRepo,
+		(uuid: string) =>
+			uuid === Nodes.ROOT_FOLDER_UUID
+				? Promise.resolve(right(createRootFolder()))
+				: nodeRepository.getById(uuid),
+		aspectHierarchy,
+	);
+	const propertyExtractionService = new PropertyExtractionService({
+		nodeService,
+		agentsEngine,
+		aspectHierarchy,
+		nodeAspectRules,
+	});
 	const featuresEngine = new FeaturesEngine({
 		featuresService,
 		nodeService,
 		agentsEngine,
 		aspectsService,
+		propertyExtractionService,
 		ocrProvider,
 		eventBus,
 	});

@@ -94,6 +94,6 @@ return JSON.stringify(nodeOrErr.value);
 - node and aspect permissions are checked by the same services as regular API calls, with one
   difference for stored text. `GET /v2/nodes/{uuid}/-/content-md` requires **Read** and **Export**
   on the parent folder, but `getEmbeddingContents`, `semanticQuery` and `findDocuments` (and the
-  `semantic_search` and `find_documents` tools), and the built-in `auto_tag` and `call_agent` actions return a node's stored markdown,
+  `semantic_search` and `find_documents` tools), and the built-in `extract_properties` and `call_agent` actions return a node's stored markdown,
   including the text extracted from the file, with **Read** only. `export` and `exportAll` still
   require **Export**.

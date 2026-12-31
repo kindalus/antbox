@@ -188,8 +188,8 @@ curl -sS -X POST "$BASE_URL/v2/features/-/upload" \
 - List actions: `GET /v2/actions`
 - Run action: `POST /v2/actions/{uuid}/-/run` with body `{ uuids: [...], parameters?: {...} }`
 - Every action must declare a required `uuids` parameter as `array<string>` in `parameters`
-- Built-in action `auto_tag` fills aspect properties with AI; see
-  [Filling Aspects with AI](nodes-and-aspects.md#filling-aspects-with-ai-auto_tag)
+- Built-in action `extract_properties` classifies nodes and extracts aspect properties with AI; see
+  [Property Extraction (`extract_properties`)](nodes-and-aspects.md#property-extraction-extract_properties)
 
 Automatic triggers (all require `exposeAction: true`):
 

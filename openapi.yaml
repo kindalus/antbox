@@ -587,6 +587,16 @@ paths:
             - actions
          summary: Run an action
          operationId: runAction
+         description: >-
+            Executes an exposed action feature on the given `uuids` with optional `parameters`.
+            Built-in actions include `move_up`, `call_agent`, and `extract_properties`.
+            For `extract_properties`, send `{ "uuids": [...], "parameters": { "targets": [...] } }`
+            (1–10 `uuids`, 1–10 existing aspect UUIDs in `parameters.targets`, non-anonymous caller);
+            returns `{ results: [...] }` with per-node statuses (`applied`, `no_match`,
+            `no_candidates`, `no_content`, `failed`), `modelChoice`, `reason` (`model_no_match`,
+            `validation_failed`, `invalid_response`, `limit_exceeded`, `model_error`,
+            `update_failed`), filled/discarded properties, rejected targets (`filters`,
+            `not_chosen`, `superseded`, `invalid`), `truncated`, and final `parent`.
          parameters:
             - $ref: "#/components/parameters/UUID"
          requestBody:
@@ -610,6 +620,18 @@ paths:
                   application/json:
                      schema:
                         $ref: "#/components/schemas/FeatureActionResult"
+            "400":
+               description: Invalid request parameters (e.g. unknown aspect, empty or > 10 uuids/targets for extract_properties)
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
+            "403":
+               description: Forbidden (e.g. anonymous caller running extract_properties or insufficient group permission)
+               content:
+                  application/json:
+                     schema:
+                        $ref: "#/components/schemas/Error"
             default:
                $ref: "#/components/responses/Error"
    /agents:

@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Logger } from "shared/logger.ts";
 import { kebabToCamelCase } from "shared/string_utils.ts";
+import { EXTRACT_PROPERTIES_FEATURE_UUID } from "domain/configuration/builtin_features.ts";
 import type { FeatureData } from "domain/configuration/feature_data.ts";
 import { EmbeddingCreatedEvent } from "domain/nodes/embedding_created_event.ts";
 import { EmbeddingUpdatedEvent } from "domain/nodes/embedding_updated_event.ts";
 import type { AspectsService } from "application/aspects/aspects_service.ts";
+import type { PropertyExtractionService } from "application/aspects/property_extraction_service.ts";
 import { type Feature, featureDataToFeature } from "domain/features/feature.ts";
 import { RunContext } from "domain/features/feature_run_context.ts";
 import { NodeLike } from "domain/node_like.ts";
@@ -53,6 +55,7 @@ export interface FeaturesEngineContext {
 	nodeService: NodeService;
 	agentsEngine?: AgentAnswerExecutor;
 	aspectsService?: AspectsService;
+	propertyExtractionService?: PropertyExtractionService;
 	ocrProvider?: OCRProvider;
 	eventBus: EventBus;
 }
@@ -65,6 +68,7 @@ export class FeaturesEngine {
 	readonly #nodeService: NodeService;
 	readonly #agentsEngine?: AgentAnswerExecutor;
 	readonly #aspectsService?: AspectsService;
+	readonly #propertyExtractionService?: PropertyExtractionService;
 	readonly #ocrProvider?: OCRProvider;
 	readonly #eventBus: EventBus;
 
@@ -73,6 +77,7 @@ export class FeaturesEngine {
 		this.#nodeService = ctx.nodeService;
 		this.#agentsEngine = ctx.agentsEngine;
 		this.#aspectsService = ctx.aspectsService;
+		this.#propertyExtractionService = ctx.propertyExtractionService;
 		this.#ocrProvider = ctx.ocrProvider;
 		this.#eventBus = ctx.eventBus;
 
@@ -144,6 +149,18 @@ export class FeaturesEngine {
 
 		if (ctx.mode === "Direct" && !feature.runManually) {
 			return left(new BadRequestError("Feature is not run manually"));
+		}
+
+		// extract_properties validates uuids/targets/caller itself and reports unreadable nodes
+		// per-node without silently dropping them before execution.
+		if (feature.uuid === EXTRACT_PROPERTIES_FEATURE_UUID) {
+			if (
+				ctx.principal.email === Users.ANONYMOUS_USER_EMAIL ||
+				ctx.principal.groups.includes(Groups.ANONYMOUS_GROUP_UUID)
+			) {
+				return left(new ForbiddenError("Anonymous users cannot run extract_properties"));
+			}
+			return this.#run(ctx, feature.uuid, { ...params, uuids });
 		}
 
 		const nodesOrErrs = await Promise.all(uuids.map((uuid) => this.#nodeService.get(ctx, uuid)));
@@ -421,6 +438,7 @@ export class FeaturesEngine {
 				nodeService: this.#nodeService,
 				agentsEngine: this.#agentsEngine,
 				aspectsService: this.#aspectsService,
+				propertyExtractionService: this.#propertyExtractionService,
 			},
 			authContext,
 			feature.uuid,

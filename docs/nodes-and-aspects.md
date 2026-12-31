@@ -456,40 +456,98 @@ optional `locationPolicy` (`"existing"`, default, or `"create-if-missing"`):
   `Aspect(s) not found: <uuid>` unless that update also removes the uuid from `aspects`. Creating a
   node with a missing aspect fails the same way.
 
-### Filling Aspects with AI (`auto_tag`)
+### Property Extraction (`extract_properties`)
 
-`auto_tag` is a built-in action, run manually. It needs AI to be configured for the tenant.
+`extract_properties` is a built-in action, run manually, that classifies each node with at most one
+candidate aspect from an ordered `targets` list and fills its missing properties from the node's
+indexed content using AI. It replaces `auto_tag` and requires AI to be configured for the tenant.
 
 ```bash
-curl --fail-with-body "$BASE_URL/v2/actions/auto_tag/-/run" \
+curl --fail-with-body "$BASE_URL/v2/actions/extract_properties/-/run" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant: $TENANT" \
   -H "Content-Type: application/json" \
-  -d '{"uuids":["node-1"],"parameters":{"aspects":["book"]}}'
+  -d '{"uuids":["n1","n2"],"parameters":{"targets":["receipt","invoice","document"]}}'
 ```
 
-Both `uuids` (nodes) and `aspects` (aspect uuids) are required, non-empty string arrays. For each
-readable node and each aspect, `auto_tag`:
+Request validation runs before any model call:
 
-1. reads the node's stored content markdown. Every node has one: its frontmatter (the node's
-   metadata), followed by the text extracted from the file once AI indexing has processed it.
-   Nodes without extracted text are tagged from their metadata alone;
-2. sends that markdown and the aspect definition to the built-in `--aspect-field-extractor--`
-   agent;
-3. keeps only the returned keys that are property names declared by the aspect. When none is left,
-   the node is skipped for that aspect: it is not updated and the aspect is not added;
-4. updates the node, adding the aspect to `aspects` if needed and merging the values into
-   `properties`. The update goes through the usual validation.
+- `uuids` must contain between 1 and 10 node UUIDs (`400` otherwise);
+- `parameters.targets` must contain between 1 and 10 existing aspect UUIDs (`400` on empty, `> 10`,
+  or `Unknown aspect(s): ...`; duplicates are removed keeping first occurrence);
+- anonymous callers are rejected with `403`.
 
-Each aspect is one update, validated as a whole. If a required property was not extracted and has
-no stored or default value, an extracted value has the wrong type or is not allowed, a `uuid` value
-does not reference an existing node, or the node does not satisfy the aspect's `filters`, the update
-is rejected and every value extracted for that aspect is lost. Extracted values for `readonly`
-properties that already have a stored value are ignored. An aspect stored with an invalid
-`validationRegex` rejects an update that gives that property a value, like any other validation
-failure.
+Nodes are processed with concurrency 2 and the action returns synchronously with a per-node report.
+For each node:
 
-Values are not coerced. Missing parameters or an unavailable agents engine return an error. Any
-other failure (unreadable node, missing aspect, agent error, unparsable answer, rejected update) is
-only logged and the next node or aspect is processed: the action still reports success. Check the
-nodes afterwards to see which were updated.
+1. **Prepare:** reads the node and its indexed content (`getContents`). Nodes without extracted body
+   content return `status: "no_content"`. Candidate aspects whose effective `filters` (own +
+   ancestors) the node does not satisfy are rejected (`reason: "filters"`); if none remain, returns
+   `status: "no_candidates"`.
+2. **Single extraction & classification call:** builds the union of effective properties (own +
+   inherited, qualified `aspect:property` keys) across all remaining candidates, skipping `readonly`
+   properties and properties already filled on the node (existing values are never overwritten). The
+   document text is truncated to 60 000 Unicode code points (`truncated: true` + warning). Calls
+   `--aspect-field-extractor--` once (enforcing tenant token limits; `limit_exceeded` when reached),
+   even with a single candidate or no properties to extract, expecting
+   `{ "aspect": "<uuid>" | null, "properties": { ... } }`. If `aspect` is `null`, returns
+   `status: "no_match"`, `reason: "model_no_match"`; if `aspect` is outside the remaining candidates
+   or the JSON is invalid, returns `status: "failed"`, `reason: "invalid_response"`. Otherwise only
+   the chosen aspect and its ancestors in `targets` stay in the list (others exit with
+   `reason: "not_chosen"`), and only properties effective on the chosen aspect are considered.
+3. **Per-property validation and reference resolution:** applies safe conversions (`"125000"` →
+   `125000`, rejecting formatted numbers like `"125 000,50"`; `"true"`/`"false"` → boolean; ISO
+   dates; single value → 1-element array), checks `validationList`, `validationRegex`, `minItems`,
+   and `maxItems`, and resolves `uuid`/`array<uuid>` references against readable nodes matching the
+   property's `target` (exact UUID/FID, exact title, then accent-insensitive normalized title; 0
+   matches → `reference_not_found`, > 1 → `reference_ambiguous`, wrong target aspect →
+   `reference_invalid`; non-existent UUIDs are never accepted). Invalid values are discarded with
+   their reason code.
+4. **Candidate validation (dry-run):** tests each remaining candidate `T` (the model's choice and
+   its ancestors in `targets`) in preference order on a detached clone with
+   `NodeAspectRules.validateWithHierarchy`: an existing ancestor is replaced by `T`, an existing `T`
+   or descendant keeps its aspects and only fills missing properties of `T`, and another branch adds
+   `T`. Failed candidates exit with `reason: "invalid"` and `detail`.
+5. **Most specific & save:** removes any valid candidate that has a valid descendant
+   (`reason: "superseded"`, `detail: "<descendant>"`), chooses the first remaining candidate (or
+   `status: "no_match"`, `reason: "validation_failed"`), and saves via `NodeService.update`
+   (enforcing permissions, locks, workflows, validation, and auto-filing).
+
+Example report:
+
+```json
+{
+	"results": [
+		{
+			"uuid": "n1",
+			"title": "2026-08-15 - Clínica Ve.pdf",
+			"status": "applied",
+			"modelChoice": "invoice",
+			"aspect": "invoice",
+			"filled": {
+				"document:date": "2026-08-15",
+				"invoice:amount": 125000,
+				"invoice:customer": "c1"
+			},
+			"discarded": [{ "key": "invoice:nif", "value": "12A", "reason": "validationRegex" }],
+			"rejectedTargets": [
+				{ "aspect": "receipt", "reason": "not_chosen" },
+				{ "aspect": "document", "reason": "superseded", "detail": "invoice" }
+			],
+			"truncated": false,
+			"parent": "f-2026"
+		},
+		{ "uuid": "n2", "title": "foto.jpg", "status": "no_content" },
+		{
+			"uuid": "n3",
+			"title": "carta.pdf",
+			"status": "no_match",
+			"modelChoice": null,
+			"reason": "model_no_match"
+		}
+	]
+}
+```
+
+Possible per-node statuses are `applied`, `no_match`, `no_candidates`, `no_content`, and `failed`.
+A failure on one node does not abort the remaining nodes in the batch.

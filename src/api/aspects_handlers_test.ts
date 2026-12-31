@@ -100,6 +100,28 @@ describe("aspects_handlers", () => {
 			expect(result.value.filters[0]).toEqual(["mimetype", "==", "application/pdf"]);
 		});
 
+		it("rejects non-string uuid instead of falling back to filename (M1-M1)", async () => {
+			const formData = new FormData();
+			formData.set(
+				"file",
+				new File(
+					[JSON.stringify({ uuid: 123, title: "Bad UUID" })],
+					"fallback-name.json",
+					{ type: "application/json" },
+				),
+			);
+			const req = new Request("http://localhost/v2/aspects/-/upload", {
+				method: "POST",
+				body: formData,
+			});
+
+			const result = await parseAspectUpload(req);
+			expect(result.isLeft()).toBe(true);
+			if (result.isLeft()) {
+				expect(result.value.message).toBe("uuid must be a string");
+			}
+		});
+
 		it("falls back to the uploaded file name when uuid is missing", async () => {
 			const formData = new FormData();
 			formData.set(

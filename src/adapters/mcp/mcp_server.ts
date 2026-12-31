@@ -136,6 +136,7 @@ const promptsGetParamsSchema = z.object({
 
 const DEFAULT_NODE_CONTENT_MAX_CHARS = 20_000;
 const MAX_NODE_CONTENT_MAX_CHARS = 60_000;
+const MAX_DRAFT_ASPECTS = 200;
 
 const toolGetNodeArgsSchema = z.object({
 	uuid: z.string().min(1),
@@ -154,25 +155,25 @@ const toolListNodesArgsSchema = z.object({
 const toolNodeContentArgsSchema = z.object({
 	uuid: z.string().min(1),
 	maxChars: z.number().int().min(1).max(MAX_NODE_CONTENT_MAX_CHARS).optional(),
-});
+}).strict();
 
 const toolAspectsListArgsSchema = z.object({
 	withUsage: z.boolean().optional(),
-});
+}).strict();
 
 const toolAspectsGetArgsSchema = z.object({
 	uuid: z.string().min(1),
-});
+}).strict();
 
 const toolAspectsDraftArgsSchema = z.object({
-	aspects: z.array(z.unknown()).min(1),
-});
+	aspects: z.array(z.unknown()).min(1).max(MAX_DRAFT_ASPECTS),
+}).strict();
 
 const toolAspectsExportArgsSchema = z.object({
 	format: z.enum(["owl", "shacl"]),
-	aspects: z.array(z.unknown()).min(1).optional(),
+	aspects: z.array(z.unknown()).min(1).max(MAX_DRAFT_ASPECTS).optional(),
 	baseIri: z.string().min(1).optional(),
-});
+}).strict();
 
 type JsonRpcRequestId = string | number;
 type JsonRpcResponseId = JsonRpcRequestId | null;
@@ -793,31 +794,34 @@ const mcpTools: McpToolDefinition[] = [
 
 			const hierarchy = hierarchyOrErr.value;
 			const withUsage = parsed.data.withUsage === true;
-			const items = [];
 
-			for (const aspect of aspectsOrErr.value) {
-				let usage: number | undefined;
-				if (withUsage) {
-					const branch = hierarchy.selfAndDescendantsOf(aspect.uuid);
-					const countOrErr = await context.nodeService.count(context.authContext, [
-						["aspects", "contains-any", branch],
-					]);
-					if (countOrErr.isLeft()) {
-						return toolErrorResult(countOrErr.value);
-					}
-					usage = countOrErr.value;
+			let usageCounts: number[] | undefined;
+			if (withUsage) {
+				const countResults = await Promise.all(
+					aspectsOrErr.value.map((aspect) =>
+						context.nodeService.count(
+							context.authContext,
+							[["aspects", "contains-any", hierarchy.selfAndDescendantsOf(aspect.uuid)]],
+							hierarchy,
+						)
+					),
+				);
+				const firstError = countResults.find((res) => res.isLeft());
+				if (firstError && firstError.isLeft()) {
+					return toolErrorResult(firstError.value);
 				}
-
-				items.push({
-					uuid: aspect.uuid,
-					title: aspect.title,
-					...(aspect.description !== undefined ? { description: aspect.description } : {}),
-					extends: aspect.extends ?? [],
-					ownPropertiesCount: aspect.properties.length,
-					hasLocations: Boolean(aspect.locations && aspect.locations.length > 0),
-					...(usage !== undefined ? { usage } : {}),
-				});
+				usageCounts = countResults.map((res) => res.right);
 			}
+
+			const items = aspectsOrErr.value.map((aspect, index) => ({
+				uuid: aspect.uuid,
+				title: aspect.title,
+				...(aspect.description !== undefined ? { description: aspect.description } : {}),
+				extends: aspect.extends ?? [],
+				ownPropertiesCount: aspect.properties.length,
+				hasLocations: Boolean(aspect.locations && aspect.locations.length > 0),
+				...(usageCounts !== undefined ? { usage: usageCounts[index] } : {}),
+			}));
 
 			return toolSuccessResult({ aspects: items });
 		},
@@ -896,6 +900,7 @@ const mcpTools: McpToolDefinition[] = [
 				aspects: {
 					type: "array",
 					minItems: 1,
+					maxItems: MAX_DRAFT_ASPECTS,
 					items: { type: "object" },
 					description:
 						"Draft aspects in upload JSON format (createdTime/modifiedTime optional).",
@@ -941,6 +946,7 @@ const mcpTools: McpToolDefinition[] = [
 				aspects: {
 					type: "array",
 					minItems: 1,
+					maxItems: MAX_DRAFT_ASPECTS,
 					items: { type: "object" },
 					description: "Aspects in upload JSON format to validate and create/replace.",
 				},
@@ -1012,6 +1018,7 @@ const mcpTools: McpToolDefinition[] = [
 				aspects: {
 					type: "array",
 					minItems: 1,
+					maxItems: MAX_DRAFT_ASPECTS,
 					items: { type: "object" },
 					description:
 						"Optional draft aspects to validate and export instead of stored aspects.",

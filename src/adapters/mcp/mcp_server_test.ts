@@ -11,6 +11,8 @@ import { NodeService } from "application/nodes/node_service.ts";
 import type { AuthenticationContext } from "application/security/authentication_context.ts";
 import { Nodes } from "domain/nodes/nodes.ts";
 import { Groups } from "domain/users_groups/groups.ts";
+import { BadRequestError } from "shared/antbox_error.ts";
+import { left, right } from "shared/either.ts";
 import { APP_NAME, APP_VERSION } from "shared/app_metadata.ts";
 import {
 	type JsonRpcResponse,
@@ -1482,6 +1484,251 @@ describe("mcp_server", () => {
 				fixture.memberContext,
 			);
 			expect(toolResultOf(badDraftRes).isError).toBe(true);
+		});
+
+		it("skips existing-node impact checks for non-admins in aspects.validate so secret nodes/values never leak (M1-B1)", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const repository = new InMemoryNodeRepository();
+			const aspectHierarchy = new AspectHierarchy(configRepo);
+			let findNodesPageCalls = 0;
+			const aspectsService = new AspectsService(configRepo, {
+				hierarchy: aspectHierarchy,
+				findNodesPage: async (filters, pageSize, pageToken) => {
+					findNodesPageCalls++;
+					const page = await repository.filter(filters, pageSize, pageToken);
+					return right(page.nodes);
+				},
+				getNode: (uuid) => repository.getById(uuid),
+			});
+			const nodeService = new NodeService({
+				repository,
+				storage: new InMemoryStorageProvider(),
+				bus: new InMemoryEventBus(),
+				configRepo,
+				aspectHierarchy,
+			});
+			const adminAuthContext: AuthenticationContext = {
+				tenant: "default",
+				mode: "Direct",
+				principal: { email: "root@antbox.io", groups: [Groups.ADMINS_GROUP_UUID] },
+			};
+			const memberAuthContext: AuthenticationContext = {
+				tenant: "default",
+				mode: "Direct",
+				principal: { email: "user@example.com", groups: ["group1"] },
+			};
+
+			await aspectsService.createAspect(adminAuthContext, {
+				uuid: "base-code",
+				title: "Base Code",
+				description: "Base",
+				filters: [],
+				properties: [{ name: "code", title: "Code", type: "string" }],
+			});
+			await aspectsService.createAspect(adminAuthContext, {
+				uuid: "strict-parent",
+				title: "Strict Parent",
+				description: "Parent with regex refinement",
+				extends: ["base-code"],
+				filters: [],
+				refinements: { "base-code:code": { validationRegex: "^B" } },
+				properties: [],
+			});
+			await aspectsService.createAspect(adminAuthContext, {
+				uuid: "child-record",
+				title: "Child Record",
+				description: "Child",
+				extends: ["base-code"],
+				filters: [],
+				properties: [],
+			});
+
+			// Create a secret node in an admin-only folder with property value "ABC123" (fails "^B")
+			await nodeService.create(adminAuthContext, {
+				uuid: "secret-folder",
+				title: "Secret Folder",
+				mimetype: Nodes.FOLDER_MIMETYPE,
+				parent: Nodes.ROOT_FOLDER_UUID,
+				group: Groups.ADMINS_GROUP_UUID,
+				permissions: {
+					group: ["Read", "Write", "Export"],
+					authenticated: [],
+					anonymous: [],
+					advanced: {},
+				},
+			});
+			await nodeService.create(adminAuthContext, {
+				uuid: "secret-node-1",
+				title: "Top Secret",
+				mimetype: Nodes.META_NODE_MIMETYPE,
+				parent: "secret-folder",
+				aspects: ["child-record"],
+				properties: { "base-code:code": "ABC123" },
+			});
+
+			const draft = [{
+				uuid: "child-record",
+				title: "Child Record",
+				description: "Child",
+				extends: ["strict-parent"],
+				properties: [],
+			}];
+
+			// Non-admin: must NOT call findNodesPage, must NOT leak uuid or "ABC123", must warn
+			const memberRes = await processMcpRequest(
+				modernRequest(350, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: draft },
+				}),
+				{
+					tenant: "default",
+					authContext: memberAuthContext,
+					toolsEnabled: true,
+					nodeService,
+					aspectsService,
+				},
+			);
+			const memberBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[]; warnings: string[] }>;
+			}>(memberRes).structuredContent!;
+			const serialized = JSON.stringify(memberBody);
+			expect(findNodesPageCalls).toBe(0);
+			expect(memberBody.valid).toBe(true);
+			expect(serialized).not.toContain("secret-node-1");
+			expect(serialized).not.toContain("ABC123");
+			expect(memberBody.results[0].warnings).toContain(
+				"Existing-node impact checks are only run for administrators",
+			);
+
+			// Admin: DOES run the check and reports the conflict
+			const adminRes = await processMcpRequest(
+				modernRequest(351, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: draft },
+				}),
+				{
+					tenant: "default",
+					authContext: adminAuthContext,
+					toolsEnabled: true,
+					nodeService,
+					aspectsService,
+				},
+			);
+			const adminBody = toolResultOf<{
+				valid: boolean;
+				results: Array<{ uuid: string; errors: string[]; warnings: string[] }>;
+			}>(adminRes).structuredContent!;
+			expect(findNodesPageCalls).toBeGreaterThan(0);
+			expect(adminBody.valid).toBe(false);
+			expect(adminBody.results[0].errors.join("\n")).toContain("secret-node-1");
+		});
+
+		it("reports partial failure when aspects.upload fails midway on the second save (M1-M3)", async () => {
+			const configRepo = new InMemoryConfigurationRepository();
+			const originalSave = configRepo.save.bind(configRepo);
+			let saveCount = 0;
+			configRepo.save = (collection, data) => {
+				if (collection === "aspects") {
+					saveCount++;
+					if (saveCount === 2) {
+						return Promise.resolve(left(new BadRequestError("disk full on second aspect")));
+					}
+				}
+				return originalSave(collection, data);
+			};
+
+			const aspectHierarchy = new AspectHierarchy(configRepo);
+			const aspectsService = new AspectsService(configRepo, { hierarchy: aspectHierarchy });
+			const nodeService = new NodeService({
+				repository: new InMemoryNodeRepository(),
+				storage: new InMemoryStorageProvider(),
+				bus: new InMemoryEventBus(),
+				configRepo,
+				aspectHierarchy,
+			});
+
+			const adminCtx: McpRequestContext = {
+				tenant: "default",
+				authContext: {
+					tenant: "default",
+					mode: "Direct",
+					principal: { email: "root@antbox.io", groups: [Groups.ADMINS_GROUP_UUID] },
+				},
+				toolsEnabled: true,
+				nodeService,
+				aspectsService,
+			};
+
+			const res = await processMcpRequest(
+				modernRequest(360, "tools/call", {
+					name: "aspects.upload",
+					arguments: {
+						aspects: [
+							{
+								uuid: "child-aspect",
+								title: "Child Aspect",
+								description: "Child",
+								extends: ["parent-aspect"],
+								properties: [],
+							},
+							{
+								uuid: "parent-aspect",
+								title: "Parent Aspect",
+								description: "Parent",
+								properties: [],
+							},
+						],
+					},
+				}),
+				adminCtx,
+			);
+			const body = toolResultOf<{
+				errorCode: string;
+				saved: string[];
+				failed: { uuid: string; error: string };
+			}>(res);
+			expect(body.isError).toBe(true);
+			expect(body.structuredContent?.errorCode).toBe("PartialUploadError");
+			expect(body.structuredContent?.saved).toEqual(["parent-aspect"]);
+			expect(body.structuredContent?.failed.uuid).toBe("child-aspect");
+		});
+
+		it("enforces max 200 draft aspects (M1-I1) and strict argument schemas (M1-M2)", async () => {
+			const fixture = await createFixture();
+
+			const tooMany = Array.from({ length: 201 }, (_, i) => ({
+				uuid: `asp-${String(i).padStart(3, "0")}`,
+				title: `Aspect ${i}`,
+				properties: [],
+			}));
+			const overLimitRes = await processMcpRequest(
+				modernRequest(370, "tools/call", {
+					name: "aspects.validate",
+					arguments: { aspects: tooMany },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(overLimitRes).isError).toBe(true);
+
+			// Unexpected extra keys are rejected by .strict()
+			const extraKeyRes = await processMcpRequest(
+				modernRequest(371, "tools/call", {
+					name: "aspects.list",
+					arguments: { withUsage: false, unknownArg: true },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(extraKeyRes).isError).toBe(true);
+
+			const extraContentRes = await processMcpRequest(
+				modernRequest(372, "tools/call", {
+					name: "nodes.content",
+					arguments: { uuid: "public-file", unexpected: 1 },
+				}),
+				fixture.memberContext,
+			);
+			expect(toolResultOf(extraContentRes).isError).toBe(true);
 		});
 	});
 });

@@ -32,15 +32,15 @@ Missing or invalid metadata is rejected with HTTP 400 and JSON-RPC error `-32602
 
 ## HTTP headers
 
-| Header                                        | Required for                   | Rule                                                            |
-| --------------------------------------------- | ------------------------------ | --------------------------------------------------------------- |
-| `Content-Type: application/json`              | All requests                   | Body is a single JSON-RPC request or notification               |
-| `Accept: application/json, text/event-stream` | All requests                   | MUST list both media types                                      |
-| `MCP-Protocol-Version`                        | All requests                   | MUST be supported and match the body's `_meta` protocol version |
-| `Mcp-Method`                                  | All requests                   | MUST match the JSON-RPC `method`                                |
+| Header                                        | Required for                                  | Rule                                                            |
+| --------------------------------------------- | --------------------------------------------- | --------------------------------------------------------------- |
+| `Content-Type: application/json`              | All requests                                  | Body is a single JSON-RPC request or notification               |
+| `Accept: application/json, text/event-stream` | All requests                                  | MUST list both media types                                      |
+| `MCP-Protocol-Version`                        | All requests                                  | MUST be supported and match the body's `_meta` protocol version |
+| `Mcp-Method`                                  | All requests                                  | MUST match the JSON-RPC `method`                                |
 | `Mcp-Name`                                    | `tools/call`, `resources/read`, `prompts/get` | MUST match `params.name` / `params.uri`                         |
-| `Authorization: Bearer <token>`               | Optional                       | Antbox API key secret; enables tools and prompts capabilities   |
-| `X-Tenant: <tenant-name>`                     | Optional                       | Tenant selection                                                |
+| `Authorization: Bearer <token>`               | Optional                                      | Antbox API key secret; enables tools and prompts capabilities   |
+| `X-Tenant: <tenant-name>`                     | Optional                                      | Tenant selection                                                |
 
 Header names are case-insensitive; header values are compared to the body case-sensitively.
 

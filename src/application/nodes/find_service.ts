@@ -1,4 +1,5 @@
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import type { AspectHierarchySnapshot } from "domain/aspects/aspect_hierarchy.ts";
 import { rewriteSearchFilters, rewriteStoredSearchFilters } from "domain/aspects/aspect_filters.ts";
 import { EmbeddingsGeneratedEvent } from "domain/ai/embeddings_generated_event.ts";
 import type { NodeFilters, NodeFilters1D, NodeFilters2D } from "domain/nodes/node_filter.ts";
@@ -140,6 +141,7 @@ export class FindService {
 	async count(
 		ctx: AuthenticationContext,
 		filters: NodeFilters,
+		hierarchy?: AspectHierarchySnapshot,
 	): Promise<Either<AntboxError, number>> {
 		const parsed = NodeFiltersSchema.safeParse(filters);
 		if (!parsed.success) {
@@ -152,13 +154,17 @@ export class FindService {
 			return left(new BadRequestError("Fulltext filters are not supported in count"));
 		}
 
-		const hierarchyOrErr = await this.#aspectHierarchy.get();
-		if (hierarchyOrErr.isLeft()) {
-			return left(hierarchyOrErr.value);
+		let resolvedHierarchy = hierarchy;
+		if (!resolvedHierarchy) {
+			const hierarchyOrErr = await this.#aspectHierarchy.get();
+			if (hierarchyOrErr.isLeft()) {
+				return left(hierarchyOrErr.value);
+			}
+			resolvedHierarchy = hierarchyOrErr.value;
 		}
 
 		const groups = isNodeFilters2D(parsed.data) ? parsed.data : [parsed.data];
-		const rewrittenOrErr = rewriteSearchFilters(groups, hierarchyOrErr.value);
+		const rewrittenOrErr = rewriteSearchFilters(groups, resolvedHierarchy);
 		if (rewrittenOrErr.isLeft()) {
 			return left(new BadRequestError(rewrittenOrErr.value));
 		}

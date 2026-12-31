@@ -200,7 +200,7 @@ export class AspectsService {
 			return left(new ForbiddenError("Anonymous users cannot validate aspect drafts"));
 		}
 
-		const preparedOrErr = await this.#prepareDraftValidation(rawDrafts);
+		const preparedOrErr = await this.#prepareDraftValidation(ctx, rawDrafts);
 		if (preparedOrErr.isLeft()) {
 			return left(preparedOrErr.value);
 		}
@@ -220,7 +220,7 @@ export class AspectsService {
 			return left(new ForbiddenError("Only admins can upload aspects"));
 		}
 
-		const preparedOrErr = await this.#prepareDraftValidation(rawDrafts);
+		const preparedOrErr = await this.#prepareDraftValidation(ctx, rawDrafts);
 		if (preparedOrErr.isLeft()) {
 			return left(preparedOrErr.value);
 		}
@@ -274,6 +274,7 @@ export class AspectsService {
 	}
 
 	async #prepareDraftValidation(
+		ctx: AuthenticationContext,
 		rawDrafts: readonly unknown[],
 	): Promise<
 		Either<
@@ -388,17 +389,6 @@ export class AspectsService {
 						previous.extends ?? [],
 						candidate.extends ?? [],
 					);
-					if (extendsChanged) {
-						const impactOrErr = await this.#validateExistingNodesForHierarchyChange(
-							candidate.uuid,
-							currentHierarchy,
-							overlayHierarchy,
-						);
-						if (impactOrErr.isLeft()) {
-							entry.errors.push(impactOrErr.value.message);
-						}
-					}
-
 					const newlyLocatedAspects = overlayHierarchy
 						.selfAndDescendantsOf(candidate.uuid)
 						.filter(
@@ -406,14 +396,36 @@ export class AspectsService {
 								currentHierarchy.effectiveLocationsOf(uuid) === undefined &&
 								overlayHierarchy.effectiveLocationsOf(uuid) !== undefined,
 						);
-					if (newlyLocatedAspects.length > 0) {
-						const locImpactOrErr = await this.#validateExistingNodesForLocationConflicts(
-							candidate.uuid,
-							newlyLocatedAspects,
-							overlayHierarchy,
-						);
-						if (locImpactOrErr.isLeft()) {
-							entry.errors.push(locImpactOrErr.value.message);
+
+					if (extendsChanged || newlyLocatedAspects.length > 0) {
+						if (!this.#isAdmin(ctx)) {
+							entry.warnings.push(
+								"Existing-node impact checks are only run for administrators",
+							);
+						} else {
+							if (extendsChanged) {
+								const impactOrErr = await this
+									.#validateExistingNodesForHierarchyChange(
+										candidate.uuid,
+										currentHierarchy,
+										overlayHierarchy,
+									);
+								if (impactOrErr.isLeft()) {
+									entry.errors.push(impactOrErr.value.message);
+								}
+							}
+
+							if (newlyLocatedAspects.length > 0) {
+								const locImpactOrErr = await this
+									.#validateExistingNodesForLocationConflicts(
+										candidate.uuid,
+										newlyLocatedAspects,
+										overlayHierarchy,
+									);
+								if (locImpactOrErr.isLeft()) {
+									entry.errors.push(locImpactOrErr.value.message);
+								}
+							}
 						}
 					}
 				}
@@ -460,7 +472,7 @@ export class AspectsService {
 		let onlyUuids: string[] | undefined;
 
 		if (options.drafts !== undefined) {
-			const preparedOrErr = await this.#prepareDraftValidation(options.drafts);
+			const preparedOrErr = await this.#prepareDraftValidation(ctx, options.drafts);
 			if (preparedOrErr.isLeft()) {
 				return left(preparedOrErr.value);
 			}

@@ -48,6 +48,7 @@ import type { FindDocumentsOptions, FindDocumentsResult } from "./find_documents
 import type { NodeServiceContext } from "./node_service_context.ts";
 
 import { AspectHierarchy } from "application/aspects/aspect_hierarchy.ts";
+import type { AspectHierarchySnapshot } from "domain/aspects/aspect_hierarchy.ts";
 import { NodeAspectRules } from "./node_aspect_rules.ts";
 import { NodeLocking } from "./node_locking.ts";
 import { NodeLookup } from "./node_lookup.ts";
@@ -1141,8 +1142,9 @@ export class NodeService {
 	async count(
 		ctx: AuthenticationContext,
 		filters: NodeFilters,
+		hierarchy?: AspectHierarchySnapshot,
 	): Promise<Either<AntboxError, number>> {
-		return this.findService.count(ctx, filters);
+		return this.findService.count(ctx, filters, hierarchy);
 	}
 
 	/** True when the tenant can embed queries and store vectors. */

@@ -26,7 +26,7 @@ const ExportFormatSchema = z.enum(["owl", "shacl"]);
 
 const ExportDraftBodySchema = z.object({
 	format: ExportFormatSchema,
-	aspects: z.array(z.unknown()).min(1),
+	aspects: z.array(z.unknown()).min(1).max(200),
 	baseIri: z.string().min(1).optional(),
 });
 
@@ -129,8 +129,12 @@ export async function parseAspectUpload(
 			return left(new BadRequestError("Aspect file must contain a JSON object"));
 		}
 
+		if (rawPayload.uuid !== undefined && typeof rawPayload.uuid !== "string") {
+			return left(new BadRequestError("uuid must be a string"));
+		}
+
 		const uuidOrErr = resolveUploadUuid(
-			typeof rawPayload.uuid === "string" ? rawPayload.uuid : undefined,
+			rawPayload.uuid,
 			fileOrErr.value.name,
 			"-",
 			"aspect",
